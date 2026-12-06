@@ -26,6 +26,11 @@ pub struct BoxProc {
 impl BoxProc {
     /// `sprited` is the path of the binary to run.
     pub async fn start(sprited: &str, dir: &Path) -> Self {
+        Self::start_with(sprited, dir, &[]).await
+    }
+
+    /// Start with extra environment variables, such as a public address.
+    pub async fn start_with(sprited: &str, dir: &Path, env: &[(&str, String)]) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -33,6 +38,7 @@ impl BoxProc {
             .env("SPRITE_DATA", dir)
             .env("SPRITE_LISTEN", addr.to_string())
             .env("SPRITE_ADDR", addr.to_string())
+            .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
             .stdout(Stdio::null())
             .spawn()
             .expect("start sprited");
@@ -178,6 +184,15 @@ impl Agent {
     pub async fn connect(addr: SocketAddr, cert_pem: &str, token: &str) -> Self {
         let config = StreamableHttpClientTransportConfig::with_uri(format!("https://{TLS_NAME}:{}/mcp", addr.port())).auth_header(token);
         let transport = StreamableHttpClientTransport::with_client(pinned_client(addr, cert_pem), config);
+        Agent {
+            client: ().serve(transport).await.expect("MCP client connects"),
+        }
+    }
+
+    /// Connect the way a cloud assistant does: a plain URL and an access token.
+    pub async fn connect_url(url: &str, token: &str) -> Self {
+        let config = StreamableHttpClientTransportConfig::with_uri(url.to_string()).auth_header(token);
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
         Agent {
             client: ().serve(transport).await.expect("MCP client connects"),
         }

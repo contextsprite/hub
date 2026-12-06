@@ -13,6 +13,8 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
+base64.workspace = true
+url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
@@ -26,5 +28,5 @@ libc = "0.2"
 
 [dev-dependencies]
 sprite-testkit = { path = "../sprite-testkit" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
 tempfile = "3"

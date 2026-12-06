@@ -2203,6 +2203,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -2813,6 +2814,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "hex",
  "http",
  "libc",
@@ -2829,6 +2831,7 @@ dependencies = [
  "sprite-testkit",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -41,6 +41,9 @@ pub fn service(hub: Arc<Hub>) -> StreamableHttpService<SpriteMcp, LocalSessionMa
     config.json_response = true;
     // Clients reach the box by address but name it by its certificate name.
     config.allowed_hosts = vec![sprite_proto::TLS_NAME.into(), "localhost".into(), "127.0.0.1".into()];
+    if let Some(host) = url::Url::parse(&hub.public_url).ok().and_then(|u| u.host_str().map(str::to_string)) {
+        config.allowed_hosts.push(host);
+    }
     StreamableHttpService::new(move || Ok(SpriteMcp { hub: hub.clone() }), Default::default(), config)
 }
 
@@ -56,12 +59,20 @@ pub async fn require_agent(State(hub): State<Arc<Hub>>, mut req: Request, next: 
             req.extensions_mut().insert(agent);
             next.run(req).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            "a Sprite agent token is required\n",
-        )
-            .into_response(),
+        None => {
+            // Tell an OAuth client where to find the sign-in details.
+            let challenge = if hub.public_url.is_empty() {
+                "Bearer".to_string()
+            } else {
+                format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"", hub.public_url)
+            };
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, challenge)],
+                "a Sprite agent token is required\n",
+            )
+                .into_response()
+        }
     }
 }
 
@@ -335,7 +346,9 @@ impl ServerHandler for SpriteMcp {
         }
 
         let fail = |text: &str| Ok(CallToolResult::error(vec![ContentBlock::text(text.to_string())]).into());
-        let Some(store) = self.hub.store(&agent.person_id) else { return fail(LOCKED) };
+        let Some(store) = self.hub.store(&agent.person_id) else {
+            return fail(LOCKED);
+        };
         let info = match store.agent(&agent.agent_id) {
             Ok(Some(info)) if !info.revoked => info,
             _ => return fail("this agent is no longer allowed on this Sprite"),

@@ -4,6 +4,7 @@
 pub mod api;
 pub mod hub;
 pub mod mcp;
+pub mod oauth;
 pub mod store;
 
 use std::net::SocketAddr;
@@ -21,6 +22,13 @@ pub struct Config {
     /// `host:port` that phones on the home network can reach, for the claim
     /// link. Empty when unknown: the app then asks for the address.
     pub advertised: String,
+    /// `https://host[:port]` at which assistants in a provider's cloud reach
+    /// this box. Empty: none can.
+    pub public_url: String,
+    /// Where to serve that public address from, as plain HTTP for a TLS
+    /// front on the same machine (a tunnel or a reverse proxy). Only sign-in
+    /// and MCP are served there, never the app API.
+    pub public_listen: Option<SocketAddr>,
 }
 
 impl Config {
@@ -32,6 +40,11 @@ impl Config {
                 .parse()
                 .context("SPRITE_LISTEN must be an address such as 0.0.0.0:8443")?,
             advertised: var("SPRITE_ADDR", ""),
+            public_url: var("SPRITE_PUBLIC_URL", ""),
+            public_listen: match var("SPRITE_PUBLIC_LISTEN", "").as_str() {
+                "" => None,
+                addr => Some(addr.parse().context("SPRITE_PUBLIC_LISTEN must be an address such as 0.0.0.0:8080")?),
+            },
         })
     }
 }
@@ -58,12 +71,22 @@ pub fn iso(secs: u64) -> String {
 pub fn app(hub: Arc<Hub>) -> Router {
     let mcp = Router::new()
         .route_service("/mcp", mcp::service(hub.clone()))
-        .layer(axum::middleware::from_fn_with_state(hub.clone(), mcp::require_agent));
+        .route_layer(axum::middleware::from_fn_with_state(hub.clone(), mcp::require_agent));
     api::router(hub).merge(mcp)
 }
 
+/// What the internet may reach: assistant sign-in and MCP, nothing else.
+pub fn public_app(hub: Arc<Hub>) -> Router {
+    let mcp = Router::new()
+        .route_service("/mcp", mcp::service(hub.clone()))
+        .route_layer(axum::middleware::from_fn_with_state(hub.clone(), mcp::require_agent));
+    oauth::router(hub).merge(mcp)
+}
+
 fn print_claim(hub: &Hub) {
-    let Some((code, link)) = hub.pending_claim() else { return };
+    let Some((code, link)) = hub.pending_claim() else {
+        return;
+    };
     let url = link.to_url();
     println!();
     println!("  This Sprite is not claimed yet.");
@@ -82,7 +105,7 @@ pub async fn run(config: Config) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Everything in the data folder is for this process alone.
     unsafe { libc::umask(0o077) };
-    let hub = Hub::open(&config.data_dir, &config.advertised)?;
+    let hub = Hub::open(&config.data_dir, &config.advertised, &config.public_url)?;
     println!("sprited {} starting; data in {}", env!("CARGO_PKG_VERSION"), config.data_dir.display());
     print_claim(&hub);
     if hub.claimed() {
@@ -105,6 +128,19 @@ pub async fn run(config: Config) -> Result<()> {
             handle.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
         }
     });
+    match (config.public_listen, hub.public_url.is_empty()) {
+        (Some(addr), false) => {
+            println!("sprited: assistants sign in at {} (served from http://{addr})", hub.public_url);
+            let (app, handle) = (public_app(hub.clone()), handle.clone());
+            tokio::spawn(async move {
+                if let Err(e) = axum_server::bind(addr).handle(handle).serve(app.into_make_service()).await {
+                    eprintln!("sprited: the public listener stopped: {e}");
+                }
+            });
+        }
+        (None, true) => {}
+        _ => println!("sprited: SPRITE_PUBLIC_URL and SPRITE_PUBLIC_LISTEN go together; the public address is off."),
+    }
     println!("sprited: listening on https://{}", config.listen);
     axum_server::bind_rustls(config.listen, tls)
         .handle(handle)

@@ -324,6 +324,47 @@ pub struct AccessEntry {
     pub ok: bool,
 }
 
+/// What the app's "Connect an assistant" screen shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectState {
+    /// The address to give the assistant, such as `https://…/mcp`. Empty when
+    /// the box has no public address.
+    pub mcp_url: String,
+    /// Until when (seconds since 1970) the box lets a new assistant ask to
+    /// connect. 0 when it does not.
+    pub open_until: u64,
+    /// Assistants waiting for this person's answer.
+    pub requests: Vec<ConnectRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectRequest {
+    pub id: String,
+    /// What the assistant calls itself. It chose this name; `returns_to` is
+    /// the part it cannot make up.
+    pub client_name: String,
+    /// The site the sign-in goes back to, such as `claude.ai`.
+    pub returns_to: String,
+    /// Four characters also shown on the sign-in page, so the person can tell
+    /// this request is the one in front of them.
+    pub code: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectAnswer {
+    pub approve: bool,
+    /// May the assistant change things, or only read?
+    #[serde(default)]
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectDone {
+    /// The new assistant's id, when it was approved.
+    pub agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,

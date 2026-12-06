@@ -53,6 +53,21 @@ two supported ways to keep it running.
   it read and merged, so a person typing at the same time loses nothing and
   their caret stays where it was.
 - **MCP tools so far:** `schema`, `search`, `get`, `save`, `update`.
+- **Assistants in the cloud** (Claude or ChatGPT on the web or a phone) sign
+  in with OAuth as the MCP authorization spec describes: discovery metadata,
+  dynamic client registration, PKCE, and access tokens that are refreshed.
+  There is no password. The person taps "Connect an assistant" in the app,
+  which opens a ten-minute window; an assistant that asks inside it appears
+  in the app with the site it returns to and a four-character code that is
+  also on the sign-in page, and gets in only on an answer signed by a paired
+  device. This is off unless the box has a public address:
+
+  ```
+  SPRITE_PUBLIC_URL=https://sprite.example.net   # what assistants are given, plus /mcp
+  SPRITE_PUBLIC_LISTEN=0.0.0.0:8080              # plain HTTP for a TLS front on the same machine
+  ```
+
+  The public listener serves sign-in and `/mcp` only, never the app API.
 
 Not in slice 1, by design: device-wrapped keys and 30-day leases, key holding
 and update swap in `sprite-init`, agent edits as suggestions, the other core

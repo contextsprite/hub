@@ -17,6 +17,8 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
         data_dir: dir.path().join("data"),
         listen: addr,
         advertised: addr.to_string(),
+        public_url: String::new(),
+        public_listen: None,
     };
     tokio::spawn(async move { sprited::run(config).await.unwrap() });
     wait_until_up(addr).await;

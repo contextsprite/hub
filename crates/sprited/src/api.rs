@@ -58,6 +58,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/agents", get(agents).post(agent_create))
         .route("/v1/agents/{id}", delete(agent_revoke))
         .route("/v1/access_log", get(access_log))
+        .route("/v1/connect", get(connect_state).post(connect_open))
+        .route("/v1/connect/{id}", post(connect_answer))
         .with_state(hub)
 }
 
@@ -253,4 +255,32 @@ struct LogQuery {
 async fn access_log(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<AccessEntry>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(store_for(&hub, &device)?.access_log(q.limit.unwrap_or(100).min(1000))?))
+}
+
+async fn connect_state(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<ConnectState> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.connect_state(&device.person_id)))
+}
+
+/// "Connect an assistant" was tapped: for a few minutes, an assistant may ask.
+async fn connect_open(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ConnectState> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    store_for(&hub, &device)?;
+    if hub.public_url.is_empty() {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "this Sprite has no public address, so an assistant in the cloud cannot reach it",
+        ));
+    }
+    Ok(Json(hub.connect_open(&device.person_id)))
+}
+
+async fn connect_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ConnectDone> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    store_for(&hub, &device)?;
+    let answer: ConnectAnswer = parse(&body)?;
+    match hub.connect_answer(&device.person_id, &id, answer.approve, answer.write)? {
+        Some(agent_id) => Ok(Json(ConnectDone { agent_id })),
+        None => Err(ApiErr::new(StatusCode::NOT_FOUND, "that request is no longer waiting")),
+    }
 }

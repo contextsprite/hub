@@ -52,6 +52,10 @@ pub struct Hub {
     pub fingerprint: String,
     /// `host:port` to print in the claim link; may be empty.
     pub advertised: String,
+    /// `https://host[:port]` at which assistants in a provider's cloud reach
+    /// this box; empty when it has no public address.
+    pub public_url: String,
+    pub(crate) connect: Mutex<crate::oauth::Connect>,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -60,7 +64,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn open(dir: &Path, advertised: &str) -> Result<Arc<Self>> {
+    pub fn open(dir: &Path, advertised: &str, public_url: &str) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir.join("people")).with_context(|| format!("create {}", dir.display()))?;
         let (cert_pem, key_pem, cert_der) = load_or_make_cert(&dir.join("tls"))?;
         let db = Connection::open(dir.join("box.db"))?;
@@ -71,7 +75,11 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, public_key TEXT NOT NULL,
                created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-               created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);",
+               created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS oauth_clients (id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
+               created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS oauth_tokens (agent_id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+               access_hash TEXT NOT NULL UNIQUE, access_expires INTEGER NOT NULL, refresh_hash TEXT NOT NULL UNIQUE);",
         )?;
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
@@ -88,6 +96,8 @@ impl Hub {
             key_pem,
             fingerprint: sha256_hex(&cert_der),
             advertised: advertised.to_string(),
+            public_url: public_url.trim().trim_end_matches('/').to_string(),
+            connect: Mutex::new(Default::default()),
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),
@@ -97,7 +107,7 @@ impl Hub {
         Ok(Arc::new(hub))
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.box_db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -295,6 +305,14 @@ impl Hub {
     // ---- agents ----
 
     pub fn agent_create(&self, person_id: &str, name: &str, grants: &[Grant]) -> Result<AgentCreated> {
+        let token = format!("sprite_{}", hex::encode(random_bytes::<32>()));
+        let (agent_id, grants) = self.agent_register(person_id, name, grants, Some(&token))?;
+        Ok(AgentCreated { agent_id, token, grants })
+    }
+
+    /// Record a new agent. With no token of its own it signs in through
+    /// OAuth, and its tokens live in `oauth_tokens`.
+    pub(crate) fn agent_register(&self, person_id: &str, name: &str, grants: &[Grant], token: Option<&str>) -> Result<(String, Vec<Grant>)> {
         let store = self.store(person_id).ok_or_else(|| anyhow!("locked"))?;
         let name = name.trim();
         if name.is_empty() {
@@ -317,40 +335,55 @@ impl Hub {
             grants.to_vec()
         };
         let agent_id = new_id("a");
-        let token = format!("sprite_{}", hex::encode(random_bytes::<32>()));
+        // The column is unique and never empty; an OAuth agent gets a value no token hashes to.
+        let token_hash = token.map(|t| sha256_hex(t.as_bytes())).unwrap_or_else(|| format!("oauth:{agent_id}"));
         store.agent_add(&agent_id, name, &grants)?;
         self.db().execute(
             "INSERT INTO agents (id, person_id, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![agent_id, person_id, sha256_hex(token.as_bytes()), now() as i64],
+            params![agent_id, person_id, token_hash, now() as i64],
         )?;
-        Ok(AgentCreated { agent_id, token, grants })
+        Ok((agent_id, grants))
     }
 
     pub fn agent_revoke(&self, person_id: &str, agent_id: &str) -> Result<bool> {
         let n = self
             .db()
             .execute("UPDATE agents SET revoked = 1 WHERE id = ?1 AND person_id = ?2", [agent_id, person_id])?;
+        if n > 0 {
+            self.db().execute("DELETE FROM oauth_tokens WHERE agent_id = ?1", [agent_id])?;
+        }
         if let Some(store) = self.store(person_id) {
             store.agent_revoke(agent_id)?;
         }
         Ok(n > 0)
     }
 
+    /// The agent a bearer token belongs to: a bridge's own token, or an
+    /// OAuth access token that has not expired.
     pub fn agent_by_token(&self, token: &str) -> Option<AgentRef> {
-        self.db()
-            .query_row(
-                "SELECT id, person_id FROM agents WHERE token_hash = ?1 AND revoked = 0",
-                [sha256_hex(token.as_bytes())],
-                |r| {
-                    Ok(AgentRef {
-                        agent_id: r.get(0)?,
-                        person_id: r.get(1)?,
-                    })
-                },
-            )
+        let hash = sha256_hex(token.as_bytes());
+        let db = self.db();
+        let found = |r: &rusqlite::Row<'_>| {
+            Ok(AgentRef {
+                agent_id: r.get(0)?,
+                person_id: r.get(1)?,
+            })
+        };
+        db.query_row("SELECT id, person_id FROM agents WHERE token_hash = ?1 AND revoked = 0", [&hash], found)
             .optional()
             .ok()
             .flatten()
+            .or_else(|| {
+                db.query_row(
+                    "SELECT a.id, a.person_id FROM oauth_tokens t JOIN agents a ON a.id = t.agent_id
+                     WHERE t.access_hash = ?1 AND t.access_expires > ?2 AND a.revoked = 0",
+                    params![hash, now() as i64],
+                    found,
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
     }
 }
 
