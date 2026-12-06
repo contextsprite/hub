@@ -27,7 +27,13 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
         wait_until_up(addr).await;
         let (code, _) = phone.send("GET", "/v1/notes", None).await;
         assert_eq!(code, 423, "a restarted box holds no key");
-        let (code, body) = phone.send("POST", "/v1/unlock", Some(serde_json::json!({ "data_key": phone.data_key, "household_key": phone.household_key }))).await;
+        let (code, body) = phone
+            .send(
+                "POST",
+                "/v1/unlock",
+                Some(serde_json::json!({ "data_key": phone.data_key, "household_key": phone.household_key })),
+            )
+            .await;
         assert_eq!(code, 200, "{body}");
     }
     let list: NoteList = phone.get("/v1/notes").await;

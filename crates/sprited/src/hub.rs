@@ -134,7 +134,11 @@ impl Hub {
     }
 
     fn claim_link(&self, code: &str) -> ClaimLink {
-        ClaimLink { addr: self.advertised.clone(), fingerprint: self.fingerprint.clone(), code: code.to_string() }
+        ClaimLink {
+            addr: self.advertised.clone(),
+            fingerprint: self.fingerprint.clone(),
+            code: code.to_string(),
+        }
     }
 
     /// The code and link to print in the log, while the box is unclaimed.
@@ -193,7 +197,10 @@ impl Hub {
         let household = Store::open(&self.dir.join("household.db"), &household_key, true).map_err(other)?;
 
         (|| -> Result<()> {
-            db.execute("INSERT INTO people (id, role, created_at) VALUES (?1, 'admin', ?2)", params![person_id, now() as i64])?;
+            db.execute(
+                "INSERT INTO people (id, role, created_at) VALUES (?1, 'admin', ?2)",
+                params![person_id, now() as i64],
+            )?;
             db.execute(
                 "INSERT INTO devices (id, person_id, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![device_id, person_id, req.device_key.trim(), now() as i64],
@@ -221,14 +228,24 @@ impl Hub {
     pub fn device(&self, device_id: &str) -> Result<Option<Device>> {
         Ok(self
             .db()
-            .query_row("SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0", [device_id], |r| {
-                Ok(Device { device_id: r.get(0)?, person_id: r.get(1)?, public_key: r.get(2)? })
-            })
+            .query_row(
+                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0",
+                [device_id],
+                |r| {
+                    Ok(Device {
+                        device_id: r.get(0)?,
+                        person_id: r.get(1)?,
+                        public_key: r.get(2)?,
+                    })
+                },
+            )
             .optional()?)
     }
 
     pub fn role(&self, person_id: &str) -> String {
-        self.db().query_row("SELECT role FROM people WHERE id = ?1", [person_id], |r| r.get(0)).unwrap_or_default()
+        self.db()
+            .query_row("SELECT role FROM people WHERE id = ?1", [person_id], |r| r.get(0))
+            .unwrap_or_default()
     }
 
     // ---- locking ----
@@ -238,7 +255,11 @@ impl Hub {
     }
 
     pub fn state(&self, person_id: &str) -> BoxState {
-        if self.open.lock().unwrap().contains_key(person_id) { BoxState::Ready } else { BoxState::Locked }
+        if self.open.lock().unwrap().contains_key(person_id) {
+            BoxState::Ready
+        } else {
+            BoxState::Locked
+        }
     }
 
     /// The person's store, when one of their devices has unlocked it since
@@ -280,7 +301,13 @@ impl Hub {
             bail!("an agent needs a name");
         }
         let grants: Vec<Grant> = if grants.is_empty() {
-            OWN_TYPES.iter().map(|t| Grant { kind: t.to_string(), access: "write".into() }).collect()
+            OWN_TYPES
+                .iter()
+                .map(|t| Grant {
+                    kind: t.to_string(),
+                    access: "write".into(),
+                })
+                .collect()
         } else {
             for g in grants {
                 if g.access != "read" && g.access != "write" {
@@ -300,7 +327,9 @@ impl Hub {
     }
 
     pub fn agent_revoke(&self, person_id: &str, agent_id: &str) -> Result<bool> {
-        let n = self.db().execute("UPDATE agents SET revoked = 1 WHERE id = ?1 AND person_id = ?2", [agent_id, person_id])?;
+        let n = self
+            .db()
+            .execute("UPDATE agents SET revoked = 1 WHERE id = ?1 AND person_id = ?2", [agent_id, person_id])?;
         if let Some(store) = self.store(person_id) {
             store.agent_revoke(agent_id)?;
         }
@@ -312,7 +341,12 @@ impl Hub {
             .query_row(
                 "SELECT id, person_id FROM agents WHERE token_hash = ?1 AND revoked = 0",
                 [sha256_hex(token.as_bytes())],
-                |r| Ok(AgentRef { agent_id: r.get(0)?, person_id: r.get(1)? }),
+                |r| {
+                    Ok(AgentRef {
+                        agent_id: r.get(0)?,
+                        person_id: r.get(1)?,
+                    })
+                },
             )
             .optional()
             .ok()
@@ -339,7 +373,12 @@ fn new_claim_code() -> String {
 }
 
 fn same_code(expected: &str, given: &str) -> bool {
-    let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect::<Vec<_>>();
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+    };
     let (a, b) = (norm(expected), norm(given));
     // Compare every character, so timing says nothing about where they differ.
     a.len() == b.len() && !a.is_empty() && a.iter().zip(&b).fold(0u32, |acc, (x, y)| acc | (*x as u32 ^ *y as u32)) == 0

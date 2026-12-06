@@ -93,14 +93,7 @@ fn signing_input(method: &str, path_and_query: &str, time: u64, body: &[u8]) -> 
     format!("sprite-v1\n{}\n{}\n{}\n{}", method.to_ascii_uppercase(), path_and_query, time, sha256_hex(body))
 }
 
-pub fn verify_request(
-    public_b64: &str,
-    method: &str,
-    path_and_query: &str,
-    time: u64,
-    body: &[u8],
-    signature_b64: &str,
-) -> Result<(), ProtoError> {
+pub fn verify_request(public_b64: &str, method: &str, path_and_query: &str, time: u64, body: &[u8], signature_b64: &str) -> Result<(), ProtoError> {
     let key: [u8; 32] = unb64(public_b64)?.try_into().map_err(|_| ProtoError::KeyLength)?;
     let key = VerifyingKey::from_bytes(&key).map_err(|_| ProtoError::KeyLength)?;
     let sig: [u8; 64] = unb64(signature_b64)?.try_into().map_err(|_| ProtoError::Signature)?;
@@ -125,7 +118,11 @@ impl ClaimLink {
 
     pub fn parse(url: &str) -> Result<Self, ProtoError> {
         let query = url.trim().strip_prefix("sprite://claim?").ok_or(ProtoError::Link)?;
-        let mut link = ClaimLink { addr: String::new(), fingerprint: String::new(), code: String::new() };
+        let mut link = ClaimLink {
+            addr: String::new(),
+            fingerprint: String::new(),
+            code: String::new(),
+        };
         for pair in query.split('&') {
             match pair.split_once('=') {
                 Some(("addr", v)) => link.addr = v.to_string(),
@@ -352,7 +349,11 @@ mod tests {
 
     #[test]
     fn claim_link_round_trip() {
-        let link = ClaimLink { addr: "192.168.1.20:8443".into(), fingerprint: "ab".repeat(32), code: "K7QX-2MFD".into() };
+        let link = ClaimLink {
+            addr: "192.168.1.20:8443".into(),
+            fingerprint: "ab".repeat(32),
+            code: "K7QX-2MFD".into(),
+        };
         assert_eq!(ClaimLink::parse(&link.to_url()).unwrap(), link);
         assert!(ClaimLink::parse("https://example.com").is_err());
         assert_eq!(short_fingerprint(&link.fingerprint), "ABAB ABAB ABAB ABAB");

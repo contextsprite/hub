@@ -28,7 +28,9 @@ impl Config {
         let var = |k: &str, default: &str| std::env::var(k).unwrap_or_else(|_| default.to_string());
         Ok(Config {
             data_dir: PathBuf::from(var("SPRITE_DATA", "/data")),
-            listen: var("SPRITE_LISTEN", "0.0.0.0:8443").parse().context("SPRITE_LISTEN must be an address such as 0.0.0.0:8443")?,
+            listen: var("SPRITE_LISTEN", "0.0.0.0:8443")
+                .parse()
+                .context("SPRITE_LISTEN must be an address such as 0.0.0.0:8443")?,
             advertised: var("SPRITE_ADDR", ""),
         })
     }

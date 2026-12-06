@@ -36,7 +36,11 @@ impl BoxProc {
             .stdout(Stdio::null())
             .spawn()
             .expect("start sprited");
-        let me = BoxProc { child, dir: dir.to_path_buf(), addr };
+        let me = BoxProc {
+            child,
+            dir: dir.to_path_buf(),
+            addr,
+        };
         wait_until_up(addr).await;
         me
     }
@@ -104,11 +108,24 @@ impl Phone {
         let http = pinned_client(addr, &info.cert_pem);
         let base = format!("https://{TLS_NAME}:{}", addr.port());
         let key = DeviceKey::generate();
-        let req = ClaimRequest { code: link.code.clone(), person_name: person.into(), device_name: "Test phone".into(), device_key: key.public_b64() };
+        let req = ClaimRequest {
+            code: link.code.clone(),
+            person_name: person.into(),
+            device_name: "Test phone".into(),
+            device_key: key.public_b64(),
+        };
         let resp = http.post(format!("{base}/v1/claim")).json(&req).send().await.unwrap();
         assert_eq!(resp.status(), 200, "claim");
         let done: ClaimResponse = resp.json().await.unwrap();
-        Phone { http, base, key, device_id: done.device_id, person_id: done.person_id, data_key: done.data_key, household_key: done.household_key }
+        Phone {
+            http,
+            base,
+            key,
+            device_id: done.device_id,
+            person_id: done.person_id,
+            data_key: done.data_key,
+            household_key: done.household_key,
+        }
     }
 
     pub async fn send(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -142,7 +159,11 @@ impl Phone {
     /// Send this copy's updates and merge what comes back.
     pub async fn sync(&self, id: &str, note: &sprite_notes::Note, box_vv: &str) -> SyncResponse {
         let box_vv = unb64(box_vv).unwrap();
-        let req = SyncRequest { kind: "note".into(), have: b64(&note.version_vector()), updates: b64(&note.updates_since(&box_vv).unwrap()) };
+        let req = SyncRequest {
+            kind: "note".into(),
+            have: b64(&note.version_vector()),
+            updates: b64(&note.updates_since(&box_vv).unwrap()),
+        };
         let resp: SyncResponse = self.post(&format!("/v1/notes/{id}/sync"), req).await;
         note.merge(&unb64(&resp.updates).unwrap()).unwrap();
         resp
@@ -157,12 +178,17 @@ impl Agent {
     pub async fn connect(addr: SocketAddr, cert_pem: &str, token: &str) -> Self {
         let config = StreamableHttpClientTransportConfig::with_uri(format!("https://{TLS_NAME}:{}/mcp", addr.port())).auth_header(token);
         let transport = StreamableHttpClientTransport::with_client(pinned_client(addr, cert_pem), config);
-        Agent { client: ().serve(transport).await.expect("MCP client connects") }
+        Agent {
+            client: ().serve(transport).await.expect("MCP client connects"),
+        }
     }
 
     pub async fn call_raw(&self, tool: &str, args: Value) -> CallToolResult {
         let Value::Object(args) = args else { panic!("arguments are an object") };
-        self.client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args)).await.expect("tool call")
+        self.client
+            .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args))
+            .await
+            .expect("tool call")
     }
 
     /// Call a tool that should succeed and parse its JSON answer.
@@ -183,5 +209,11 @@ impl Agent {
 
 pub fn text_of(result: &CallToolResult) -> String {
     let value = serde_json::to_value(result).unwrap();
-    value["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
+    value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }

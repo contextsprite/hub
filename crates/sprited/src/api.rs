@@ -111,9 +111,10 @@ async fn claim(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<ClaimResponse> {
             Ok(Json(done))
         }
         Err(ClaimError::AlreadyClaimed) => Err(ApiErr::new(StatusCode::CONFLICT, "this Sprite is already claimed")),
-        Err(ClaimError::Paused { seconds }) => {
-            Err(ApiErr::new(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong codes; try again in {} minutes", seconds.div_ceil(60))))
-        }
+        Err(ClaimError::Paused { seconds }) => Err(ApiErr::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many wrong codes; try again in {} minutes", seconds.div_ceil(60)),
+        )),
         Err(ClaimError::WrongCode) => Err(ApiErr::new(StatusCode::FORBIDDEN, "wrong claim code")),
         Err(ClaimError::Expired) => Err(ApiErr::new(StatusCode::FORBIDDEN, "the claim code has expired; restart Sprite for a new one")),
         Err(ClaimError::Bad(msg)) => Err(ApiErr::bad(msg)),
@@ -174,11 +175,21 @@ async fn note_sync(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
     let before = store.note(&id)?.map(|v| v.summary.vv);
     let (back, summary) = store
         .note_sync(&id, &req.kind, &have, &updates, &format!("device:{}", device.device_id))
-        .map_err(|e| if e.to_string() == "no such note" { ApiErr::new(StatusCode::NOT_FOUND, "no such note") } else { e.into() })?;
+        .map_err(|e| {
+            if e.to_string() == "no such note" {
+                ApiErr::new(StatusCode::NOT_FOUND, "no such note")
+            } else {
+                e.into()
+            }
+        })?;
     if before.as_deref() != Some(summary.vv.as_str()) {
         hub.bump();
     }
-    Ok(Json(SyncResponse { updates: b64(&back), vv: summary.vv.clone(), summary }))
+    Ok(Json(SyncResponse {
+        updates: b64(&back),
+        vv: summary.vv.clone(),
+        summary,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -218,7 +229,14 @@ async fn agent_create(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, hea
     Ok(Json(hub.agent_create(&device.person_id, &req.name, &req.grants)?))
 }
 
-async fn agent_revoke(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+async fn agent_revoke(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     if !hub.agent_revoke(&device.person_id, &id)? {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such agent"));

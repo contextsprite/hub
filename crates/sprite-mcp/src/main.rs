@@ -61,7 +61,12 @@ async fn main() -> Result<()> {
     let path = std::env::args().nth(1).ok_or_else(|| anyhow!("usage: sprite-mcp <config.json>"))?;
     let config: Config = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?)
         .with_context(|| format!("{path} is not a Sprite agent config"))?;
-    let addr = config.addr.to_socket_addrs().with_context(|| format!("resolve {}", config.addr))?.next().ok_or_else(|| anyhow!("no address for {}", config.addr))?;
+    let addr = config
+        .addr
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {}", config.addr))?
+        .next()
+        .ok_or_else(|| anyhow!("no address for {}", config.addr))?;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::builder()

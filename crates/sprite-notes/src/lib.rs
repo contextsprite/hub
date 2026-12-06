@@ -16,8 +16,7 @@ mod markdown;
 
 use loro::cursor::{Cursor, PosType, Side};
 use loro::{
-    Container, ContainerTrait, ExportMode, Frontiers, LoroDoc, LoroMap, LoroMovableList, LoroText, LoroValue,
-    UpdateOptions, ValueOrContainer, VersionVector,
+    Container, ContainerTrait, ExportMode, Frontiers, LoroDoc, LoroMap, LoroMovableList, LoroText, LoroValue, UpdateOptions, ValueOrContainer, VersionVector,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,7 +135,10 @@ pub enum Edit {
     },
     /// Replace a block's whole text. Applied as a diff, so unchanged parts
     /// keep their authors and concurrent edits to them survive.
-    SetText { block: String, text: String },
+    SetText {
+        block: String,
+        text: String,
+    },
     /// Replace the first occurrence of `find` inside one block.
     ReplaceText {
         block: String,
@@ -155,7 +157,10 @@ pub enum Edit {
         offset: usize,
         len: usize,
     },
-    SetChecked { block: String, checked: bool },
+    SetChecked {
+        block: String,
+        checked: bool,
+    },
     SetKind {
         block: String,
         kind: BlockKind,
@@ -167,10 +172,17 @@ pub enum Edit {
         #[serde(rename = "at")]
         place: Place,
     },
-    DeleteBlock { block: String },
-    SetTitle { title: String },
+    DeleteBlock {
+        block: String,
+    },
+    SetTitle {
+        title: String,
+    },
     /// Set a typed field such as `status` or `due_at`; last write wins.
-    SetField { key: String, value: String },
+    SetField {
+        key: String,
+        value: String,
+    },
 }
 
 /// What one import changed, so an editor can redraw only those blocks.
@@ -299,9 +311,7 @@ impl Note {
                 let Some(id) = map_str(&m, "id") else { continue };
                 out.push(Block {
                     id,
-                    kind: map_str(&m, "kind")
-                        .and_then(|k| BlockKind::parse(&k))
-                        .unwrap_or(BlockKind::Paragraph),
+                    kind: map_str(&m, "kind").and_then(|k| BlockKind::parse(&k)).unwrap_or(BlockKind::Paragraph),
                     level: map_i64(&m, "level").unwrap_or(0).clamp(0, 255) as u8,
                     checked: map_bool(&m, "checked").unwrap_or(false),
                     text: text_of(&m).map(|t| t.to_string()).unwrap_or_default(),
@@ -312,10 +322,7 @@ impl Note {
     }
 
     pub fn block(&self, id: &str) -> Result<Block> {
-        self.blocks()
-            .into_iter()
-            .find(|b| b.id == id)
-            .ok_or_else(|| NoteError::NoBlock(id.to_string()))
+        self.blocks().into_iter().find(|b| b.id == id).ok_or_else(|| NoteError::NoBlock(id.to_string()))
     }
 
     pub fn to_markdown(&self) -> String {
@@ -403,14 +410,20 @@ impl Note {
             Edit::InsertText { block, offset, text } => {
                 let t = self.block_text(block)?;
                 if *offset > t.len_utf16() {
-                    return Err(NoteError::BadOffset { block: block.clone(), offset: *offset });
+                    return Err(NoteError::BadOffset {
+                        block: block.clone(),
+                        offset: *offset,
+                    });
                 }
                 t.insert_utf16(*offset, text)?;
             }
             Edit::DeleteText { block, offset, len } => {
                 let t = self.block_text(block)?;
                 if offset + len > t.len_utf16() {
-                    return Err(NoteError::BadOffset { block: block.clone(), offset: *offset });
+                    return Err(NoteError::BadOffset {
+                        block: block.clone(),
+                        offset: *offset,
+                    });
                 }
                 t.delete_utf16(*offset, *len)?;
             }
@@ -467,13 +480,8 @@ impl Note {
         if frontiers.is_empty() || frontiers.encode() != version {
             return Err(NoteError::UnknownVersion);
         }
-        let base = self
-            .doc
-            .frontiers_to_vv(&frontiers)
-            .ok_or(NoteError::UnknownVersion)?;
-        let fork = Note::wrap(
-            self.doc.fork_at(&frontiers).map_err(|_| NoteError::UnknownVersion)?,
-        );
+        let base = self.doc.frontiers_to_vv(&frontiers).ok_or(NoteError::UnknownVersion)?;
+        let fork = Note::wrap(self.doc.fork_at(&frontiers).map_err(|_| NoteError::UnknownVersion)?);
         let peer = fork.doc.peer_id();
         fork.set_writer(peer, author)?;
         let created = fork.apply(edits)?;
@@ -529,8 +537,7 @@ impl Note {
         let after = self.blocks();
         let mut changed = Changed {
             title: title != self.title(),
-            structure: before.len() != after.len()
-                || before.iter().zip(&after).any(|(a, b)| a.id != b.id),
+            structure: before.len() != after.len() || before.iter().zip(&after).any(|(a, b)| a.id != b.id),
             blocks: Vec::new(),
         };
         for b in &after {
@@ -546,10 +553,11 @@ impl Note {
     /// selection) before merging remote edits.
     pub fn anchor(&self, block: &str, utf16_offset: usize) -> Result<Anchor> {
         let t = self.block_text(block)?;
-        let bad = || NoteError::BadOffset { block: block.to_string(), offset: utf16_offset };
-        let pos = t
-            .convert_pos(utf16_offset, PosType::Utf16, PosType::Unicode)
-            .ok_or_else(bad)?;
+        let bad = || NoteError::BadOffset {
+            block: block.to_string(),
+            offset: utf16_offset,
+        };
+        let pos = t.convert_pos(utf16_offset, PosType::Utf16, PosType::Unicode).ok_or_else(bad)?;
         // An anchor at the end of the text sticks to the character before it,
         // so text another writer appends doesn't drag the caret along.
         let len = t.len_unicode();

@@ -56,12 +56,19 @@ pub async fn require_agent(State(hub): State<Arc<Hub>>, mut req: Request, next: 
             req.extensions_mut().insert(agent);
             next.run(req).await
         }
-        None => (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "a Sprite agent token is required\n").into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "a Sprite agent token is required\n",
+        )
+            .into_response(),
     }
 }
 
 fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
-    let Value::Object(schema) = schema else { unreachable!("tool schemas are objects") };
+    let Value::Object(schema) = schema else {
+        unreachable!("tool schemas are objects")
+    };
     Tool::new(name, description, Arc::new(schema))
 }
 
@@ -140,7 +147,10 @@ struct Caller {
 
 impl Caller {
     fn can(&self, kind: &str, write: bool) -> bool {
-        self.info.grants.iter().any(|g| g.kind == kind && (g.access == "write" || (!write && g.access == "read")))
+        self.info
+            .grants
+            .iter()
+            .any(|g| g.kind == kind && (g.access == "write" || (!write && g.access == "read")))
     }
 
     fn readable(&self) -> Vec<String> {
@@ -155,7 +165,9 @@ impl Caller {
 type ToolResult = Result<Value, String>;
 
 fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    args.get(key).and_then(Value::as_str).ok_or_else(|| format!("`{key}` is required and must be a string"))
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{key}` is required and must be a string"))
 }
 
 fn note_json(view: &NoteView) -> Value {
@@ -260,7 +272,9 @@ impl SpriteMcp {
             return Err("nothing to do: give `edits`, `archive`, or both".into());
         }
         let existing = caller.store.note(id).map_err(|e| e.to_string())?.filter(|v| caller.can(&v.summary.kind, false));
-        let Some(existing) = existing else { return Err(format!("no item with id {id}")) };
+        let Some(existing) = existing else {
+            return Err(format!("no item with id {id}"));
+        };
         if !caller.can(&existing.summary.kind, true) {
             return Err(format!("you may read `{}` but not change it", existing.summary.kind));
         }
@@ -345,7 +359,9 @@ impl ServerHandler for SpriteMcp {
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
-        let _ = caller.store.log_access(&caller.info.agent_id, &caller.info.name, &name, &detail(&name, &args), result.is_ok());
+        let _ = caller
+            .store
+            .log_access(&caller.info.agent_id, &caller.info.name, &name, &detail(&name, &args), result.is_ok());
         match result {
             Ok(value) => Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&value).unwrap_or_default())]).into()),
             Err(text) => fail(&text),

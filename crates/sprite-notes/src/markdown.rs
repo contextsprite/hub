@@ -58,7 +58,12 @@ pub fn parse_markdown(md: &str) -> Vec<NewBlock> {
 
     fn flush(para: &mut Vec<&str>, out: &mut Vec<NewBlock>) {
         if !para.is_empty() {
-            out.push(NewBlock { kind: BlockKind::Paragraph, level: 0, checked: false, text: para.join("\n") });
+            out.push(NewBlock {
+                kind: BlockKind::Paragraph,
+                level: 0,
+                checked: false,
+                text: para.join("\n"),
+            });
             para.clear();
         }
     }
@@ -66,7 +71,12 @@ pub fn parse_markdown(md: &str) -> Vec<NewBlock> {
     for line in md.lines() {
         if let Some(lines) = code.as_mut() {
             if line.trim_start().starts_with("```") {
-                out.push(NewBlock { kind: BlockKind::Code, level: 0, checked: false, text: lines.join("\n") });
+                out.push(NewBlock {
+                    kind: BlockKind::Code,
+                    level: 0,
+                    checked: false,
+                    text: lines.join("\n"),
+                });
                 code = None;
             } else {
                 lines.push(line);
@@ -82,14 +92,24 @@ pub fn parse_markdown(md: &str) -> Vec<NewBlock> {
             flush(&mut para, &mut out);
         } else if let Some((level, text)) = heading(trimmed) {
             flush(&mut para, &mut out);
-            out.push(NewBlock { kind: BlockKind::Heading, level, checked: false, text: text.to_string() });
+            out.push(NewBlock {
+                kind: BlockKind::Heading,
+                level,
+                checked: false,
+                text: text.to_string(),
+            });
         } else if let Some(rest) = bullet(trimmed) {
             flush(&mut para, &mut out);
             let (kind, checked, text) = match task(rest) {
                 Some((checked, text)) => (BlockKind::Task, checked, text),
                 None => (BlockKind::ListItem, false, rest),
             };
-            out.push(NewBlock { kind, level: indent, checked, text: text.to_string() });
+            out.push(NewBlock {
+                kind,
+                level: indent,
+                checked,
+                text: text.to_string(),
+            });
         } else if let Some(rest) = trimmed.strip_prefix('>') {
             flush(&mut para, &mut out);
             let text = rest.strip_prefix(' ').unwrap_or(rest);
@@ -99,7 +119,12 @@ pub fn parse_markdown(md: &str) -> Vec<NewBlock> {
                     last.text.push('\n');
                     last.text.push_str(text);
                 }
-                _ => out.push(NewBlock { kind: BlockKind::Quote, level: 0, checked: false, text: text.to_string() }),
+                _ => out.push(NewBlock {
+                    kind: BlockKind::Quote,
+                    level: 0,
+                    checked: false,
+                    text: text.to_string(),
+                }),
             }
             // A blank line ends the quote: mark it by the paragraph flush above.
         } else {
@@ -107,7 +132,12 @@ pub fn parse_markdown(md: &str) -> Vec<NewBlock> {
         }
     }
     if let Some(lines) = code {
-        out.push(NewBlock { kind: BlockKind::Code, level: 0, checked: false, text: lines.join("\n") });
+        out.push(NewBlock {
+            kind: BlockKind::Code,
+            level: 0,
+            checked: false,
+            text: lines.join("\n"),
+        });
     }
     flush(&mut para, &mut out);
     out

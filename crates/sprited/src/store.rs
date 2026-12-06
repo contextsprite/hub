@@ -109,7 +109,8 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.db().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", [key, value])?;
+        self.db()
+            .execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", [key, value])?;
         Ok(())
     }
 
@@ -156,7 +157,11 @@ impl Store {
 
     fn load(db: &Connection, id: &str) -> Result<Option<NoteView>> {
         let row = db
-            .query_row("SELECT id, kind, title, updated_at, archived, snapshot FROM notes WHERE id = ?1", [id], Self::summary_row)
+            .query_row(
+                "SELECT id, kind, title, updated_at, archived, snapshot FROM notes WHERE id = ?1",
+                [id],
+                Self::summary_row,
+            )
             .optional()?;
         let Some((mut summary, snapshot)) = row else { return Ok(None) };
         let note = Note::open_read_only(&snapshot)?;
@@ -179,9 +184,19 @@ impl Store {
         )?;
         db.execute("DELETE FROM notes_fts WHERE id = ?1", [id])?;
         db.execute("INSERT INTO notes_fts (id, title, body) VALUES (?1, ?2, ?3)", [id, &title, &body])?;
-        db.execute("INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, ?3, ?4, ?5)", params![kind, id, op, at as i64, by])?;
+        db.execute(
+            "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kind, id, op, at as i64, by],
+        )?;
         let (kind, archived): (String, i64) = db.query_row("SELECT kind, archived FROM notes WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(NoteSummary { id: id.to_string(), kind, title, updated_at: at, archived: archived != 0, vv: b64(&note.version_vector()) })
+        Ok(NoteSummary {
+            id: id.to_string(),
+            kind,
+            title,
+            updated_at: at,
+            archived: archived != 0,
+            vv: b64(&note.version_vector()),
+        })
     }
 
     /// Merge a device's updates and return what the device lacks. Creates the
@@ -225,7 +240,13 @@ impl Store {
         let peer = u64::from_le_bytes(sprite_proto::random_bytes::<8>());
         let note = Note::from_markdown(peer, by, title, markdown)?;
         if !fields.is_empty() {
-            let edits: Vec<Edit> = fields.iter().map(|(k, v)| Edit::SetField { key: k.clone(), value: v.clone() }).collect();
+            let edits: Vec<Edit> = fields
+                .iter()
+                .map(|(k, v)| Edit::SetField {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect();
             note.apply(&edits)?;
         }
         let id = new_id("n");
@@ -242,7 +263,11 @@ impl Store {
         let mut db = self.db();
         let tx = db.transaction()?;
         let view = Self::load(&tx, id)?.ok_or_else(|| anyhow!("no item with id {id}"))?;
-        let created = if edits.is_empty() { Vec::new() } else { view.note.apply_at(version, by, edits)? };
+        let created = if edits.is_empty() {
+            Vec::new()
+        } else {
+            view.note.apply_at(version, by, edits)?
+        };
         let op = if archive == Some(true) { "archive" } else { "put" };
         let summary = Self::persist(&tx, id, &view.summary.kind, &view.note, archive, op, by)?;
         tx.commit()?;
@@ -251,20 +276,24 @@ impl Store {
 
     pub fn search(&self, query: &str, kinds: &[String], limit: usize) -> Result<Vec<SearchHit>> {
         let db = self.db();
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
-            .collect();
+        let terms: Vec<String> = query.split_whitespace().map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
         let mut out = Vec::new();
         let mut push = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-            let hit = SearchHit { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, snippet: r.get(3)?, updated_at: r.get::<_, i64>(4)? as u64 };
+            let hit = SearchHit {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                snippet: r.get(3)?,
+                updated_at: r.get::<_, i64>(4)? as u64,
+            };
             if kinds.is_empty() || kinds.contains(&hit.kind) {
                 out.push(hit);
             }
             Ok(())
         };
         if terms.is_empty() {
-            let mut stmt = db.prepare("SELECT id, kind, title, substr(body, 1, 160), updated_at FROM notes WHERE archived = 0 ORDER BY updated_at DESC LIMIT 200")?;
+            let mut stmt =
+                db.prepare("SELECT id, kind, title, substr(body, 1, 160), updated_at FROM notes WHERE archived = 0 ORDER BY updated_at DESC LIMIT 200")?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 push(r)?;
@@ -297,7 +326,14 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare("SELECT seq, type, id, op, at, by FROM changes WHERE seq > ?1 ORDER BY seq LIMIT 500")?;
         let rows = stmt.query_map([seq as i64], |r| {
-            Ok(Change { seq: r.get::<_, i64>(0)? as u64, kind: r.get(1)?, id: r.get(2)?, op: r.get(3)?, at: r.get::<_, i64>(4)? as u64, by: r.get(5)? })
+            Ok(Change {
+                seq: r.get::<_, i64>(0)? as u64,
+                kind: r.get(1)?,
+                id: r.get(2)?,
+                op: r.get(3)?,
+                at: r.get::<_, i64>(4)? as u64,
+                by: r.get(5)?,
+            })
         })?;
         let changes: Vec<Change> = rows.collect::<rusqlite::Result<_>>()?;
         let seq = changes.last().map(|c| c.seq).unwrap_or(last_seq(&db)?.max(seq));
@@ -322,12 +358,24 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare("SELECT agent_id, name, grants, created_at, revoked FROM agents_info ORDER BY created_at")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
             let (agent_id, name, grants, created_at, revoked) = row?;
-            out.push(AgentInfo { agent_id, name, grants: serde_json::from_str(&grants)?, created_at: created_at as u64, revoked: revoked != 0 });
+            out.push(AgentInfo {
+                agent_id,
+                name,
+                grants: serde_json::from_str(&grants)?,
+                created_at: created_at as u64,
+                revoked: revoked != 0,
+            });
         }
         Ok(out)
     }
@@ -348,7 +396,13 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare("SELECT at, agent, tool, detail, ok FROM access_log ORDER BY id DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit as i64], |r| {
-            Ok(AccessEntry { at: r.get::<_, i64>(0)? as u64, agent: r.get(1)?, tool: r.get(2)?, detail: r.get(3)?, ok: r.get::<_, i64>(4)? != 0 })
+            Ok(AccessEntry {
+                at: r.get::<_, i64>(0)? as u64,
+                agent: r.get(1)?,
+                tool: r.get(2)?,
+                detail: r.get(3)?,
+                ok: r.get::<_, i64>(4)? != 0,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

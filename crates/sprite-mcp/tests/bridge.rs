@@ -13,18 +13,34 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
     let dir = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let config = sprited::Config { data_dir: dir.path().join("data"), listen: addr, advertised: addr.to_string() };
+    let config = sprited::Config {
+        data_dir: dir.path().join("data"),
+        listen: addr,
+        advertised: addr.to_string(),
+    };
     tokio::spawn(async move { sprited::run(config).await.unwrap() });
     wait_until_up(addr).await;
 
     let link = ClaimLink::parse(std::fs::read_to_string(dir.path().join("data/claim.txt")).unwrap().lines().nth(1).unwrap()).unwrap();
     let phone = Phone::claim(addr, &link, "Samira").await;
-    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants: vec![] }).await;
+    let created: AgentCreated = phone
+        .post(
+            "/v1/agents",
+            NewAgent {
+                name: "claude".into(),
+                grants: vec![],
+            },
+        )
+        .await;
     let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
 
     // The file the app writes when the person adds an agent.
     let config_path = dir.path().join("agent.json");
-    std::fs::write(&config_path, json!({ "addr": addr.to_string(), "cert_pem": info.cert_pem, "token": created.token }).to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        json!({ "addr": addr.to_string(), "cert_pem": info.cert_pem, "token": created.token }).to_string(),
+    )
+    .unwrap();
 
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sprite-mcp"));
     command.arg(&config_path);
@@ -44,7 +60,11 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
     assert_eq!(list.notes[0].title, "Through the bridge");
 
     // A bad token never gets as far as a tool list.
-    std::fs::write(&config_path, json!({ "addr": addr.to_string(), "cert_pem": info.cert_pem, "token": "sprite_wrong" }).to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        json!({ "addr": addr.to_string(), "cert_pem": info.cert_pem, "token": "sprite_wrong" }).to_string(),
+    )
+    .unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sprite-mcp"));
     command.arg(&config_path).stderr(std::process::Stdio::null());
     assert!(().serve(TokioChildProcess::new(command).unwrap()).await.is_err());
