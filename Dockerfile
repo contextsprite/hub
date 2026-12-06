@@ -12,6 +12,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/sprited target/release/sprite-init /out/
 
 FROM gcr.io/distroless/cc-debian12:nonroot
+LABEL org.opencontainers.image.source="https://github.com/contextsprite/hub" \
+      org.opencontainers.image.description="The ContextSprite box: your notes and context on a computer you own, with MCP for assistants."
 COPY --from=build /out/sprite-init /usr/bin/sprite-init
 COPY --from=build /out/sprited /usr/lib/sprite/sprited
 # The data folder holds the encrypted databases and the box's certificate.
