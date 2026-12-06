@@ -1,0 +1,361 @@
+//! The `/v1/` device API between a Sprite box and its apps.
+//!
+//! Every request after claiming is signed with the device's Ed25519 key.
+//! The box address and its certificate fingerprint come from the claim link
+//! or QR code, and the app pins that certificate.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The name in the box's certificate. Apps connect to the box's address but
+/// check the certificate against this name and the pinned fingerprint.
+pub const TLS_NAME: &str = "sprite.box";
+pub const DEFAULT_PORT: u16 = 8443;
+pub const API_VERSION: u32 = 1;
+
+pub const H_DEVICE: &str = "x-sprite-device";
+pub const H_TIME: &str = "x-sprite-time";
+pub const H_SIG: &str = "x-sprite-sig";
+/// How far a request's time may be from the box's clock, in seconds.
+pub const MAX_SKEW_SECS: u64 = 300;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtoError {
+    #[error("not valid base64")]
+    Base64,
+    #[error("wrong key length")]
+    KeyLength,
+    #[error("bad signature")]
+    Signature,
+    #[error("not a Sprite claim link")]
+    Link,
+}
+
+pub fn b64(bytes: &[u8]) -> String {
+    B64.encode(bytes)
+}
+
+pub fn unb64(s: &str) -> Result<Vec<u8>, ProtoError> {
+    B64.decode(s.trim()).map_err(|_| ProtoError::Base64)
+}
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).expect("the system has a random source");
+    out
+}
+
+/// A random id that sorts nowhere and collides never: 16 lowercase letters
+/// and digits after a short prefix, such as `n_4k2p…`.
+pub fn new_id(prefix: &str) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let raw: [u8; 16] = random_bytes();
+    let body: String = raw.iter().map(|b| ALPHABET[(b & 31) as usize] as char).collect();
+    format!("{prefix}_{body}")
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// A device's signing key. On a phone the private half lives in secure
+/// hardware where the platform allows; this type is the portable form.
+pub struct DeviceKey(SigningKey);
+
+impl DeviceKey {
+    pub fn generate() -> Self {
+        DeviceKey(SigningKey::from_bytes(&random_bytes::<32>()))
+    }
+
+    pub fn from_secret(secret: &[u8]) -> Result<Self, ProtoError> {
+        let bytes: [u8; 32] = secret.try_into().map_err(|_| ProtoError::KeyLength)?;
+        Ok(DeviceKey(SigningKey::from_bytes(&bytes)))
+    }
+
+    pub fn secret(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
+    pub fn public_b64(&self) -> String {
+        b64(self.0.verifying_key().as_bytes())
+    }
+
+    /// The value of the signature header for one request.
+    pub fn sign(&self, method: &str, path_and_query: &str, time: u64, body: &[u8]) -> String {
+        b64(&self.0.sign(signing_input(method, path_and_query, time, body).as_bytes()).to_bytes())
+    }
+}
+
+fn signing_input(method: &str, path_and_query: &str, time: u64, body: &[u8]) -> String {
+    format!("sprite-v1\n{}\n{}\n{}\n{}", method.to_ascii_uppercase(), path_and_query, time, sha256_hex(body))
+}
+
+pub fn verify_request(
+    public_b64: &str,
+    method: &str,
+    path_and_query: &str,
+    time: u64,
+    body: &[u8],
+    signature_b64: &str,
+) -> Result<(), ProtoError> {
+    let key: [u8; 32] = unb64(public_b64)?.try_into().map_err(|_| ProtoError::KeyLength)?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| ProtoError::KeyLength)?;
+    let sig: [u8; 64] = unb64(signature_b64)?.try_into().map_err(|_| ProtoError::Signature)?;
+    key.verify(signing_input(method, path_and_query, time, body).as_bytes(), &Signature::from_bytes(&sig))
+        .map_err(|_| ProtoError::Signature)
+}
+
+/// What the claim link and QR code in the box's log carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimLink {
+    /// `host:port`, empty when the box doesn't know its own address.
+    pub addr: String,
+    /// SHA-256 of the box's certificate, in hex.
+    pub fingerprint: String,
+    pub code: String,
+}
+
+impl ClaimLink {
+    pub fn to_url(&self) -> String {
+        format!("sprite://claim?addr={}&fp={}&code={}", self.addr, self.fingerprint, self.code)
+    }
+
+    pub fn parse(url: &str) -> Result<Self, ProtoError> {
+        let query = url.trim().strip_prefix("sprite://claim?").ok_or(ProtoError::Link)?;
+        let mut link = ClaimLink { addr: String::new(), fingerprint: String::new(), code: String::new() };
+        for pair in query.split('&') {
+            match pair.split_once('=') {
+                Some(("addr", v)) => link.addr = v.to_string(),
+                Some(("fp", v)) => link.fingerprint = v.to_ascii_lowercase(),
+                Some(("code", v)) => link.code = v.to_string(),
+                _ => {}
+            }
+        }
+        if link.fingerprint.len() != 64 || link.code.is_empty() {
+            return Err(ProtoError::Link);
+        }
+        Ok(link)
+    }
+}
+
+/// The first 16 hex digits of a fingerprint in groups of four, for a person
+/// to compare by eye.
+pub fn short_fingerprint(fingerprint_hex: &str) -> String {
+    fingerprint_hex
+        .chars()
+        .take(16)
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxState {
+    /// Nobody has claimed this box yet.
+    Unclaimed,
+    /// Running, but it holds no data key until a device unlocks it.
+    Locked,
+    Ready,
+}
+
+/// `GET /v1/info`, unsigned. Says nothing about what the box holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Info {
+    pub product: String,
+    pub version: String,
+    pub api: u32,
+    pub box_id: String,
+    pub claimed: bool,
+    /// The box's certificate, so an app that knows the fingerprint can pin it.
+    pub cert_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    pub code: String,
+    pub person_name: String,
+    pub device_name: String,
+    pub device_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimResponse {
+    pub box_id: String,
+    pub person_id: String,
+    pub device_id: String,
+    /// The person's data key and the household key, base64. The box keeps
+    /// them only in memory; the device stores them and sends them back to
+    /// unlock the box after a restart.
+    pub data_key: String,
+    pub household_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlockRequest {
+    pub data_key: String,
+    #[serde(default)]
+    pub household_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub state: BoxState,
+    pub box_id: String,
+    pub version: String,
+    pub person_id: String,
+    /// Empty while locked.
+    pub person_name: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Locked {
+    pub state: BoxState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSummary {
+    pub id: String,
+    /// `note`, `task` or `list_item`.
+    pub kind: String,
+    pub title: String,
+    /// Seconds since 1970, UTC.
+    pub updated_at: u64,
+    pub archived: bool,
+    /// What the box's copy has seen, base64, to compare with a local copy.
+    pub vv: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteList {
+    pub notes: Vec<NoteSummary>,
+    /// The change feed position this list is current to.
+    pub seq: u64,
+}
+
+/// `POST /v1/notes/{id}/sync`: both sides send what the other lacks. Safe to
+/// repeat, and it creates the note on the box when the box has never seen it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRequest {
+    /// Only read when the box doesn't have the note yet.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// What the device's copy has seen, base64. Empty for "send everything".
+    #[serde(default)]
+    pub have: String,
+    /// The device's updates the box may lack, base64. May be empty.
+    #[serde(default)]
+    pub updates: String,
+}
+
+fn default_kind() -> String {
+    "note".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResponse {
+    pub updates: String,
+    pub vv: String,
+    pub summary: NoteSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub seq: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    /// `put` or `archive`.
+    pub op: String,
+    pub at: u64,
+    /// Who wrote it: `device:<id>` or `agent:<name>`.
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Changes {
+    pub changes: Vec<Change>,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// `read` or `write` (write includes read).
+    pub access: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAgent {
+    pub name: String,
+    /// Empty means read and write on notes, tasks and list items.
+    #[serde(default)]
+    pub grants: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCreated {
+    pub agent_id: String,
+    /// Shown once. The box keeps only its hash.
+    pub token: String,
+    pub grants: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub agent_id: String,
+    pub name: String,
+    pub grants: Vec<Grant>,
+    pub created_at: u64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessEntry {
+    pub at: u64,
+    pub agent: String,
+    pub tool: String,
+    pub detail: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_request_verifies_and_a_changed_one_does_not() {
+        let key = DeviceKey::generate();
+        let sig = key.sign("post", "/v1/notes/n_1/sync", 1000, b"{}");
+        assert!(verify_request(&key.public_b64(), "POST", "/v1/notes/n_1/sync", 1000, b"{}", &sig).is_ok());
+        assert!(verify_request(&key.public_b64(), "POST", "/v1/notes/n_2/sync", 1000, b"{}", &sig).is_err());
+        assert!(verify_request(&key.public_b64(), "POST", "/v1/notes/n_1/sync", 1001, b"{}", &sig).is_err());
+        assert!(verify_request(&key.public_b64(), "POST", "/v1/notes/n_1/sync", 1000, b"{ }", &sig).is_err());
+        let other = DeviceKey::generate();
+        assert!(verify_request(&other.public_b64(), "POST", "/v1/notes/n_1/sync", 1000, b"{}", &sig).is_err());
+        let again = DeviceKey::from_secret(&key.secret()).unwrap();
+        assert_eq!(again.public_b64(), key.public_b64());
+    }
+
+    #[test]
+    fn claim_link_round_trip() {
+        let link = ClaimLink { addr: "192.168.1.20:8443".into(), fingerprint: "ab".repeat(32), code: "K7QX-2MFD".into() };
+        assert_eq!(ClaimLink::parse(&link.to_url()).unwrap(), link);
+        assert!(ClaimLink::parse("https://example.com").is_err());
+        assert_eq!(short_fingerprint(&link.fingerprint), "ABAB ABAB ABAB ABAB");
+        assert_ne!(new_id("n"), new_id("n"));
+    }
+}

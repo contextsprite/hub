@@ -1,0 +1,11 @@
+[package]
+name = "sprite-init"
+description = "The container's first process: starts sprited, passes signals on, and restarts it if it dies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+signal-hook = "0.3"

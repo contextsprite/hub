@@ -1,0 +1,187 @@
+//! A box started as a real process on a temporary data folder, a stand-in
+//! phone that speaks `/v1/` with a pinned certificate and signed requests,
+//! and an MCP client for an agent.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{RoleClient, ServiceExt};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sprite_proto::*;
+
+pub struct BoxProc {
+    child: Child,
+    pub dir: PathBuf,
+    pub addr: SocketAddr,
+}
+
+impl BoxProc {
+    /// `sprited` is the path of the binary to run.
+    pub async fn start(sprited: &str, dir: &Path) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let child = Command::new(sprited)
+            .env("SPRITE_DATA", dir)
+            .env("SPRITE_LISTEN", addr.to_string())
+            .env("SPRITE_ADDR", addr.to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start sprited");
+        let me = BoxProc { child, dir: dir.to_path_buf(), addr };
+        wait_until_up(addr).await;
+        me
+    }
+
+    /// Stop the process the way a host shutdown would.
+    pub fn stop(mut self) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let _ = self.child.wait();
+    }
+
+    pub fn claim_link(&self) -> ClaimLink {
+        let text = std::fs::read_to_string(self.dir.join("claim.txt")).expect("claim.txt");
+        ClaimLink::parse(text.lines().nth(1).expect("link line")).expect("claim link")
+    }
+}
+
+impl Drop for BoxProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub async fn wait_until_up(addr: SocketAddr) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    for _ in 0..200 {
+        if probe.get(format!("https://{addr}/v1/info")).send().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("sprited did not start");
+}
+
+/// An HTTP client that trusts only this box's certificate.
+pub fn pinned_client(addr: SocketAddr, cert_pem: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap()])
+        .resolve(TLS_NAME, addr)
+        .build()
+        .unwrap()
+}
+
+pub struct Phone {
+    pub http: reqwest::Client,
+    pub base: String,
+    pub key: DeviceKey,
+    pub device_id: String,
+    pub person_id: String,
+    pub data_key: String,
+    pub household_key: String,
+}
+
+impl Phone {
+    /// Check the box's certificate against the fingerprint in the claim
+    /// link, pin it, and claim the box.
+    pub async fn claim(addr: SocketAddr, link: &ClaimLink, person: &str) -> Self {
+        let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let info: Info = probe.get(format!("https://{addr}/v1/info")).send().await.unwrap().json().await.unwrap();
+        let der = sprited::hub::pem_to_der(&info.cert_pem).unwrap();
+        assert_eq!(sha256_hex(&der), link.fingerprint, "the certificate matches the claim link");
+        assert!(!info.claimed);
+
+        let http = pinned_client(addr, &info.cert_pem);
+        let base = format!("https://{TLS_NAME}:{}", addr.port());
+        let key = DeviceKey::generate();
+        let req = ClaimRequest { code: link.code.clone(), person_name: person.into(), device_name: "Test phone".into(), device_key: key.public_b64() };
+        let resp = http.post(format!("{base}/v1/claim")).json(&req).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "claim");
+        let done: ClaimResponse = resp.json().await.unwrap();
+        Phone { http, base, key, device_id: done.device_id, person_id: done.person_id, data_key: done.data_key, household_key: done.household_key }
+    }
+
+    pub async fn send(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let bytes = body.map(|b| serde_json::to_vec(&b).unwrap()).unwrap_or_default();
+        let time = sprited::now();
+        let req = self
+            .http
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header(H_DEVICE, &self.device_id)
+            .header(H_TIME, time.to_string())
+            .header(H_SIG, self.key.sign(method, path, time, &bytes))
+            .header("content-type", "application/json")
+            .body(bytes);
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> T {
+        let (status, body) = self.send("GET", path, None).await;
+        assert_eq!(status, 200, "GET {path}: {body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    pub async fn post<T: DeserializeOwned>(&self, path: &str, body: impl Serialize) -> T {
+        let (status, body) = self.send("POST", path, Some(serde_json::to_value(body).unwrap())).await;
+        assert_eq!(status, 200, "POST {path}: {body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// Send this copy's updates and merge what comes back.
+    pub async fn sync(&self, id: &str, note: &sprite_notes::Note, box_vv: &str) -> SyncResponse {
+        let box_vv = unb64(box_vv).unwrap();
+        let req = SyncRequest { kind: "note".into(), have: b64(&note.version_vector()), updates: b64(&note.updates_since(&box_vv).unwrap()) };
+        let resp: SyncResponse = self.post(&format!("/v1/notes/{id}/sync"), req).await;
+        note.merge(&unb64(&resp.updates).unwrap()).unwrap();
+        resp
+    }
+}
+
+pub struct Agent {
+    pub client: RunningService<RoleClient, ()>,
+}
+
+impl Agent {
+    pub async fn connect(addr: SocketAddr, cert_pem: &str, token: &str) -> Self {
+        let config = StreamableHttpClientTransportConfig::with_uri(format!("https://{TLS_NAME}:{}/mcp", addr.port())).auth_header(token);
+        let transport = StreamableHttpClientTransport::with_client(pinned_client(addr, cert_pem), config);
+        Agent { client: ().serve(transport).await.expect("MCP client connects") }
+    }
+
+    pub async fn call_raw(&self, tool: &str, args: Value) -> CallToolResult {
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        self.client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(args)).await.expect("tool call")
+    }
+
+    /// Call a tool that should succeed and parse its JSON answer.
+    pub async fn call(&self, tool: &str, args: Value) -> Value {
+        let result = self.call_raw(tool, args).await;
+        let text = text_of(&result);
+        assert_ne!(result.is_error, Some(true), "{tool} failed: {text}");
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("{tool} answered with JSON, got {text}"))
+    }
+
+    /// Call a tool that should refuse and return what it said.
+    pub async fn refused(&self, tool: &str, args: Value) -> String {
+        let result = self.call_raw(tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool} should refuse");
+        text_of(&result)
+    }
+}
+
+pub fn text_of(result: &CallToolResult) -> String {
+    let value = serde_json::to_value(result).unwrap();
+    value["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
+}

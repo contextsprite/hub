@@ -1,0 +1,22 @@
+# Sprite as a Podman Quadlet unit.
+# Copy to ~/.config/containers/systemd/sprite.container, then:
+#   systemctl --user daemon-reload && systemctl --user start sprite
+#   journalctl --user -u sprite          # shows the claim code
+[Unit]
+Description=Sprite
+
+[Container]
+Image=ghcr.io/theothermutahhir/sprite:latest
+ContainerName=sprite
+PublishPort=8443:8443
+Volume=sprite-data:/data
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+# Environment=SPRITE_ADDR=192.168.1.20:8443
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,59 @@
+# sprite-hub
+
+The Sprite box: a local-first personal data hub that runs as one container
+on a computer at home. Phones hold the keys; the box holds encrypted data
+and gives agents such as Claude a small set of MCP tools over it.
+
+The older Python hub lives in the `sprite` repo and is not changed by this work.
+
+## What is here
+
+| Crate | What it is |
+|---|---|
+| `crates/sprited` | The native host: encrypted store, keys in memory, the `/v1/` app API and the MCP server. |
+| `crates/sprite-init` | Process 1 in the container. Starts `sprited` and restarts it if it dies. |
+| `crates/sprite-notes` | Notes as Loro CRDTs: blocks, edits, merge, carets, Markdown. Shared with the apps. |
+| `crates/sprite-proto` | The `/v1/` types, claim links and request signing. Shared with the apps. |
+| `crates/sprite-mcp` | A small bridge so an agent on your computer (Claude Code, Claude Desktop) reaches the box over stdio. |
+| `crates/sprite-testkit` | Test helpers: a box on a temporary folder, a stand-in phone, an MCP agent. |
+
+`wit/` and `components/` are for the WASM components (workflow engine,
+connectors, plugins) that arrive from slice 3.
+
+## Try it
+
+```sh
+cargo test --workspace          # includes the zero-connector end-to-end run
+deploy/smoke.sh podman          # or docker: fresh container, claim, restart, unlock
+```
+
+Run a box and claim it with the stand-in phone from `sprite-apps`:
+
+```sh
+podman run -d --name sprite -p 8443:8443 -e SPRITE_ADDR=<this-host>:8443 -v sprite-data:/data sprite:smoke
+podman logs sprite              # claim code, box key, link and QR code
+```
+
+`deploy/compose.yaml` and `deploy/sprite.container` (Podman Quadlet) are the
+two supported ways to keep it running.
+
+## How it holds together (slice 1)
+
+- **Keys.** The box writes no key to disk. Each person has their own
+  SQLCipher database; the key is made when the box is claimed, returned to
+  the phone, and sent back by the phone after every restart. Until then the
+  API answers `423 {"state":"locked"}` and MCP tools answer one fixed sentence.
+- **Pairing.** A fresh box prints an 8-character claim code (24 hours, five
+  wrong tries pause claiming for ten minutes) and a link carrying the SHA-256
+  of its certificate. The app trusts only that certificate from then on.
+- **Devices** sign every request with an Ed25519 key. **Agents** each get
+  their own token, with per-type read and write grants, and every tool call
+  lands in the access log.
+- **Notes** are Loro documents. An agent's `update` is applied at the version
+  it read and merged, so a person typing at the same time loses nothing and
+  their caret stays where it was.
+- **MCP tools so far:** `schema`, `search`, `get`, `save`, `update`.
+
+Not in slice 1, by design: device-wrapped keys and 30-day leases, key holding
+and update swap in `sprite-init`, agent edits as suggestions, the other core
+types, the relay.

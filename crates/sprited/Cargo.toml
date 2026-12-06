@@ -1,0 +1,30 @@
+[package]
+name = "sprited"
+description = "The Sprite host: encrypted store, keys, MCP server and the app API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sprite-notes.workspace = true
+sprite-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rustls = "0.23"
+rcgen = "0.14"
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+rmcp = { version = "3.12", features = ["server", "transport-streamable-http-server"] }
+http = "1"
+qrcode = { version = "0.15", default-features = false }
+libc = "0.2"
+
+[dev-dependencies]
+sprite-testkit = { path = "../sprite-testkit" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+tempfile = "3"

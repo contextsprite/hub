@@ -1,0 +1,26 @@
+# Sprite on Docker or Podman Compose.
+#
+#   docker compose -f deploy/compose.yaml up -d
+#   docker compose -f deploy/compose.yaml logs sprite     # shows the claim code
+#
+# Set SPRITE_ADDR to this host's address on your home network so the claim
+# link and QR code carry it; without it the app asks for the address once.
+services:
+  sprite:
+    image: ghcr.io/theothermutahhir/sprite:latest
+    build: ..
+    container_name: sprite
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      SPRITE_ADDR: "${SPRITE_ADDR:-}"
+    volumes:
+      - sprite-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  sprite-data:

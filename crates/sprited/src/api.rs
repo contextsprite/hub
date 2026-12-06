@@ -1,0 +1,238 @@
+//! The `/v1/` device API. Every call after claiming is signed by a paired
+//! device; data calls answer 423 while that person's data is locked.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use sprite_proto::*;
+
+use crate::hub::{ClaimError, Device, Hub};
+use crate::now;
+use crate::store::Store;
+
+pub struct ApiErr(StatusCode, serde_json::Value);
+
+impl ApiErr {
+    fn new(code: StatusCode, msg: impl Into<String>) -> Self {
+        ApiErr(code, serde_json::json!({ "error": msg.into() }))
+    }
+    fn bad(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, msg)
+    }
+    fn locked() -> Self {
+        ApiErr(StatusCode::LOCKED, serde_json::json!({ "state": "locked" }))
+    }
+}
+
+impl IntoResponse for ApiErr {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiErr {
+    fn from(e: anyhow::Error) -> Self {
+        ApiErr::bad(e.to_string())
+    }
+}
+
+type Res<T> = Result<Json<T>, ApiErr>;
+
+pub fn router(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .route("/v1/info", get(info))
+        .route("/v1/claim", post(claim))
+        .route("/v1/status", get(status))
+        .route("/v1/unlock", post(unlock))
+        .route("/v1/lock", post(lock))
+        .route("/v1/notes", get(notes))
+        .route("/v1/notes/{id}/sync", post(note_sync))
+        .route("/v1/changes", get(changes))
+        .route("/v1/agents", get(agents).post(agent_create))
+        .route("/v1/agents/{id}", delete(agent_revoke))
+        .route("/v1/access_log", get(access_log))
+        .with_state(hub)
+}
+
+/// Check the device's signature over this exact request.
+fn authed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Device, ApiErr> {
+    let denied = || ApiErr::new(StatusCode::UNAUTHORIZED, "this request is not signed by a paired device");
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).ok_or_else(denied);
+    let device_id = header(H_DEVICE)?;
+    let time: u64 = header(H_TIME)?.parse().map_err(|_| denied())?;
+    let sig = header(H_SIG)?;
+    if time.abs_diff(now()) > MAX_SKEW_SECS {
+        return Err(ApiErr::new(StatusCode::UNAUTHORIZED, "the request's time is too far from the box's clock"));
+    }
+    let device = hub.device(device_id)?.ok_or_else(denied)?;
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+    verify_request(&device.public_key, method.as_str(), path, time, body, sig).map_err(|_| denied())?;
+    Ok(device)
+}
+
+fn store_for(hub: &Hub, device: &Device) -> Result<Arc<Store>, ApiErr> {
+    hub.store(&device.person_id).ok_or_else(ApiErr::locked)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiErr> {
+    serde_json::from_slice(body).map_err(|e| ApiErr::bad(format!("bad request body: {e}")))
+}
+
+fn decode(field: &str, value: &str) -> Result<Vec<u8>, ApiErr> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    unb64(value).map_err(|_| ApiErr::bad(format!("{field} is not base64")))
+}
+
+async fn info(State(hub): State<Arc<Hub>>) -> Json<Info> {
+    Json(Info {
+        product: "sprite".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        api: API_VERSION,
+        box_id: hub.box_id.clone(),
+        claimed: hub.claimed(),
+        cert_pem: hub.cert_pem.clone(),
+    })
+}
+
+async fn claim(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<ClaimResponse> {
+    let req: ClaimRequest = parse(&body)?;
+    match hub.claim(&req) {
+        Ok(done) => {
+            println!("sprited: claimed. The first device is paired and its person is the admin.");
+            Ok(Json(done))
+        }
+        Err(ClaimError::AlreadyClaimed) => Err(ApiErr::new(StatusCode::CONFLICT, "this Sprite is already claimed")),
+        Err(ClaimError::Paused { seconds }) => {
+            Err(ApiErr::new(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong codes; try again in {} minutes", seconds.div_ceil(60))))
+        }
+        Err(ClaimError::WrongCode) => Err(ApiErr::new(StatusCode::FORBIDDEN, "wrong claim code")),
+        Err(ClaimError::Expired) => Err(ApiErr::new(StatusCode::FORBIDDEN, "the claim code has expired; restart Sprite for a new one")),
+        Err(ClaimError::Bad(msg)) => Err(ApiErr::bad(msg)),
+        Err(ClaimError::Other(e)) => Err(ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn status(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Status> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let person_name = match hub.store(&device.person_id) {
+        Some(store) => store.meta("name")?.unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok(Json(Status {
+        state: hub.state(&device.person_id),
+        box_id: hub.box_id.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        role: hub.role(&device.person_id),
+        person_id: device.person_id,
+        person_name,
+    }))
+}
+
+async fn unlock(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Locked> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let req: UnlockRequest = parse(&body)?;
+    let data_key = decode("data_key", &req.data_key)?;
+    let household_key = match &req.household_key {
+        Some(k) => Some(decode("household_key", k)?),
+        None => None,
+    };
+    hub.unlock(&device.person_id, &data_key, household_key.as_deref())
+        .map_err(|_| ApiErr::new(StatusCode::FORBIDDEN, "that key does not open this person's data"))?;
+    Ok(Json(Locked { state: BoxState::Ready }))
+}
+
+async fn lock(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Locked> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.lock(&device.person_id);
+    Ok(Json(Locked { state: BoxState::Locked }))
+}
+
+async fn notes(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<NoteList> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let (notes, seq) = store_for(&hub, &device)?.note_list()?;
+    Ok(Json(NoteList { notes, seq }))
+}
+
+async fn note_sync(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<SyncResponse> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let req: SyncRequest = parse(&body)?;
+    if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(ApiErr::bad("a note id is letters, digits, _ and -"));
+    }
+    let have = decode("have", &req.have)?;
+    let updates = decode("updates", &req.updates)?;
+    let before = store.note(&id)?.map(|v| v.summary.vv);
+    let (back, summary) = store
+        .note_sync(&id, &req.kind, &have, &updates, &format!("device:{}", device.device_id))
+        .map_err(|e| if e.to_string() == "no such note" { ApiErr::new(StatusCode::NOT_FOUND, "no such note") } else { e.into() })?;
+    if before.as_deref() != Some(summary.vv.as_str()) {
+        hub.bump();
+    }
+    Ok(Json(SyncResponse { updates: b64(&back), vv: summary.vv.clone(), summary }))
+}
+
+#[derive(Deserialize)]
+struct ChangesQuery {
+    #[serde(default)]
+    since: u64,
+    /// Seconds to wait for a change before answering with none (at most 55).
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn changes(State(hub): State<Arc<Hub>>, Query(q): Query<ChangesQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Changes> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(55));
+    let mut feed = hub.feed.subscribe();
+    loop {
+        feed.borrow_and_update();
+        let (changes, seq) = store_for(&hub, &device)?.changes_since(q.since)?;
+        if !changes.is_empty() || tokio::time::Instant::now() >= deadline {
+            return Ok(Json(Changes { changes, seq }));
+        }
+        if tokio::time::timeout_at(deadline, feed.changed()).await.is_err() {
+            return Ok(Json(Changes { changes: Vec::new(), seq }));
+        }
+    }
+}
+
+async fn agents(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<AgentInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.agents()?))
+}
+
+async fn agent_create(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<AgentCreated> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    store_for(&hub, &device)?;
+    let req: NewAgent = parse(&body)?;
+    Ok(Json(hub.agent_create(&device.person_id, &req.name, &req.grants)?))
+}
+
+async fn agent_revoke(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    if !hub.agent_revoke(&device.person_id, &id)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such agent"));
+    }
+    Ok(Json(serde_json::json!({ "revoked": true })))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn access_log(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<AccessEntry>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.access_log(q.limit.unwrap_or(100).min(1000))?))
+}

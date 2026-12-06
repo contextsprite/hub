@@ -1,0 +1,13 @@
+[package]
+name = "sprite-notes"
+description = "A Sprite note as a Loro document: blocks, edits, merge, Markdown view. Shared by the hub and the apps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+loro.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "sprite-mcp"
+description = "Connects an agent on your computer (Claude Code, Claude Desktop) to your Sprite box over MCP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sprite-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+rmcp = { version = "3.12", features = ["server", "client", "transport-io", "transport-streamable-http-client-reqwest"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = "0.23"
+
+[dev-dependencies]
+sprite-testkit = { path = "../sprite-testkit" }
+sprited = { path = "../sprited" }
+rmcp = { version = "3.12", features = ["client", "transport-child-process"] }
+tempfile = "3"
