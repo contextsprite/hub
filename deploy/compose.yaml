@@ -7,7 +7,7 @@
 # link and QR code carry it; without it the app asks for the address once.
 services:
   sprite:
-    image: ghcr.io/theothermutahhir/sprite:latest
+    image: ghcr.io/contextsprite/sprite:latest
     build: ..
     container_name: sprite
     restart: unless-stopped

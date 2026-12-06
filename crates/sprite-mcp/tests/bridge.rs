@@ -18,7 +18,7 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
     wait_until_up(addr).await;
 
     let link = ClaimLink::parse(std::fs::read_to_string(dir.path().join("data/claim.txt")).unwrap().lines().nth(1).unwrap()).unwrap();
-    let phone = Phone::claim(addr, &link, "Mutahhir").await;
+    let phone = Phone::claim(addr, &link, "Samira").await;
     let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants: vec![] }).await;
     let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
 

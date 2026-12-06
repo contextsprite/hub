@@ -30,7 +30,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     let resp = probe.post(format!("https://{addr}/v1/claim")).json(&wrong).send().await.unwrap();
     assert_eq!(resp.status(), 403, "a wrong code is refused");
 
-    let phone = Phone::claim(addr, &link, "Mutahhir").await;
+    let phone = Phone::claim(addr, &link, "Samira").await;
     assert!(!dir.path().join("claim.txt").exists(), "the claim code is deleted once used");
     let info: Info = probe.get(format!("https://{addr}/v1/info")).send().await.unwrap().json().await.unwrap();
     assert!(info.claimed);
@@ -43,7 +43,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     assert_eq!(stranger.send("GET", "/v1/notes", None).await.0, 401);
 
     let status: Status = phone.get("/v1/status").await;
-    assert_eq!((status.state, status.person_name.as_str(), status.role.as_str()), (BoxState::Ready, "Mutahhir", "admin"));
+    assert_eq!((status.state, status.person_name.as_str(), status.role.as_str()), (BoxState::Ready, "Samira", "admin"));
 
     // ---- the phone writes a quick note ----
     let note_id = new_id("n");
@@ -180,7 +180,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     assert_ne!(&db[..15], b"SQLite format 3");
     for entry in walk(dir.path()) {
         let bytes = std::fs::read(&entry).unwrap();
-        for secret in ["plumber", "Mutahhir", "passport"] {
+        for secret in ["plumber", "Samira", "passport"] {
             assert!(!contains(&bytes, secret.as_bytes()), "{secret:?} is readable in {}", entry.display());
         }
     }

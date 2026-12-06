@@ -1,6 +1,6 @@
-# sprite-hub
+# ContextSprite hub
 
-The Sprite box: a local-first personal data hub that runs as one container
+The ContextSprite box ("Sprite" for short): a local-first personal data hub that runs as one container
 on a computer at home. Phones hold the keys; the box holds encrypted data
 and gives agents such as Claude a small set of MCP tools over it.
 
