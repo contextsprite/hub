@@ -36,7 +36,7 @@ pub async fn wake(hub: &Hub, kind: &str) -> usize {
     }
     let targets = hub.push_targets((kind == "checkin").then_some(RENEW_WITHIN_SECS));
     let mut accepted = 0;
-    for (_, target) in targets {
+    for (device_id, target) in targets {
         let req = PushRequest {
             platform: target.platform,
             token: target.token,
@@ -57,6 +57,16 @@ pub async fn wake(hub: &Hub, kind: &str) -> usize {
                 if let Ok(seen) = resp.json::<PushSent>().await {
                     hub.net_seen(&seen.net);
                 }
+            }
+            // The platform no longer delivers to that token: stop using it.
+            // The app gives a new one the next time it is opened.
+            Ok(resp) if resp.status() == reqwest::StatusCode::GONE => {
+                let gone = sprite_proto::PushTarget {
+                    platform: req.platform,
+                    token: String::new(),
+                    environment: String::new(),
+                };
+                let _ = hub.push_target_set(&device_id, &gone);
             }
             Ok(resp) => eprintln!("sprited: the push relay refused a wake-up ({})", resp.status()),
             Err(e) => eprintln!("sprited: the push relay could not be reached ({})", e.without_url()),

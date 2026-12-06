@@ -180,13 +180,13 @@ impl Hub {
         Ok(())
     }
 
-    /// Devices worth waking: those of people whose data is locked, that hold
-    /// a lease and gave a push token. With `renew_within`, instead those
-    /// whose lease runs out within that many seconds.
+    /// Devices worth waking, by device id: those of people whose data is
+    /// locked, that hold a lease and gave a push token. With `renew_within`,
+    /// instead those whose lease runs out within that many seconds.
     pub(crate) fn push_targets(&self, renew_within: Option<u64>) -> Vec<(String, PushTarget)> {
         let db = self.db();
         let Ok(mut stmt) = db.prepare(
-            "SELECT l.person_id, l.expires_at, p.platform, p.token, p.environment FROM leases l
+            "SELECT l.device_id, l.person_id, l.expires_at, p.platform, p.token, p.environment FROM leases l
              JOIN push_targets p ON p.device_id = l.device_id
              JOIN devices d ON d.id = l.device_id AND d.revoked = 0
              WHERE l.expires_at > ?1",
@@ -194,25 +194,22 @@ impl Hub {
             return Vec::new();
         };
         let rows = stmt.query_map([now() as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                PushTarget {
-                    platform: r.get(2)?,
-                    token: r.get(3)?,
-                    environment: r.get(4)?,
-                },
-            ))
+            let target = PushTarget {
+                platform: r.get(3)?,
+                token: r.get(4)?,
+                environment: r.get(5)?,
+            };
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64, target))
         });
         let Ok(rows) = rows else {
             return Vec::new();
         };
         rows.flatten()
-            .filter(|(person, expires, _)| match renew_within {
+            .filter(|(_, person, expires, _)| match renew_within {
                 Some(secs) => *expires < now() + secs,
                 None => self.store(person).is_none(),
             })
-            .map(|(person, _, target)| (person, target))
+            .map(|(device, _, _, target)| (device, target))
             .collect()
     }
 
@@ -224,32 +221,24 @@ impl Hub {
     }
 }
 
-/// The router this machine sends its traffic through: its address, and its
-/// hardware address when the kernel has it. Inside a container on a bridge
-/// network this is the bridge, which says little; the push relay's view of
-/// the public network carries the home check there.
+/// The address of the router this machine sends its traffic through. Its
+/// hardware address is left out on purpose: inside a container the router
+/// is the container engine's bridge, whose hardware address changes when the
+/// host restarts, and a restart is exactly when this is compared. The push
+/// relay's view of the public network carries the weight of the home check.
 pub fn gateway() -> String {
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let ip = routes.lines().skip(1).find_map(|line| {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() > 2 && f[1] == "00000000" {
-            let n = u32::from_str_radix(f[2], 16).ok()?;
-            Some(std::net::Ipv4Addr::from(n.swap_bytes()).to_string())
-        } else {
-            None
-        }
-    });
-    let Some(ip) = ip else {
-        return String::new();
-    };
-    let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
-    let mac = arp
+    routes
         .lines()
         .skip(1)
         .find_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
-            (f.len() > 3 && f[0] == ip && f[3] != "00:00:00:00:00:00").then(|| f[3].to_string())
+            if f.len() > 2 && f[1] == "00000000" {
+                let n = u32::from_str_radix(f[2], 16).ok()?;
+                Some(std::net::Ipv4Addr::from(n.swap_bytes()).to_string())
+            } else {
+                None
+            }
         })
-        .unwrap_or_default();
-    format!("{ip} {mac}").trim().to_string()
+        .unwrap_or_default()
 }
