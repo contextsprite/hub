@@ -69,6 +69,32 @@ two supported ways to keep it running.
 
   The public listener serves sign-in and `/mcp` only, never the app API.
 
-Not in slice 1, by design: device-wrapped keys and 30-day leases, key holding
-and update swap in `sprite-init`, agent edits as suggestions, the other core
-types, the relay.
+## Restarts and updates (slice 2, in progress)
+
+- **Leases.** A phone can unlock the box after a restart without its person.
+  When a lease is made, the box locks its copy of the person's keys under a
+  lease key that only that phone holds, and keeps the copy for 30 days. After
+  a restart the phone sends the lease key, sealed to a key the box made at
+  that start, together with the next lease key; the box unlocks and locks its
+  copy again under the next one. An old lease key opens nothing, and
+  "Lock now" deletes the lease. What is on the box's disk never opens the
+  data on its own.
+- **Waking the phone.** The box asks a push relay to wake leased devices
+  (`SPRITE_PUSH_URL`). The request carries a push token and a kind, nothing
+  the box holds. The relay also says which public network it sees the box
+  on, which the phone compares with where the box was when the lease was
+  made before it answers without asking.
+- **Updates that lock nobody.** `sprite-init` keeps the unlocked keys in
+  memory and outlives `sprited`. The admin's phone starts an update;
+  `sprited` downloads the release (`SPRITE_UPDATE_URL`) and asks for a swap;
+  `sprite-init` checks the signature against the release keys in the
+  read-only image, runs exactly the bytes it checked, and puts the previous
+  version back if the new one does not report ready within 20 seconds or
+  keeps stopping. A release must carry a higher counter than what runs, so
+  an old signed release cannot be replayed. With no release keys in the
+  image, a box installs no updates.
+- **Releases** are made with `sprite-release` (`keygen`, `sign`, `verify`).
+
+Not here yet: the push relay itself and the pass-through relay (they live in
+`cloud`), full TUF metadata around releases, the sealed inbox for data that
+arrives while locked, agent edits as suggestions, the other core types.

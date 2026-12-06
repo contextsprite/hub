@@ -31,10 +31,23 @@ impl BoxProc {
 
     /// Start with extra environment variables, such as a public address.
     pub async fn start_with(sprited: &str, dir: &Path, env: &[(&str, String)]) -> Self {
+        Self::start_on(sprited, dir, free_addr(), env).await
+    }
+
+    /// Start the way the container does: `sprite-init` first, which runs
+    /// `sprited`, keeps its keys and installs releases. Both binaries sit
+    /// side by side in the build folder.
+    pub async fn start_init(sprited: &str, dir: &Path, addr: SocketAddr, env: &[(&str, String)]) -> Self {
+        let init = sibling(sprited, "sprite-init");
+        let mut env = env.to_vec();
+        env.push(("SPRITE_SPRITED", sprited.to_string()));
+        Self::start_on(init.to_str().unwrap(), dir, addr, &env).await
+    }
+
+    /// Start on a chosen address, so a restart comes back where it was.
+    pub async fn start_on(program: &str, dir: &Path, addr: SocketAddr, env: &[(&str, String)]) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let child = Command::new(sprited)
+        let child = Command::new(program)
             .env("SPRITE_DATA", dir)
             .env("SPRITE_LISTEN", addr.to_string())
             .env("SPRITE_ADDR", addr.to_string())
@@ -65,9 +78,30 @@ impl BoxProc {
 
 impl Drop for BoxProc {
     fn drop(&mut self) {
+        // Ask first: `sprite-init` then takes its `sprited` down with it.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        for _ in 0..60 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// An address on this machine that nothing listens on right now.
+pub fn free_addr() -> SocketAddr {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    format!("127.0.0.1:{port}").parse().unwrap()
+}
+
+/// Another binary of this workspace, next to `sprited` in the build folder.
+pub fn sibling(sprited: &str, name: &str) -> PathBuf {
+    let path = Path::new(sprited).parent().expect("a build folder").join(name);
+    assert!(path.exists(), "{} is not built; run `cargo build --workspace` first", path.display());
+    path
 }
 
 pub async fn wait_until_up(addr: SocketAddr) {
@@ -99,6 +133,8 @@ pub struct Phone {
     pub person_id: String,
     pub data_key: String,
     pub household_key: String,
+    /// The lease keys this phone holds, newest first.
+    pub lease_keys: Vec<String>,
 }
 
 impl Phone {
@@ -131,7 +167,55 @@ impl Phone {
             person_id: done.person_id,
             data_key: done.data_key,
             household_key: done.household_key,
+            lease_keys: Vec::new(),
         }
+    }
+
+    /// The same phone, talking to the box at the address it restarted on.
+    pub fn at(self, addr: SocketAddr, cert_pem: &str) -> Self {
+        Phone {
+            http: pinned_client(addr, cert_pem),
+            base: format!("https://{TLS_NAME}:{}", addr.port()),
+            ..self
+        }
+    }
+
+    /// Like `send`, but a box that is not answering is `None`, not a panic.
+    pub async fn try_send(&self, method: &str, path: &str, body: Option<Value>) -> Option<(u16, Value)> {
+        let bytes = body.map(|b| serde_json::to_vec(&b).unwrap()).unwrap_or_default();
+        let time = sprited::now();
+        let resp = self
+            .http
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header(H_DEVICE, &self.device_id)
+            .header(H_TIME, time.to_string())
+            .header(H_SIG, self.key.sign(method, path, time, &bytes))
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(5))
+            .body(bytes)
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status().as_u16();
+        Some((status, resp.json().await.unwrap_or(Value::Null)))
+    }
+
+    /// Make or renew this phone's lease, or answer one on a locked box. The
+    /// phone keeps the new key next to the old ones until the box confirms.
+    pub async fn lease(&mut self, path: &str) -> (u16, Value) {
+        let state: LeaseState = self.get("/v1/lease").await;
+        let next = b64(&random_bytes::<32>());
+        let keys = LeaseKeys {
+            held: self.lease_keys.clone(),
+            next: next.clone(),
+        };
+        let req = state.request(&keys).unwrap();
+        self.lease_keys.insert(0, next.clone());
+        let (status, body) = self.send("POST", path, Some(serde_json::to_value(req).unwrap())).await;
+        if status == 200 {
+            self.lease_keys = vec![next];
+        }
+        (status, body)
     }
 
     pub async fn send(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {

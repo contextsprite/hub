@@ -67,6 +67,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
         person_id: String::new(),
         data_key: String::new(),
         household_key: String::new(),
+        lease_keys: Vec::new(),
     };
     assert_eq!(stranger.send("GET", "/v1/notes", None).await.0, 401);
 

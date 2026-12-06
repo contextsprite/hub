@@ -3,9 +3,13 @@
 
 pub mod api;
 pub mod hub;
+pub mod keeper;
+pub mod lease;
 pub mod mcp;
 pub mod oauth;
+pub mod push;
 pub mod store;
+pub mod update;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,9 +33,30 @@ pub struct Config {
     /// front on the same machine (a tunnel or a reverse proxy). Only sign-in
     /// and MCP are served there, never the app API.
     pub public_listen: Option<SocketAddr>,
+    /// The push relay that wakes phones, such as `https://push.example`.
+    /// Empty: none, and a restarted box waits for someone to open the app.
+    pub push_url: String,
+    /// Where releases of `sprited` are fetched from. Empty: nowhere.
+    pub update_url: String,
+    /// The file of release keys this box trusts; it ships in the image.
+    pub release_keys: PathBuf,
 }
 
 impl Config {
+    /// A box with nothing but a data folder and an address to listen on.
+    pub fn new(data_dir: impl Into<PathBuf>, listen: SocketAddr) -> Self {
+        Config {
+            data_dir: data_dir.into(),
+            listen,
+            advertised: String::new(),
+            public_url: String::new(),
+            public_listen: None,
+            push_url: String::new(),
+            update_url: String::new(),
+            release_keys: PathBuf::from(DEFAULT_RELEASE_KEYS),
+        }
+    }
+
     pub fn from_env() -> Result<Self> {
         let var = |k: &str, default: &str| std::env::var(k).unwrap_or_else(|_| default.to_string());
         Ok(Config {
@@ -45,9 +70,14 @@ impl Config {
                 "" => None,
                 addr => Some(addr.parse().context("SPRITE_PUBLIC_LISTEN must be an address such as 0.0.0.0:8080")?),
             },
+            push_url: var("SPRITE_PUSH_URL", ""),
+            update_url: var("SPRITE_UPDATE_URL", ""),
+            release_keys: PathBuf::from(var("SPRITE_RELEASE_KEYS", DEFAULT_RELEASE_KEYS)),
         })
     }
 }
+
+pub const DEFAULT_RELEASE_KEYS: &str = "/usr/lib/sprite/release.keys";
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -105,12 +135,19 @@ pub async fn run(config: Config) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Everything in the data folder is for this process alone.
     unsafe { libc::umask(0o077) };
-    let hub = Hub::open(&config.data_dir, &config.advertised, &config.public_url)?;
-    println!("sprited {} starting; data in {}", env!("CARGO_PKG_VERSION"), config.data_dir.display());
+    // The keys live in this process's memory: keep them out of core dumps.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
+    let hub = Hub::open(&config, keeper::Keeper::from_env())?;
+    println!("sprited {} starting; data in {}", update::running_version(), config.data_dir.display());
     print_claim(&hub);
+    let kept_ok = hub.unlock_kept();
     if hub.claimed() {
-        println!("sprited: locked until a paired phone unlocks it.");
+        match hub.keys.lock().unwrap().len() {
+            0 => println!("sprited: locked until a paired phone unlocks it."),
+            n => println!("sprited: {n} person's data stayed open across the restart of sprited."),
+        }
     }
+    push::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await
@@ -142,6 +179,18 @@ pub async fn run(config: Config) -> Result<()> {
         _ => println!("sprited: SPRITE_PUBLIC_URL and SPRITE_PUBLIC_LISTEN go together; the public address is off."),
     }
     println!("sprited: listening on https://{}", config.listen);
+    tokio::spawn({
+        let (hub, handle) = (hub.clone(), handle.clone());
+        async move {
+            // Tell sprite-init this version works: it is serving, and every
+            // key kept across the swap still opens its data.
+            if handle.listening().await.is_some() && kept_ok {
+                if let Some(keeper) = &hub.keeper {
+                    keeper.ready();
+                }
+            }
+        }
+    });
     axum_server::bind_rustls(config.listen, tls)
         .handle(handle)
         .serve(app(hub).into_make_service())

@@ -4,6 +4,9 @@
 //! The box address and its certificate fingerprint come from the claim link
 //! or QR code, and the app pins that certificate.
 
+pub mod seal;
+pub mod update;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -32,6 +35,8 @@ pub enum ProtoError {
     Signature,
     #[error("not a Sprite claim link")]
     Link,
+    #[error("could not be opened")]
+    Sealed,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -322,6 +327,111 @@ pub struct AccessEntry {
     pub tool: String,
     pub detail: String,
     pub ok: bool,
+}
+
+// ---- leases: a phone unlocks the box without the person ----
+
+/// How long a lease lasts without being renewed.
+pub const LEASE_SECS: u64 = 30 * 24 * 3600;
+
+/// Where the box is, as far as it and the push relay can tell. A phone
+/// answers a lease silently only when this matches what it saw when the
+/// lease was made, so a box carried off and started elsewhere stays locked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Home {
+    /// The router the box sends its traffic through, as the box sees it.
+    #[serde(default)]
+    pub gateway: String,
+    /// A tag for the public network the push relay sees the box come from.
+    /// Empty when the box uses no push relay or could not reach it.
+    #[serde(default)]
+    pub net: String,
+}
+
+/// `GET /v1/lease`: what a device needs to make or answer a lease.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseState {
+    pub state: BoxState,
+    /// Names this start of the box. A new start has a new id and a new key.
+    pub boot_id: String,
+    /// The X25519 key made at this start, base64. Keys travel sealed to it.
+    pub boot_key: String,
+    /// Does this device have a lease, and until when?
+    pub leased: bool,
+    pub expires_at: u64,
+    pub home: Home,
+}
+
+/// `POST /v1/lease`, on an unlocked box: make or renew this device's lease.
+/// `POST /v1/lease/answer`, on a locked box: unlock with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseRequest {
+    pub boot_id: String,
+    /// A `LeaseKeys`, as JSON, sealed to the boot key, base64.
+    pub sealed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseKeys {
+    /// The lease keys this device holds, base64, newest first. More than one
+    /// when an earlier renewal's answer never arrived. Empty when making a
+    /// first lease.
+    #[serde(default)]
+    pub held: Vec<String>,
+    /// The key the box locks its copy with from now on.
+    pub next: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseMade {
+    pub state: BoxState,
+    pub expires_at: u64,
+    pub home: Home,
+}
+
+impl LeaseState {
+    /// The body of a lease request for this start of the box.
+    pub fn request(&self, keys: &LeaseKeys) -> Result<LeaseRequest, ProtoError> {
+        let boot_key: [u8; 32] = unb64(&self.boot_key)?.try_into().map_err(|_| ProtoError::KeyLength)?;
+        let plain = serde_json::to_vec(keys).expect("lease keys are plain JSON");
+        Ok(LeaseRequest {
+            boot_id: self.boot_id.clone(),
+            sealed: b64(&seal::seal(&boot_key, self.boot_id.as_bytes(), &plain)?),
+        })
+    }
+}
+
+/// `PUT /v1/push`: where the box may send this device a wake-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTarget {
+    /// `apns` or `fcm`.
+    pub platform: String,
+    /// The token the platform gave the app. Empty removes it.
+    pub token: String,
+    /// `production` or `sandbox`, for Apple.
+    #[serde(default)]
+    pub environment: String,
+}
+
+/// What the box asks the push relay to send: who to wake and why, nothing
+/// about what the box holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushRequest {
+    pub platform: String,
+    pub token: String,
+    #[serde(default)]
+    pub environment: String,
+    /// `restart`: the box started and is locked. `checkin`: renew the lease.
+    pub kind: String,
+    pub box_id: String,
+}
+
+/// The push relay's answer, also to `GET /v1/net`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSent {
+    /// The tag for the network the request came from; see `Home::net`.
+    #[serde(default)]
+    pub net: String,
 }
 
 /// What the app's "Connect an assistant" screen shows.

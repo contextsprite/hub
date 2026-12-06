@@ -8,12 +8,13 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sprite_proto::*;
 
 use crate::hub::{ClaimError, Device, Hub};
+use crate::lease::LeaseError;
 use crate::now;
 use crate::store::Store;
 
@@ -52,6 +53,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/unlock", post(unlock))
         .route("/v1/lock", post(lock))
+        .route("/v1/lease", get(lease_state).post(lease_make).delete(lease_drop))
+        .route("/v1/lease/answer", post(lease_answer))
+        .route("/v1/push", put(push_target))
+        .route("/v1/update", get(update_state).post(update))
         .route("/v1/notes", get(notes))
         .route("/v1/notes/{id}/sync", post(note_sync))
         .route("/v1/changes", get(changes))
@@ -157,6 +162,86 @@ async fn lock(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: He
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     hub.lock(&device.person_id);
     Ok(Json(Locked { state: BoxState::Locked }))
+}
+
+impl From<LeaseError> for ApiErr {
+    fn from(e: LeaseError) -> Self {
+        match e {
+            LeaseError::Restarted => ApiErr::new(StatusCode::CONFLICT, "the box has restarted since; ask for its lease state again"),
+            LeaseError::NoLease => ApiErr::new(StatusCode::GONE, "this device has no lease on this box"),
+            LeaseError::WrongKey => ApiErr::new(StatusCode::FORBIDDEN, "that lease key does not open this person's data"),
+            LeaseError::Locked => ApiErr::locked(),
+            LeaseError::Bad(msg) => ApiErr::bad(msg),
+        }
+    }
+}
+
+async fn lease_state(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<LeaseState> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.lease_state(&device)))
+}
+
+/// Make or renew this device's lease, while its person's data is open.
+async fn lease_make(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<LeaseMade> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let req: LeaseRequest = parse(&body)?;
+    // The phone remembers where the box was when the lease was made.
+    crate::push::refresh_net(&hub).await;
+    Ok(Json(hub.lease_make(&device, &req)?))
+}
+
+/// Unlock with a lease. This is the call a phone makes in the background.
+async fn lease_answer(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<LeaseMade> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let req: LeaseRequest = parse(&body)?;
+    let made = hub.lease_answer(&device, &req)?;
+    println!("sprited: unlocked by a leased device.");
+    Ok(Json(made))
+}
+
+async fn lease_drop(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.lease_drop(&device.device_id);
+    Ok(Json(serde_json::json!({ "leased": false })))
+}
+
+async fn push_target(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let target: PushTarget = parse(&body)?;
+    hub.push_target_set(&device.device_id, &target)?;
+    Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+async fn update_state(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<update::UpdateState> {
+    authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.update_state()))
+}
+
+#[derive(Deserialize)]
+struct UpdateAsk {
+    /// `check` or `install`.
+    action: String,
+}
+
+/// Look for a release, or install the newest one. Only the admin may.
+async fn update(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<update::UpdateState> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    if hub.role(&device.person_id) != "admin" {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "only the person who set this Sprite up may update it"));
+    }
+    let ask: UpdateAsk = parse(&body)?;
+    let unavailable = |e: anyhow::Error| ApiErr::new(StatusCode::CONFLICT, e.to_string());
+    match ask.action.as_str() {
+        "check" => {
+            hub.update_check().await.map_err(unavailable)?;
+        }
+        "install" => {
+            let version = hub.update_install().await.map_err(unavailable)?;
+            println!("sprited: handing over to release {version}.");
+        }
+        _ => return Err(ApiErr::bad("action is check or install")),
+    }
+    Ok(Json(hub.update_state()))
 }
 
 async fn notes(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<NoteList> {

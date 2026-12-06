@@ -14,11 +14,8 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let config = sprited::Config {
-        data_dir: dir.path().join("data"),
-        listen: addr,
         advertised: addr.to_string(),
-        public_url: String::new(),
-        public_listen: None,
+        ..sprited::Config::new(dir.path().join("data"), addr)
     };
     tokio::spawn(async move { sprited::run(config).await.unwrap() });
     wait_until_up(addr).await;

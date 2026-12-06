@@ -14,8 +14,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use sprite_proto::{AgentCreated, BoxState, ClaimLink, ClaimRequest, ClaimResponse, Grant, b64, new_id, random_bytes, sha256_hex, unb64};
 
-use crate::now;
+use crate::keeper::Keeper;
 use crate::store::{OWN_TYPES, Store};
+use crate::{Config, now};
 
 const CLAIM_VALID_SECS: u64 = 24 * 3600;
 const CLAIM_MAX_FAILS: u64 = 5;
@@ -44,7 +45,7 @@ pub enum ClaimError {
 }
 
 pub struct Hub {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     pub box_id: String,
     pub cert_pem: String,
     pub key_pem: String,
@@ -56,6 +57,25 @@ pub struct Hub {
     /// this box; empty when it has no public address.
     pub public_url: String,
     pub(crate) connect: Mutex<crate::oauth::Connect>,
+    /// Names this start of the box; made new each time.
+    pub boot_id: String,
+    /// The X25519 key made at this start. Keys sent to the box travel sealed to it.
+    pub boot_key: String,
+    pub(crate) boot_secret: [u8; 32],
+    /// The keys of the people whose data is open, kept to make leases with.
+    pub(crate) keys: Mutex<HashMap<String, [u8; 32]>>,
+    pub(crate) household_key: Mutex<Option<[u8; 32]>>,
+    /// `sprite-init`, which keeps the keys across a swap of this process.
+    pub(crate) keeper: Option<Keeper>,
+    /// The push relay's address; empty for none.
+    pub push_url: String,
+    pub(crate) gateway: String,
+    pub(crate) net: Mutex<String>,
+    /// Where releases come from; empty for none.
+    pub update_url: String,
+    pub(crate) release_keys: PathBuf,
+    pub(crate) available: Mutex<Option<sprite_proto::update::Manifest>>,
+    pub(crate) http: reqwest::Client,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -64,7 +84,8 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn open(dir: &Path, advertised: &str, public_url: &str) -> Result<Arc<Self>> {
+    pub fn open(config: &Config, keeper: Option<Keeper>) -> Result<Arc<Self>> {
+        let (dir, advertised, public_url) = (config.data_dir.as_path(), config.advertised.as_str(), config.public_url.as_str());
         std::fs::create_dir_all(dir.join("people")).with_context(|| format!("create {}", dir.display()))?;
         let (cert_pem, key_pem, cert_der) = load_or_make_cert(&dir.join("tls"))?;
         let db = Connection::open(dir.join("box.db"))?;
@@ -79,7 +100,11 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS oauth_clients (id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL,
                created_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS oauth_tokens (agent_id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
-               access_hash TEXT NOT NULL UNIQUE, access_expires INTEGER NOT NULL, refresh_hash TEXT NOT NULL UNIQUE);",
+               access_hash TEXT NOT NULL UNIQUE, access_expires INTEGER NOT NULL, refresh_hash TEXT NOT NULL UNIQUE);
+             CREATE TABLE IF NOT EXISTS leases (device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, wrapped BLOB NOT NULL,
+               created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS push_targets (device_id TEXT PRIMARY KEY, platform TEXT NOT NULL, token TEXT NOT NULL,
+               environment TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);",
         )?;
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
@@ -89,6 +114,7 @@ impl Hub {
                 id
             }
         };
+        let (boot_secret, boot_public) = sprite_proto::seal::sealing_keypair();
         let hub = Hub {
             dir: dir.to_path_buf(),
             box_id,
@@ -98,6 +124,19 @@ impl Hub {
             advertised: advertised.to_string(),
             public_url: public_url.trim().trim_end_matches('/').to_string(),
             connect: Mutex::new(Default::default()),
+            boot_id: new_id("boot"),
+            boot_key: b64(&boot_public),
+            boot_secret,
+            keys: Mutex::new(HashMap::new()),
+            household_key: Mutex::new(None),
+            keeper,
+            push_url: config.push_url.trim().trim_end_matches('/').to_string(),
+            gateway: crate::lease::gateway(),
+            net: Mutex::new(String::new()),
+            update_url: config.update_url.trim().trim_end_matches('/').to_string(),
+            release_keys: config.release_keys.clone(),
+            available: Mutex::new(None),
+            http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),
@@ -224,6 +263,7 @@ impl Hub {
 
         self.open.lock().unwrap().insert(person_id.clone(), Arc::new(store));
         *self.household.lock().unwrap() = Some(Arc::new(household));
+        self.keep(&person_id, &data_key, Some(&household_key));
         Ok(ClaimResponse {
             box_id: self.box_id.clone(),
             person_id,
@@ -279,26 +319,82 @@ impl Hub {
     }
 
     pub fn unlock(&self, person_id: &str, data_key: &[u8], household_key: Option<&[u8]>) -> Result<()> {
+        let data_key: [u8; 32] = data_key.try_into().map_err(|_| anyhow!("a data key is 32 bytes"))?;
+        let mut kept_household = None;
         if self.store(person_id).is_none() {
-            let store = Store::open(&self.person_path(person_id), data_key, false)?;
+            let store = Store::open(&self.person_path(person_id), &data_key, false)?;
             self.open.lock().unwrap().insert(person_id.to_string(), Arc::new(store));
         }
         if let Some(key) = household_key {
+            let key: [u8; 32] = key.try_into().map_err(|_| anyhow!("a household key is 32 bytes"))?;
             let mut household = self.household.lock().unwrap();
             if household.is_none() {
-                *household = Some(Arc::new(Store::open(&self.dir.join("household.db"), key, false)?));
+                *household = Some(Arc::new(Store::open(&self.dir.join("household.db"), &key, false)?));
             }
+            kept_household = Some(key);
         }
+        self.keep(person_id, &data_key, kept_household.as_ref());
         self.bump();
         Ok(())
     }
 
-    /// "Lock now": forget this person's key until a device sends it again.
+    /// Remember the keys of data that is now open: here, to make leases
+    /// with, and in `sprite-init`, so that an update locks nobody.
+    fn keep(&self, person_id: &str, data_key: &[u8; 32], household_key: Option<&[u8; 32]>) {
+        self.keys.lock().unwrap().insert(person_id.to_string(), *data_key);
+        if let Some(keeper) = &self.keeper {
+            keeper.put(person_id, data_key);
+        }
+        if let Some(key) = household_key {
+            *self.household_key.lock().unwrap() = Some(*key);
+            if let Some(keeper) = &self.keeper {
+                keeper.put("household", key);
+            }
+        }
+    }
+
+    /// Open everything `sprite-init` kept keys for while this process was
+    /// being swapped. False when a kept key no longer opens its data, which
+    /// means this version cannot take over.
+    pub fn unlock_kept(&self) -> bool {
+        let Some(keeper) = &self.keeper else {
+            return true;
+        };
+        let kept = keeper.list();
+        let household = kept.iter().find(|(name, _)| name == "household").map(|(_, key)| *key);
+        let mut ok = true;
+        for (person_id, key) in kept.iter().filter(|(name, _)| name != "household") {
+            if let Err(e) = self.unlock(person_id, key, household.as_ref().map(|k| k.as_slice())) {
+                eprintln!("sprited: a key kept by sprite-init does not open its data: {e}");
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// "Lock now": forget this person's key until a device sends it again,
+    /// and delete their leases, so no phone brings it back unasked.
     pub fn lock(&self, person_id: &str) {
         let mut open = self.open.lock().unwrap();
         open.remove(person_id);
+        self.keys.lock().unwrap().remove(person_id);
+        self.leases_drop_person(person_id);
+        if let Some(keeper) = &self.keeper {
+            keeper.forget(person_id);
+        }
         if open.is_empty() {
             *self.household.lock().unwrap() = None;
+            *self.household_key.lock().unwrap() = None;
+            if let Some(keeper) = &self.keeper {
+                keeper.forget("household");
+            }
+        }
+    }
+
+    /// Note which network the push relay sees this box on.
+    pub(crate) fn net_seen(&self, net: &str) {
+        if !net.is_empty() {
+            *self.net.lock().unwrap() = net.to_string();
         }
     }
 
