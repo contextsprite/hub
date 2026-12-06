@@ -4,7 +4,7 @@ The ContextSprite box ("Sprite" for short): a local-first personal data hub that
 on a computer at home. Phones hold the keys; the box holds encrypted data
 and gives agents such as Claude a small set of MCP tools over it.
 
-The older Python hub lives in the `sprite` repo and is not changed by this work.
+Part of [ContextSprite](https://github.com/contextsprite): [hub](https://github.com/contextsprite/hub), [apps](https://github.com/contextsprite/apps), [cloud](https://github.com/contextsprite/cloud).
 
 ## What is here
 
@@ -27,7 +27,7 @@ cargo test --workspace          # includes the zero-connector end-to-end run
 deploy/smoke.sh podman          # or docker: fresh container, claim, restart, unlock
 ```
 
-Run a box and claim it with the stand-in phone from `sprite-apps`:
+Run a box and claim it with the stand-in phone from `apps`:
 
 ```sh
 podman run -d --name sprite -p 8443:8443 -e SPRITE_ADDR=<this-host>:8443 -v sprite-data:/data sprite:smoke

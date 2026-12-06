@@ -1,7 +1,7 @@
 # Sprite hub: progress
 
 Friends beta, Dec 6 – Mar 7. Milestones and issues are on GitHub: slices
-1, 2, 3, 6, 8, 9, 10 in `sprite-hub`; slices 4, 5, 7 in `sprite-apps`.
+1, 2, 3, 6, 8, 9, 10 in `hub`; slices 4, 5, 7 in `apps`.
 
 ## Resume here
 
@@ -9,12 +9,10 @@ Slice 1 (note on phone → Claude edits via MCP → merge, no connectors) works
 end to end on Linux with the real app core standing in for the phone. What
 is left of slice 1 needs a Mac and a phone:
 
-1. Give `sprite-apps` CI read access to the shared crates (decision open:
-   deploy key on `sprite-hub`, or a `sprite-common` repo).
-2. Get the `ios` and `android` CI jobs green. Neither the XCFramework, the
+1. Get the `ios` and `android` CI jobs green. Neither the XCFramework, the
    app, nor the AAR has been built anywhere yet.
-3. Run the app on a phone against a box and do the caret check below by hand.
-4. S2 (WASM IMAP IDLE spike, issue #13) has not been started.
+2. Run the app on a phone against a box and do the caret check below by hand.
+3. S2 (WASM IMAP IDLE spike, issue #13) has not been started.
 
 ## Spike S1: Loro in the shared core — 2026-12-06
 
@@ -28,7 +26,7 @@ pass criteria are still unverified and are listed as such.
 
 | Criterion | Result | How it was checked |
 |---|---|---|
-| Phone and agent converge | **Pass** | `sprite-notes` tests; `sprited/tests/zero_connector.rs`; `sprite-apps/core/tests/slice1.rs` (real core, real box, agent over MCP, same Markdown on both sides) |
+| Phone and agent converge | **Pass** | `sprite-notes` tests; `sprited/tests/zero_connector.rs`; `apps/core/tests/slice1.rs` (real core, real box, agent over MCP, same Markdown on both sides) |
 | A remote edit doesn't move the caret | **Pass in the core; not yet seen on a device** | Carets are Loro cursors (`anchor` / `resolve`). Tests cover edits before, after and around the caret, deletion of the text it sits in, and UTF-16 offsets with emoji. The `UITextView` wiring exists (`ios/Sprite/NoteView.swift`) but has never been compiled or run |
 | Core binds to Swift and Kotlin | **Pass for generation only** | UniFFI 0.33 generates both from the Linux build (`scripts/gen-bindings.sh`). Neither binding has been compiled |
 | Core builds as an XCFramework | **Not verified** | `scripts/build-ios.sh` and the `ios` CI job are written, never run |
@@ -66,7 +64,7 @@ nothing typed is lost, including while composing with a Pinyin or Kana keyboard.
 | Row | Status |
 |---|---|
 | 1.0 Spike S1 | Core passes; device checks open (above) |
-| 1.1 Workspace + CI | Hub: Linux x86-64 and ARM64 green. Apps: written, blocked on repo access; XCFramework and AAR never built |
+| 1.1 Workspace + CI | Hub: Linux x86-64 and ARM64 green. Apps: Linux core job green; XCFramework, app and AAR jobs not green yet |
 | 1.2 Container image | `sprite-init` is process 1, non-root, read-only root. Fresh box claimed, restarted and unlocked on Podman locally and on Docker in CI |
 | 1.3 Store | SQLCipher, one database per person plus the household file; notes are Loro documents; survive restart; no plaintext on disk (tested) |
 | 1.4 MCP | `schema`, `search`, `get`, `save`, `update`; per-agent tokens with grants; access log; stdio bridge `sprite-mcp` |
