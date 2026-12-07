@@ -194,17 +194,51 @@ fn tools() -> Vec<Tool> {
 }
 
 struct Caller {
+    /// The plugins this box has.
+    plugins: Vec<sprite_proto::ConnectorInfo>,
     person_id: String,
     info: AgentInfo,
     store: Arc<Store>,
 }
 
 impl Caller {
-    fn can(&self, kind: &str, write: bool) -> bool {
+    fn granted(&self, kind: &str, write: bool) -> bool {
         self.info
             .grants
             .iter()
             .any(|g| g.kind == kind && (g.access == "write" || (!write && g.access == "read")))
+    }
+
+    /// May this agent use a plugin: read what it brings in and call its
+    /// tools, or with `write`, also ask for the actions that need approval.
+    fn can_plugin(&self, plugin: &sprite_proto::ConnectorInfo, write: bool) -> bool {
+        self.granted(&plugin.grant(), write) || plugin.writes.iter().any(|kind| self.granted(kind, write))
+    }
+
+    /// A type is open to an agent by its own grant, or through a plugin
+    /// that brings it in.
+    fn can(&self, kind: &str, write: bool) -> bool {
+        self.granted(kind, write)
+            || self
+                .plugins
+                .iter()
+                .any(|p| p.writes.iter().any(|k| k == kind) && self.granted(&p.grant(), write))
+    }
+
+    /// The tools this agent gets from the person's plugins: actions that
+    /// need no approval, of plugins that are set up, on, and shared with it.
+    fn plugin_tools(&self) -> Vec<(String, sprite_proto::ConnectorInfo, sprite_proto::ActionInfo, crate::store::SourceRow)> {
+        let sources = self.store.sources().unwrap_or_default();
+        let mut out = Vec::new();
+        for plugin in self.plugins.iter().filter(|p| self.can_plugin(p, false)) {
+            let Some(source) = sources.iter().find(|s| s.connector == plugin.id && !s.paused) else {
+                continue;
+            };
+            for action in plugin.actions.iter().filter(|a| a.approval == "never") {
+                out.push((format!("{}_{}", plugin.id, action.name), plugin.clone(), action.clone(), source.clone()));
+            }
+        }
+        out
     }
 
     fn readable(&self) -> Vec<String> {
@@ -212,14 +246,8 @@ impl Caller {
     }
 
     /// The types sources bring in that this agent may read.
-    fn readable_items(&self, hub: &Hub) -> Vec<String> {
-        let mut kinds: Vec<String> = hub
-            .connectors
-            .list()
-            .into_iter()
-            .flat_map(|c| c.writes)
-            .filter(|k| self.can(k, false))
-            .collect();
+    fn readable_items(&self, _hub: &Hub) -> Vec<String> {
+        let mut kinds: Vec<String> = self.plugins.iter().flat_map(|c| c.writes.clone()).filter(|k| self.can(k, false)).collect();
         kinds.sort();
         kinds.dedup();
         kinds
@@ -293,7 +321,12 @@ impl SpriteMcp {
                 connected.join(", ")
             )
         };
-        Ok(json!({ "types": types, "note": note }))
+        let tools: Vec<Value> = caller
+            .plugin_tools()
+            .iter()
+            .map(|(name, plugin, action, _)| json!({ "tool": name, "from": plugin.name, "does": action.about }))
+            .collect();
+        Ok(json!({ "types": types, "tools_from_sources": tools, "note": note }))
     }
 
     fn search(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
@@ -541,6 +574,25 @@ fn detail(name: &str, args: &Map<String, Value>) -> String {
     }
 }
 
+impl SpriteMcp {
+    /// Who is calling, when the box is open for them and they are still allowed.
+    fn caller(&self, context: &RequestContext<RoleServer>) -> Option<Caller> {
+        let agent = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<AgentRef>())
+            .cloned()?;
+        let store = self.hub.store(&agent.person_id)?;
+        let info = store.agent(&agent.agent_id).ok().flatten().filter(|i| !i.revoked)?;
+        Some(Caller {
+            plugins: self.hub.connectors.list(),
+            person_id: agent.person_id,
+            info,
+            store,
+        })
+    }
+}
+
 impl ServerHandler for SpriteMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -554,8 +606,29 @@ impl ServerHandler for SpriteMcp {
             )
     }
 
-    async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+    async fn list_tools(&self, _request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        let mut all = tools();
+        // Tools from the person's plugins, when the box is open and the
+        // plugin is shared with this agent.
+        if let Some(caller) = self.caller(&context) {
+            for (name, plugin, action, _) in caller.plugin_tools() {
+                let schema = match action.input {
+                    Value::Object(schema) => schema,
+                    _ => Map::from_iter([("type".to_string(), json!("object"))]),
+                };
+                let leaves = if plugin.leaves.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", plugin.leaves)
+                };
+                all.push(Tool::new(
+                    name,
+                    format!("{} From the person's {} source.{leaves}", action.about, plugin.name),
+                    Arc::new(schema),
+                ));
+            }
+        }
+        Ok(ListToolsResult::with_all_items(all))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
@@ -567,9 +640,7 @@ impl ServerHandler for SpriteMcp {
             .ok_or_else(|| ErrorData::invalid_request("no agent token on this call", None))?;
         let name = request.name.to_string();
         let args = request.arguments.unwrap_or_default();
-        if !tools().iter().any(|t| t.name == name) {
-            return Err(ErrorData::invalid_params(format!("unknown tool {name}"), None));
-        }
+        let built_in = tools().iter().any(|t| t.name == name);
 
         let fail = |text: &str| Ok(CallToolResult::error(vec![ContentBlock::text(text.to_string())]).into());
         let Some(store) = self.hub.store(&agent.person_id) else {
@@ -580,10 +651,26 @@ impl ServerHandler for SpriteMcp {
             _ => return fail("this agent is no longer allowed on this Sprite"),
         };
         let caller = Caller {
+            plugins: self.hub.connectors.list(),
             person_id: agent.person_id.clone(),
             info,
             store,
         };
+        if !built_in {
+            // A tool from one of the person's plugins: the connector answers.
+            let Some((_, plugin, action, source)) = caller.plugin_tools().into_iter().find(|(tool, ..)| *tool == name) else {
+                return Err(ErrorData::invalid_params(format!("unknown tool {name}"), None));
+            };
+            let input = Value::Object(args.clone()).to_string();
+            let result = self.hub.source_act(&caller.store, &plugin, &source, &action.name, &input).await;
+            let said = input.chars().take(200).collect::<String>();
+            let _ = caller.store.log_access(&caller.info.agent_id, &caller.info.name, &name, &said, result.is_ok());
+            self.hub.bump();
+            return match result {
+                Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into()),
+                Err(text) => fail(&text),
+            };
+        }
 
         let hub = self.clone();
         let (tool_name, call_args) = (name.clone(), args.clone());

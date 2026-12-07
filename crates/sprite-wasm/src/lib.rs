@@ -29,7 +29,7 @@ wasmtime::component::bindgen!({
 
 pub use sprite::host::items::Item;
 pub use sprite::host::log::Level;
-use sprite::host::{connection, items, log, secrets, state};
+use sprite::host::{connection, http, items, log, secrets, state};
 
 /// What a connector may do, from its manifest and the person's approval.
 #[derive(Clone, Debug, Default)]
@@ -117,6 +117,7 @@ impl Runtime {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(trap)?;
         wasmtime_wasi::p3::add_to_linker(&mut linker).map_err(trap)?;
         connection::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
+        http::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         items::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         secrets::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         state::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
@@ -222,6 +223,101 @@ impl<T> connection::HostWithStore<T> for SpriteHost {
 
 impl connection::Host for Ctx {}
 
+// ---- web requests ----
+
+/// The most a connector may take in one response.
+const MAX_RESPONSE: usize = 8 << 20;
+
+fn tls_config() -> std::io::Result<tokio_rustls::rustls::ClientConfig> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    Ok(tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .with_platform_verifier()
+        .map_err(std::io::Error::other)?
+        .with_no_client_auth())
+}
+
+fn web_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .use_preconfigured_tls(tls_config().map_err(|e| e.to_string())?)
+                // A redirect could lead to a host the connector was not granted.
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .user_agent("sprite-connector")
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+impl<T> http::HostWithStore<T> for SpriteHost {
+    async fn fetch(accessor: &Accessor<T, Self>, req: http::Request) -> wasmtime::Result<Result<http::Response, String>> {
+        let (grants, ledger) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.grants.clone(), ctx.ledger.clone())
+        });
+        let Ok(url) = reqwest::Url::parse(&req.url) else {
+            return Ok(Err("that is not a web address".into()));
+        };
+        let secure = url.scheme() == "https";
+        if !secure && !(grants.plain && url.scheme() == "http") {
+            return Ok(Err("connectors make https requests only".into()));
+        }
+        let name = format!("{}:{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(443));
+        if !grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
+            return Ok(Err(format!("this connector is not allowed to reach {name}")));
+        }
+        let Ok(method) = reqwest::Method::from_bytes(req.method.to_ascii_uppercase().as_bytes()) else {
+            return Ok(Err(format!("{} is not a request method", req.method)));
+        };
+        let client = match web_client() {
+            Ok(client) => client,
+            Err(e) => return Ok(Err(format!("the box cannot make web requests: {e}"))),
+        };
+        let mut ask = client.request(method, url);
+        for (key, value) in &req.headers {
+            ask = ask.header(key, value);
+        }
+        let sent = req.body.as_ref().map(|b| b.len()).unwrap_or(0) + req.url.len();
+        if let Some(body) = req.body {
+            ask = ask.body(body);
+        }
+        ledger.sent.fetch_add(sent as u64, Ordering::Relaxed);
+        let mut answer = match ask.send().await {
+            Ok(answer) => answer,
+            Err(e) => return Ok(Err(format!("could not reach {name}: {}", e.without_url()))),
+        };
+        let status = answer.status().as_u16();
+        let headers = answer
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
+        let mut body = Vec::new();
+        loop {
+            match answer.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > MAX_RESPONSE {
+                        return Ok(Err(format!("{name} sent more than a connector takes in one answer")));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => return Ok(Err(format!("the answer from {name} broke off: {}", e.without_url()))),
+            }
+        }
+        ledger.received.fetch_add(body.len() as u64, Ordering::Relaxed);
+        Ok(Ok(http::Response { status, headers, body }))
+    }
+}
+
+impl http::Host for Ctx {}
+
 type Reader = Pin<Box<dyn AsyncRead + Send + Sync>>;
 type Writer = Pin<Box<dyn AsyncWrite + Send + Sync>>;
 
@@ -234,14 +330,7 @@ async fn dial(host: &str, port: u16, plain: bool) -> std::io::Result<(Reader, Wr
         let (r, w) = tokio::io::split(tcp);
         return Ok((Box::pin(r), Box::pin(w)));
     }
-    use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(std::io::Error::other)?
-        .with_platform_verifier()
-        .map_err(std::io::Error::other)?
-        .with_no_client_auth();
+    let config = tls_config()?;
     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()).map_err(std::io::Error::other)?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await?;
     let (r, w) = tokio::io::split(tls);

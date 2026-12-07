@@ -199,6 +199,9 @@ impl Hub {
             .collect();
         let state = if row.paused {
             "paused"
+        } else if info.as_ref().is_some_and(|i| !i.runs) {
+            // Nothing to bring in: it is ready whenever it is asked.
+            "working"
         } else if !row.error.is_empty() {
             "trouble"
         } else if row.last_ok > 0 {
@@ -251,11 +254,13 @@ impl Hub {
             }
         }
         let account = settings.get("user").cloned().unwrap_or_default();
-        if store
-            .sources()?
-            .iter()
-            .any(|s| s.connector == info.id && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user") == Some(&account)))
-        {
+        if store.sources()?.iter().any(|s| {
+            s.connector == info.id
+                && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user").cloned().unwrap_or_default() == account)
+        }) {
+            if account.is_empty() {
+                bail!("{} is already set up", info.name);
+            }
             bail!("{account} is already connected");
         }
         let name = match new.name.trim() {
@@ -304,6 +309,30 @@ impl Hub {
         }
     }
 
+    /// Have a source's connector carry out one action now. The caller has
+    /// settled whether it may: an approval, or an action that needs none.
+    pub async fn source_act(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        info: &ConnectorInfo,
+        source: &SourceRow,
+        action: &str,
+        input: &str,
+    ) -> std::result::Result<String, String> {
+        let (backend, grants) = self.backend(store, info, source);
+        let (hub, connector) = (self.clone(), source.connector.clone());
+        let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let act = runtime.act(&loaded, grants, backend, Arc::new(Ledger::default()), action, input);
+        match tokio::time::timeout(Duration::from_secs(120), act).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(format!("the connector stopped unexpectedly: {e}")),
+            Err(_) => Err("it took longer than two minutes and was stopped; it may or may not have gone through".into()),
+        }
+    }
+
     /// An agent asks for an action. Nothing happens until the person answers.
     pub fn approval_ask(&self, store: &Store, source_id: &str, action: &str, input: &Value, by: &str) -> Result<String> {
         let source = store.source(source_id)?.ok_or_else(|| anyhow!("no such source"))?;
@@ -341,23 +370,7 @@ impl Hub {
             }
             let (hub, store, id) = (self.clone(), store.clone(), id.to_string());
             tokio::spawn(async move {
-                let (backend, grants) = hub.backend(&store, &info, &source);
-                let loaded = {
-                    let (hub, connector) = (hub.clone(), source.connector.clone());
-                    tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector)).await
-                };
-                let outcome = match loaded {
-                    Ok(Ok((runtime, loaded))) => {
-                        let act = runtime.act(&loaded, grants, backend, Arc::new(Ledger::default()), &row.action, &row.input);
-                        match tokio::time::timeout(Duration::from_secs(120), act).await {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(e)) => Err(format!("the connector stopped unexpectedly: {e}")),
-                            Err(_) => Err("it took longer than two minutes and was stopped; it may or may not have gone through".into()),
-                        }
-                    }
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let outcome = hub.source_act(&store, &info, &source, &row.action, &row.input).await;
                 let _ = match &outcome {
                     Ok(result) => store.approval_move(&id, "approved", "done", result),
                     Err(text) => store.approval_move(&id, "approved", "failed", text),
@@ -379,6 +392,9 @@ impl Hub {
         let mut wanted: HashMap<(String, String), (Arc<Store>, SourceRow)> = HashMap::new();
         for (person_id, store) in &open {
             for row in store.sources().unwrap_or_default().into_iter().filter(|s| !s.paused) {
+                if self.connectors.info(&row.connector).is_some_and(|i| !i.runs) {
+                    continue;
+                }
                 wanted.insert((person_id.clone(), row.id.clone()), (store.clone(), row));
             }
         }

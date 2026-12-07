@@ -4,7 +4,7 @@
 //! agent writes is sent only after the person approves it, and removing
 //! the source changes nothing else.
 //!
-//! Build the connector first: scripts/build-connectors.sh
+//! Fetch the plugins first: scripts/fetch-plugins.sh
 
 use std::time::Duration;
 
@@ -19,11 +19,10 @@ const PASSWORD: &str = "app-password-for-tests";
 
 /// A folder laid out like the image's /usr/lib/sprite/connectors.
 fn connectors(dir: &std::path::Path) -> String {
-    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors/mail");
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::copy(from.join("target/wasm32-wasip2/release/sprite_connector_mail.wasm"), dir.join("mail.wasm"))
-        .expect("build the connectors first: scripts/build-connectors.sh");
-    std::fs::copy(from.join("manifest.json"), dir.join("mail.json")).unwrap();
+    std::fs::copy(from.join("mail.wasm"), dir.join("mail.wasm")).expect("fetch the plugins first: scripts/fetch-plugins.sh");
+    std::fs::copy(from.join("mail.json"), dir.join("mail.json")).unwrap();
     dir.to_str().unwrap().to_string()
 }
 

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "mail",
+    "repo": "contextsprite/plugin-mail",
+    "tag": "v0.1.0",
+    "wasm_sha256": "6ce3850dfa95fca97ec935bbc46a8f5eddd28d983522ccb42d09e0075c9bdd71",
+    "json_sha256": "5fc2309e49aa61c151ed37f1c97210bfa101d6631021ae09589e50a1a89f3ab4"
+  },
+  {
+    "id": "weather",
+    "repo": "contextsprite/plugin-weather",
+    "tag": "v0.1.0",
+    "wasm_sha256": "35b30affd0972c5603cccad4471734418a116330f71f6cd2d5476c2bcb4d99a9",
+    "json_sha256": "bbefe304b6a9d4ed13590d59ec3487d7d0821af9734e9d5883394cddfe03a244"
+  }
+]

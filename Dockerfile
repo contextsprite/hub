@@ -3,7 +3,6 @@
 
 FROM rust:1-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang perl make && rm -rf /var/lib/apt/lists/*
-RUN rustup target add wasm32-wasip2
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -11,12 +10,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p sprited -p sprite-init \
  && mkdir -p /out/data /out/connectors \
  && cp target/release/sprited target/release/sprite-init /out/
-# Connectors are WebAssembly components, the same file for every machine.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/connectors/mail/target \
-    cd connectors/mail && cargo build --release --locked --target wasm32-wasip2 \
- && cp target/wasm32-wasip2/release/sprite_connector_mail.wasm /out/connectors/mail.wasm \
- && cp manifest.json /out/connectors/mail.json
+# Plugins are WebAssembly components, the same file for every machine:
+# the releases plugins.json pins, checked against its checksums.
+RUN apt-get update && apt-get install -y --no-install-recommends jq curl && rm -rf /var/lib/apt/lists/* \
+ && scripts/fetch-plugins.sh /out/connectors
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.source="https://github.com/contextsprite/hub" \

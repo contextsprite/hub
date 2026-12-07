@@ -25,11 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: wasm32-wasip2 }
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: ". -> target\nconnectors/mail -> target" }
-      # Connectors are WebAssembly components; the host's tests run them.
-      - run: scripts/build-connectors.sh
+      # Plugins are WebAssembly components from their own repos; the host's
+      # tests run the pinned releases.
+      - run: scripts/fetch-plugins.sh
       - run: cargo build --workspace --locked
       # Includes the zero-connector run: a fresh box with no connector and no
       # model, a phone note, an agent edit over MCP, merge, restart, unlock.

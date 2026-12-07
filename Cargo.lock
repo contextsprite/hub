@@ -3286,6 +3286,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "mail-parser",
+ "reqwest",
  "rustls-platform-verifier",
  "serde_json",
  "sprite-wasm",

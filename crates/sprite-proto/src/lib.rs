@@ -514,6 +514,17 @@ mod tests {
 
 // ---- sources and approvals ----
 
+fn yes() -> bool {
+    true
+}
+
+impl ConnectorInfo {
+    /// The grant an assistant needs to use this connector.
+    pub fn grant(&self) -> String {
+        format!("plugin:{}", self.id)
+    }
+}
+
 /// One setting a connector asks for when it is connected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingField {
@@ -556,6 +567,13 @@ pub struct ConnectorInfo {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub memory_mb: u64,
+    /// False for a connector that only answers when asked and brings nothing in.
+    #[serde(default = "yes")]
+    pub runs: bool,
+    /// What leaves the box when it is used, in a sentence; empty for nothing
+    /// beyond talking to the person's own account.
+    #[serde(default)]
+    pub leaves: String,
     #[serde(default)]
     pub settings: Vec<SettingField>,
     #[serde(default)]

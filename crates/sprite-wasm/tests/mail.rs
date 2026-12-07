@@ -1,5 +1,5 @@
 //! The mail connector, as a WebAssembly component, against a stand-in mail
-//! server. Build the component first: scripts/build-connectors.sh
+//! server. Fetch the plugins first: scripts/fetch-plugins.sh
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,11 +12,8 @@ const USER: &str = "noor@example.org";
 const PASSWORD: &str = "app \"pass\"";
 
 fn component() -> Vec<u8> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../connectors/mail/target/wasm32-wasip2/release/sprite_connector_mail.wasm"
-    );
-    std::fs::read(path).expect("build the connectors first: scripts/build-connectors.sh")
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/connectors/mail.wasm");
+    std::fs::read(path).expect("fetch the plugins first: scripts/fetch-plugins.sh")
 }
 
 struct Setup {

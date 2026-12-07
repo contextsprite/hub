@@ -12,6 +12,26 @@ interface connection {
     open: async func(host: string, port: u16, outgoing: stream<u8>) -> result<stream<u8>, string>;
 }
 
+/// Web requests to the hosts the connector's manifest names. The box makes
+/// the request, so it can refuse other hosts and count bytes.
+interface http {
+    record request {
+        /// GET, POST and so on.
+        method: string,
+        /// An https address on one of the manifest's hosts.
+        url: string,
+        headers: list<tuple<string, string>>,
+        body: option<list<u8>>,
+    }
+    record response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+    /// Make one request. Redirects are not followed: a 3xx comes back as it is.
+    fetch: async func(req: request) -> result<response, string>;
+}
+
 /// The typed items a connector writes into the store.
 interface items {
     record item {
@@ -49,6 +69,7 @@ interface log {
 
 world connector {
     import connection;
+    import http;
     import items;
     import secrets;
     import state;
