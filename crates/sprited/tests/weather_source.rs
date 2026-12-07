@@ -24,9 +24,9 @@ fn connectors(dir: &std::path::Path) -> String {
     assert_eq!(manifest["runs"], false);
     manifest["hosts"] = json!(["{host}"]);
     manifest["settings"] = json!([
-        { "name": "host", "label": "Host", "kind": "text" },
-        { "name": "geocode_url", "label": "Geocoding", "kind": "text" },
-        { "name": "forecast_url", "label": "Forecast", "kind": "text" },
+        { "name": "host", "label": "Host", "default": "" },
+        { "name": "geocode_url", "label": "Geocoding", "default": "" },
+        { "name": "forecast_url", "label": "Forecast", "default": "" },
     ]);
     std::fs::write(dir.join("weather.json"), manifest.to_string()).unwrap();
     dir.to_str().unwrap().to_string()

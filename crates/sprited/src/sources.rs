@@ -277,10 +277,10 @@ impl Hub {
             }
         }
         let account = settings.get("user").cloned().unwrap_or_default();
-        // One of each account, and one of a plugin that has nothing to set
-        // up. A plugin set up by a link, such as a calendar, can be added
-        // as often as there are links.
-        if (!account.is_empty() || info.settings.is_empty())
+        // One of each account, and one of a plugin that asks for nothing.
+        // A plugin set up by something else it must be given, such as a
+        // calendar's link, can be added as often as there are links.
+        if (!account.is_empty() || info.settings.iter().all(|f| f.default.is_some()))
             && store.sources()?.iter().any(|s| {
                 s.connector == info.id
                     && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user").cloned().unwrap_or_default() == account)
