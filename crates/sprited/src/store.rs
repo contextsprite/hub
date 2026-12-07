@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use sprite_notes::{Edit, Note};
-use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, b64, new_id, unb64};
+use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, WfRun, WorkflowDef, WorkflowInfo, b64, new_id, unb64};
 
 use crate::now;
 
@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, source_id TEXT NOT NULL, action TEXT NOT NULL, input TEXT NOT NULL,
   asked_by TEXT NOT NULL, asked_at INTEGER NOT NULL, state TEXT NOT NULL,
   result TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Workflows this person set up, and each run of one. A run's steps and
+-- the item that started it are JSON.
+CREATE TABLE IF NOT EXISTS workflows (
+  id TEXT PRIMARY KEY, def TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+  ended_at INTEGER NOT NULL DEFAULT 0, wake_at INTEGER NOT NULL DEFAULT 0, run TEXT NOT NULL, context TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS workflow_runs_of ON workflow_runs (workflow_id, started_at);
+
+-- What the box told this person.
+CREATE TABLE IF NOT EXISTS notices (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, by TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS devices_info (device_id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -689,6 +705,168 @@ impl Store {
             self.approval_changed(id, "update");
         }
         Ok(n > 0)
+    }
+
+    // ---- workflows ----
+
+    fn changed(&self, kind: &str, id: &str, op: &str) {
+        let _ = self.db().execute(
+            "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, ?3, ?4, 'box')",
+            rusqlite::params![kind, id, op, crate::now() as i64],
+        );
+    }
+
+    pub fn workflow_put(&self, id: &str, def: &WorkflowDef) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO workflows (id, def, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET def = ?2",
+            rusqlite::params![id, serde_json::to_string(def)?, crate::now() as i64],
+        )?;
+        self.changed("workflow", id, "put");
+        Ok(())
+    }
+
+    pub fn workflow_enable(&self, id: &str, enabled: bool) -> Result<bool> {
+        let n = self
+            .db()
+            .execute("UPDATE workflows SET enabled = ?2 WHERE id = ?1", rusqlite::params![id, enabled as i64])?;
+        self.changed("workflow", id, "put");
+        Ok(n > 0)
+    }
+
+    pub fn workflow_remove(&self, id: &str) -> Result<bool> {
+        let db = self.db();
+        db.execute("DELETE FROM workflow_runs WHERE workflow_id = ?1", [id])?;
+        let n = db.execute("DELETE FROM workflows WHERE id = ?1", [id])?;
+        drop(db);
+        self.changed("workflow", id, "delete");
+        Ok(n > 0)
+    }
+
+    /// Every workflow, oldest first, with how many runs it had and has under way.
+    pub fn workflows(&self) -> Result<Vec<WorkflowInfo>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT w.id, w.def, w.enabled, w.created_at,
+                    (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id),
+                    (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id AND r.ended_at = 0)
+             FROM workflows w ORDER BY w.created_at, w.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, def, enabled, created_at, runs, active) = row?;
+            out.push(WorkflowInfo {
+                id,
+                def: serde_json::from_str(&def)?,
+                enabled: enabled != 0,
+                created_at: created_at as u64,
+                runs: runs as u64,
+                active: active as u64,
+                recent: Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Write a run as it now is. `context` is the item that started it.
+    pub fn run_save(&self, run: &WfRun, context: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO workflow_runs (id, workflow_id, started_at, ended_at, wake_at, run, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET ended_at = ?4, wake_at = ?5, run = ?6",
+            rusqlite::params![
+                run.id,
+                run.workflow_id,
+                run.started_at as i64,
+                run.ended_at as i64,
+                run.wake_at as i64,
+                serde_json::to_string(run)?,
+                context
+            ],
+        )?;
+        self.changed("workflow", &run.workflow_id, "run");
+        Ok(())
+    }
+
+    fn runs_where(&self, clause: &str, arg: &str, limit: usize) -> Result<Vec<(WfRun, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT run, context FROM workflow_runs WHERE {clause} ORDER BY started_at DESC, rowid DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![arg, limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (run, context) = row?;
+            out.push((serde_json::from_str(&run)?, context));
+        }
+        Ok(out)
+    }
+
+    /// Runs that have not ended, each with the item that started it.
+    pub fn runs_active(&self) -> Result<Vec<(WfRun, String)>> {
+        self.runs_where("ended_at = 0 AND ?1 = ''", "", 10_000)
+    }
+
+    /// A workflow's latest runs, newest first.
+    pub fn runs_of(&self, workflow_id: &str, limit: usize) -> Result<Vec<WfRun>> {
+        Ok(self
+            .runs_where("workflow_id = ?1", workflow_id, limit)?
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect())
+    }
+
+    /// Keep a workflow's last 200 runs.
+    pub fn runs_trim(&self, workflow_id: &str) {
+        let _ = self.db().execute(
+            "DELETE FROM workflow_runs WHERE workflow_id = ?1 AND ended_at > 0 AND rowid NOT IN
+               (SELECT rowid FROM workflow_runs WHERE workflow_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 200)",
+            [workflow_id],
+        );
+    }
+
+    // ---- notices ----
+
+    pub fn notice_add(&self, title: &str, text: &str, by: &str) -> Result<u64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO notices (at, title, text, by) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![crate::now() as i64, title, text, by],
+        )?;
+        let seq = db.last_insert_rowid() as u64;
+        // Keep the last 500.
+        db.execute("DELETE FROM notices WHERE seq <= ?1", [seq as i64 - 500])?;
+        drop(db);
+        self.changed("notice", &seq.to_string(), "create");
+        Ok(seq)
+    }
+
+    /// The latest notices, newest first.
+    pub fn notices(&self, limit: usize) -> Result<Vec<Notice>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT seq, at, title, text, by FROM notices ORDER BY seq DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(Notice {
+                seq: r.get::<_, i64>(0)? as u64,
+                at: r.get::<_, i64>(1)? as u64,
+                title: r.get(2)?,
+                text: r.get(3)?,
+                by: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn last_seq(&self) -> Result<u64> {
+        last_seq(&self.db())
     }
 
     // ---- change feed ----

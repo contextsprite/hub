@@ -70,6 +70,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/sources/{id}/items", get(source_items).post(source_feed))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}", post(approval_answer))
+        .route("/v1/workflows", get(workflows).post(workflow_add))
+        .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
+        .route("/v1/notices", get(notices))
+        .route("/v1/notices/{seq}", get(notice))
         .route("/v1/access_log", get(access_log))
         .route("/v1/connect", get(connect_state).post(connect_open))
         .route("/v1/connect/{id}", post(connect_answer))
@@ -543,6 +547,70 @@ async fn approval_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
     hub.approval_answer(&store, &id, answer.approve)
         .map(Json)
         .map_err(|e| ApiErr::new(StatusCode::CONFLICT, e.to_string()))
+}
+
+// ---- workflows and what the box tells its person ----
+
+async fn workflows(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<WorkflowInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.workflows()?))
+}
+
+async fn workflow_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WorkflowInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let def: WorkflowDef = parse(&body)?;
+    Ok(Json(hub.workflow_add(&store, &def)?))
+}
+
+fn no_workflow() -> ApiErr {
+    ApiErr::new(StatusCode::NOT_FOUND, "no such workflow")
+}
+
+/// One workflow with its latest runs.
+async fn workflow(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<WorkflowInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    hub.workflow_info(&store, &id)?.map(Json).ok_or_else(no_workflow)
+}
+
+async fn workflow_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WorkflowInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let change: WorkflowChange = parse(&body)?;
+    hub.workflow_change(&store, &id, &change)?.map(Json).ok_or_else(no_workflow)
+}
+
+async fn workflow_remove(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    if !hub.workflow_remove(&store, &id)? {
+        return Err(no_workflow());
+    }
+    Ok(Json(serde_json::json!({ "removed": true })))
+}
+
+/// The latest things the box told this person, newest first.
+async fn notices(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Notice>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.notices(q.limit.unwrap_or(30).min(500))?))
+}
+
+/// One notice by number: what a phone asks for when a push names it.
+async fn notice(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Notice> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let all = store_for(&hub, &device)?.notices(500)?;
+    all.into_iter()
+        .find(|n| n.seq == seq)
+        .map(Json)
+        .ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such notice"))
 }
 
 #[derive(Deserialize)]

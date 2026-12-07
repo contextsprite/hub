@@ -180,6 +180,26 @@ impl Hub {
         Ok(())
     }
 
+    /// Every device of a person that gave a push token, by device id.
+    pub(crate) fn push_targets_of(&self, person_id: &str) -> Vec<(String, PushTarget)> {
+        let db = self.db();
+        let Ok(mut stmt) = db.prepare(
+            "SELECT p.device_id, p.platform, p.token, p.environment FROM push_targets p
+             JOIN devices d ON d.id = p.device_id AND d.revoked = 0 WHERE d.person_id = ?1 AND p.token != ''",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([person_id], |r| {
+            let target = PushTarget {
+                platform: r.get(1)?,
+                token: r.get(2)?,
+                environment: r.get(3)?,
+            };
+            Ok((r.get::<_, String>(0)?, target))
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Devices worth waking, by device id: those of people whose data is
     /// locked, that hold a lease and gave a push token. With `renew_within`,
     /// instead those whose lease runs out within that many seconds.

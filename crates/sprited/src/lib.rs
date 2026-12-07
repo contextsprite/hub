@@ -12,6 +12,7 @@ pub mod push;
 pub mod sources;
 pub mod store;
 pub mod update;
+pub mod workflows;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -183,6 +184,7 @@ pub async fn run(config: Config) -> Result<()> {
     }
     push::spawn(hub.clone());
     sources::spawn(hub.clone());
+    workflows::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await

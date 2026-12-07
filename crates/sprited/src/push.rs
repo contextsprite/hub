@@ -3,7 +3,7 @@
 //! Apple and Google deliver a push only from whoever holds the app's push
 //! key, and that key cannot sit on every box. So the box asks a small relay
 //! to send it. The request names a device's push token and a kind
-//! (`restart`, `checkin`) and carries nothing the box holds.
+//! (`restart`, `checkin`, `news`) and carries nothing the box holds.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,10 +31,20 @@ pub async fn refresh_net(hub: &Hub) {
 /// Send one kind of wake-up to every device it concerns. Returns how many
 /// the relay accepted.
 pub async fn wake(hub: &Hub, kind: &str) -> usize {
+    let targets = hub.push_targets((kind == "checkin").then_some(RENEW_WITHIN_SECS));
+    send(hub, targets, kind, None).await
+}
+
+/// Tell a person's phones the box has a notice for them. The push names
+/// the notice by number; the phone asks the box for its words.
+pub async fn news(hub: &Hub, person_id: &str, notice: u64) -> usize {
+    send(hub, hub.push_targets_of(person_id), "news", Some(notice)).await
+}
+
+async fn send(hub: &Hub, targets: Vec<(String, sprite_proto::PushTarget)>, kind: &str, notice: Option<u64>) -> usize {
     if hub.push_url.is_empty() {
         return 0;
     }
-    let targets = hub.push_targets((kind == "checkin").then_some(RENEW_WITHIN_SECS));
     let mut accepted = 0;
     for (device_id, target) in targets {
         let req = PushRequest {
@@ -43,6 +53,7 @@ pub async fn wake(hub: &Hub, kind: &str) -> usize {
             environment: target.environment,
             kind: kind.to_string(),
             box_id: hub.box_id.clone(),
+            r#ref: notice,
         };
         let sent = hub
             .http
