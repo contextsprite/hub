@@ -598,6 +598,7 @@ impl Store {
             "INSERT INTO approvals (id, source_id, action, input, asked_by, asked_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting')",
             rusqlite::params![id, source_id, action, input, asked_by, crate::now() as i64],
         )?;
+        self.approval_changed(id, "create");
         Ok(())
     }
 
@@ -624,6 +625,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Put an approval on the change feed, so an open app hears of it at once.
+    fn approval_changed(&self, id: &str, op: &str) {
+        let _ = self.db().execute(
+            "INSERT INTO changes (type, id, op, at, by) VALUES ('approval', ?1, ?2, ?3, 'box')",
+            rusqlite::params![id, op, crate::now() as i64],
+        );
+    }
+
     pub fn approval(&self, id: &str) -> Result<Option<ApprovalRow>> {
         Ok(self.approvals(10_000)?.into_iter().find(|a| a.id == id))
     }
@@ -635,6 +644,9 @@ impl Store {
             "UPDATE approvals SET state = ?3, result = ?4, answered_at = ?5 WHERE id = ?1 AND state = ?2",
             rusqlite::params![id, from, to, result, crate::now() as i64],
         )?;
+        if n > 0 {
+            self.approval_changed(id, "update");
+        }
         Ok(n > 0)
     }
 

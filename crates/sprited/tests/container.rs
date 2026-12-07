@@ -17,6 +17,29 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
     let note = sprite_notes::Note::from_markdown(7, "device:smoke", "", "Written into a container").unwrap();
     phone.sync("n_smoke", &note, "").await;
 
+    // The image carries the mail connector, and it runs in there: with a
+    // read-only root, no capabilities and no shell, the component compiles,
+    // starts, and reports in words that its server cannot be reached.
+    let connectors: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert_eq!(connectors.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mail"]);
+    let settings = serde_json::json!({ "user": "smoke@example.org", "password": "none", "imap_host": "127.0.0.1", "imap_port": "1", "smtp_host": "127.0.0.1", "smtp_port": "1" });
+    let source: SourceInfo = phone
+        .post("/v1/sources", serde_json::json!({ "connector": "mail", "settings": settings }))
+        .await;
+    let mut seen = source.clone();
+    for _ in 0..300 {
+        seen = phone.get(&format!("/v1/sources/{}", source.id)).await;
+        if seen.state == "trouble" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(seen.error.starts_with("could not connect to 127.0.0.1:1"), "{seen:?}");
+    assert_eq!(
+        phone.send("DELETE", &format!("/v1/sources/{}", source.id), Some(serde_json::json!({}))).await.0,
+        200
+    );
+
     // The script restarts the container when this file appears, then the
     // box must come back locked and give the note back once unlocked.
     if let Ok(flag) = std::env::var("SPRITE_SMOKE_RESTART") {
