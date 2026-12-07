@@ -17,11 +17,20 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
     let note = sprite_notes::Note::from_markdown(7, "device:smoke", "", "Written into a container").unwrap();
     phone.sync("n_smoke", &note, "").await;
 
-    // The image carries the pinned plugins, and mail runs in there: with a
-    // read-only root, no capabilities and no shell, the component compiles,
-    // starts, and reports in words that its server cannot be reached.
+    // The image carries no plugins. The box installs mail from the real
+    // index and its release, into its data volume, and mail runs in there:
+    // with a read-only root, no capabilities and no shell, the component
+    // compiles, starts, and reports in words that its server cannot be reached.
     let connectors: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert_eq!(connectors.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["calendar", "mail", "weather"]);
+    assert!(connectors.is_empty(), "{connectors:?}");
+    let list: PluginList = phone.get("/v1/plugins").await;
+    assert_eq!(list.problem, "");
+    assert!(
+        list.plugins.iter().any(|p| p.id == "mail" && p.installed.is_empty() && !p.available.is_empty()),
+        "{list:?}"
+    );
+    let (code, got) = phone.send("POST", "/v1/plugins/mail", Some(serde_json::json!({}))).await;
+    assert_eq!(code, 200, "{got}");
     let settings = serde_json::json!({ "user": "smoke@example.org", "password": "none", "imap_host": "127.0.0.1", "imap_port": "1", "smtp_host": "127.0.0.1", "smtp_port": "1" });
     let source: SourceInfo = phone
         .post("/v1/sources", serde_json::json!({ "connector": "mail", "settings": settings }))
@@ -58,6 +67,12 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
             )
             .await;
         assert_eq!(code, 200, "{body}");
+        let kept: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+        assert_eq!(
+            kept.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["mail"],
+            "an installed plugin outlives a restart"
+        );
     }
     let list: NoteList = phone.get("/v1/notes").await;
     assert_eq!(list.notes[0].title, "Written into a container");

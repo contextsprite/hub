@@ -63,6 +63,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/agents", get(agents).post(agent_create))
         .route("/v1/agents/{id}", delete(agent_revoke).put(agent_grants))
         .route("/v1/connectors", get(connectors))
+        .route("/v1/plugins", get(plugins))
+        .route("/v1/plugins/{id}", post(plugin_install).delete(plugin_remove))
         .route("/v1/sources", get(sources).post(source_add))
         .route("/v1/sources/{id}", get(source).post(source_change).delete(source_remove))
         .route("/v1/approvals", get(approvals))
@@ -355,6 +357,33 @@ async fn agent_grants(State(hub): State<Arc<Hub>>, Path(id): Path<String>, metho
 async fn connectors(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ConnectorInfo>> {
     authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(hub.connectors.list()))
+}
+
+async fn plugins(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<sprite_proto::PluginList> {
+    authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.plugin_offers().await))
+}
+
+/// Install a plugin from the index, or update it to what the index offers.
+async fn plugin_install(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ConnectorInfo> {
+    authed(&hub, &method, &uri, &headers, &body)?;
+    hub.plugin_install(&id)
+        .await
+        .map(Json)
+        .map_err(|e| ApiErr::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+async fn plugin_remove(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    if store.sources()?.iter().any(|s| s.connector == id) {
+        return Err(ApiErr::new(StatusCode::CONFLICT, "remove what you set up with this plugin first"));
+    }
+    if hub.connectors.info(&id).is_some() && !hub.connectors.installed(&id) {
+        return Err(ApiErr::new(StatusCode::CONFLICT, "this plugin came with the box and cannot be removed"));
+    }
+    let removed = hub.plugin_remove(&id)?;
+    Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
 async fn sources(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<SourceInfo>> {

@@ -1,6 +1,8 @@
 [
   {
     "id": "calendar",
+    "name": "Calendar",
+    "about": "Brings in the events of a calendar from its private link. Read-only.",
     "repo": "contextsprite/plugin-calendar",
     "tag": "v0.1.0",
     "wasm_sha256": "99de51787f0190500721ef732f567dad9a7438bbb1393a63784fad058e8b63e1",
@@ -8,6 +10,8 @@
   },
   {
     "id": "mail",
+    "name": "Mail",
+    "about": "Brings in mail over IMAP and sends over SMTP, with an app password.",
     "repo": "contextsprite/plugin-mail",
     "tag": "v0.1.0",
     "wasm_sha256": "6ce3850dfa95fca97ec935bbc46a8f5eddd28d983522ccb42d09e0075c9bdd71",
@@ -15,6 +19,8 @@
   },
   {
     "id": "weather",
+    "name": "Weather",
+    "about": "Current weather and a forecast for any place, from Open-Meteo. No account needed.",
     "repo": "contextsprite/plugin-weather",
     "tag": "v0.1.0",
     "wasm_sha256": "35b30affd0972c5603cccad4471734418a116330f71f6cd2d5476c2bcb4d99a9",

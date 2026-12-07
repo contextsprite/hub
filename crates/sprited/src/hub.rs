@@ -78,6 +78,9 @@ pub struct Hub {
     pub(crate) http: reqwest::Client,
     /// The connectors this box can run, and the ones running now.
     pub connectors: crate::sources::Connectors,
+    /// Where the index of plugins is, and the last reading of it.
+    pub(crate) plugin_index: String,
+    pub(crate) plugin_index_seen: Mutex<Option<(std::time::Instant, Vec<sprite_proto::PluginEntry>)>>,
     pub(crate) runners: Mutex<crate::sources::Runners>,
     pub(crate) sources_kick: tokio::sync::Notify,
     box_db: Mutex<Connection>,
@@ -141,7 +144,17 @@ impl Hub {
             release_keys: config.release_keys.clone(),
             available: Mutex::new(None),
             http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
-            connectors: crate::sources::Connectors::new(config.connectors.clone(), config.plain_connections),
+            connectors: crate::sources::Connectors::new(
+                if config.plugins.as_os_str().is_empty() {
+                    config.data_dir.join("plugins")
+                } else {
+                    config.plugins.clone()
+                },
+                config.connectors.clone(),
+                config.plain_connections,
+            ),
+            plugin_index: config.plugin_index.trim().to_string(),
+            plugin_index_seen: Mutex::new(None),
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
             box_db: Mutex::new(db),

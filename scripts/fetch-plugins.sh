@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fetch the plugins this box ships with: the releases plugins.json pins,
-# checked against the checksums it records, laid out the way the box reads
-# them: <id>.wasm and <id>.json in one folder.
+# Fetch the plugins plugins.json lists, for the tests: the same releases a
+# box installs while it runs, checked against the same checksums, laid out
+# the way the box reads them: <id>.wasm and <id>.json in one folder.
 #   scripts/fetch-plugins.sh [out-dir]     default: target/connectors
 # To try a plugin you built yourself, copy its out/ files over these.
 set -euo pipefail

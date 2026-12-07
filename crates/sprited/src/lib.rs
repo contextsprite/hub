@@ -7,6 +7,7 @@ pub mod keeper;
 pub mod lease;
 pub mod mcp;
 pub mod oauth;
+pub mod plugins;
 pub mod push;
 pub mod sources;
 pub mod store;
@@ -41,8 +42,13 @@ pub struct Config {
     pub update_url: String,
     /// The file of release keys this box trusts; it ships in the image.
     pub release_keys: PathBuf,
-    /// The folder of connectors this box can run; it ships in the image.
+    /// A folder of plugins that came with the box, read-only. Usually
+    /// absent: plugins are installed while the box runs.
     pub connectors: PathBuf,
+    /// The folder plugins are installed into. Empty: `plugins` in the data folder.
+    pub plugins: PathBuf,
+    /// The address of the index of plugins this box installs from. Empty: none.
+    pub plugin_index: String,
     /// For tests against a local stand-in: connectors connect without TLS.
     pub plain_connections: bool,
 }
@@ -60,6 +66,8 @@ impl Config {
             update_url: String::new(),
             release_keys: PathBuf::from(DEFAULT_RELEASE_KEYS),
             connectors: PathBuf::from(sources::DEFAULT_CONNECTORS),
+            plugins: PathBuf::new(),
+            plugin_index: String::new(),
             plain_connections: false,
         }
     }
@@ -81,6 +89,8 @@ impl Config {
             update_url: var("SPRITE_UPDATE_URL", ""),
             release_keys: PathBuf::from(var("SPRITE_RELEASE_KEYS", DEFAULT_RELEASE_KEYS)),
             connectors: PathBuf::from(var("SPRITE_CONNECTORS", sources::DEFAULT_CONNECTORS)),
+            plugins: PathBuf::from(var("SPRITE_PLUGINS", "")),
+            plugin_index: var("SPRITE_PLUGIN_INDEX", plugins::DEFAULT_INDEX),
             plain_connections: var("SPRITE_TEST_PLAIN_CONNECTIONS", "") == "1",
         })
     }

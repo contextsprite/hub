@@ -550,6 +550,58 @@ pub struct ActionInfo {
     pub input: serde_json::Value,
 }
 
+/// A plugin as the index of plugins lists it: where one release of it is,
+/// and what its two files must hash to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub about: String,
+    /// The repo it is released from, as `owner/name`, and the release's tag.
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub tag: String,
+    /// The folder its files are fetched from, when that is not a GitHub
+    /// release of `repo` at `tag`.
+    #[serde(default)]
+    pub from: String,
+    pub wasm_sha256: String,
+    pub json_sha256: String,
+}
+
+impl PluginEntry {
+    pub fn version(&self) -> &str {
+        self.tag.strip_prefix('v').unwrap_or(&self.tag)
+    }
+}
+
+/// A plugin this box has or could get.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginOffer {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    /// The version on the box; empty when it is not installed.
+    pub installed: String,
+    /// The version the index offers; empty when the index does not list it.
+    pub available: String,
+    /// False for a plugin that came with the box's image.
+    pub removable: bool,
+}
+
+/// What `GET /v1/plugins` answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginList {
+    pub plugins: Vec<PluginOffer>,
+    /// Why the index could not be read, when it could not; the installed
+    /// plugins are listed all the same.
+    #[serde(default)]
+    pub problem: String,
+}
+
 /// A connector this box can run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorInfo {

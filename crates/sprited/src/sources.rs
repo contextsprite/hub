@@ -21,9 +21,12 @@ use crate::store::{ApprovalRow, SourceRow, Store};
 
 pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
 
-/// The connectors this box can run: `<id>.wasm` and `<id>.json` in one folder.
+/// The plugins this box can run: `<id>.wasm` and `<id>.json`, in the
+/// folder they are installed into or, read-only, the folder that came with
+/// the box. An installed one stands in front of a shipped one.
 pub struct Connectors {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    shipped: PathBuf,
     /// For tests against a local stand-in: connect without TLS.
     plain: bool,
     runtime: OnceLock<std::result::Result<Runtime, String>>,
@@ -31,9 +34,10 @@ pub struct Connectors {
 }
 
 impl Connectors {
-    pub fn new(dir: PathBuf, plain: bool) -> Self {
+    pub fn new(dir: PathBuf, shipped: PathBuf, plain: bool) -> Self {
         Connectors {
             dir,
+            shipped,
             plain,
             runtime: OnceLock::new(),
             loaded: Mutex::new(HashMap::new()),
@@ -41,14 +45,40 @@ impl Connectors {
     }
 
     pub fn list(&self) -> Vec<ConnectorInfo> {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else { return Vec::new() };
-        let mut out: Vec<ConnectorInfo> = entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
-            .collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        out
+        let mut found: BTreeMap<String, ConnectorInfo> = BTreeMap::new();
+        for dir in [&self.shipped, &self.dir] {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            for info in entries
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .filter_map(|e| serde_json::from_slice::<ConnectorInfo>(&std::fs::read(e.path()).ok()?).ok())
+            {
+                found.insert(info.id.clone(), info);
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// Was this plugin installed while the box ran, not shipped with it?
+    pub fn installed(&self, id: &str) -> bool {
+        valid_id(id) && self.dir.join(format!("{id}.json")).exists()
+    }
+
+    /// Drop the compiled copy, after its file changed or went away.
+    pub(crate) fn forget(&self, id: &str) {
+        self.loaded.lock().unwrap().remove(id);
+    }
+
+    pub(crate) fn plain(&self) -> bool {
+        self.plain
+    }
+
+    /// A runtime to try a downloaded plugin in before it is kept.
+    pub(crate) fn runtime(&self) -> Result<Runtime> {
+        self.runtime
+            .get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
+            .clone()
+            .map_err(|e| anyhow!(e))
     }
 
     pub fn info(&self, id: &str) -> Option<ConnectorInfo> {
@@ -58,22 +88,25 @@ impl Connectors {
     /// The compiled connector. Compiling takes a moment the first time; call
     /// this off the async workers.
     fn loaded(&self, id: &str) -> Result<(Runtime, Loaded)> {
-        let runtime = self
-            .runtime
-            .get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
-            .clone()
-            .map_err(|e| anyhow!(e))?;
+        let runtime = self.runtime()?;
         if let Some(loaded) = self.loaded.lock().unwrap().get(id) {
             return Ok((runtime, loaded.clone()));
         }
-        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !valid_id(id) {
             bail!("no connector called {id}");
         }
-        let wasm = std::fs::read(self.dir.join(format!("{id}.wasm"))).with_context(|| format!("this box has no connector called {id}"))?;
+        let file = format!("{id}.wasm");
+        let wasm = std::fs::read(self.dir.join(&file))
+            .or_else(|_| std::fs::read(self.shipped.join(&file)))
+            .with_context(|| format!("this box has no connector called {id}"))?;
         let loaded = runtime.load(&wasm)?;
         self.loaded.lock().unwrap().insert(id.to_string(), loaded.clone());
         Ok((runtime, loaded))
     }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A source's settings with the manifest's defaults filled in.
@@ -463,10 +496,18 @@ impl Hub {
         loop {
             let started = Instant::now();
             let outcome: std::result::Result<(), String> = async {
-                let info = self
-                    .connectors
-                    .info(&row.connector)
-                    .ok_or(format!("this box has no connector called {}", row.connector))?;
+                let info = match self.connectors.info(&row.connector) {
+                    Some(info) => info,
+                    // A source the person set up, whose plugin this box does
+                    // not have (a new box image, a restored backup): get it.
+                    None => self
+                        .plugin_install(&row.connector)
+                        .await
+                        .map_err(|e| format!("this box does not have the {} plugin, and could not get it: {e}", row.connector))?,
+                };
+                if !info.runs {
+                    return Ok(());
+                }
                 let (backend, grants) = self.backend(&store, &info, &row);
                 let (hub, connector) = (self.clone(), row.connector.clone());
                 let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))

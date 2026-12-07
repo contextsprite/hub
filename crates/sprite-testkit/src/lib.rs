@@ -51,6 +51,8 @@ impl BoxProc {
             .env("SPRITE_DATA", dir)
             .env("SPRITE_LISTEN", addr.to_string())
             .env("SPRITE_ADDR", addr.to_string())
+            // Tests never read the real index of plugins.
+            .env("SPRITE_PLUGIN_INDEX", "")
             .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
             .stdout(Stdio::null())
             .spawn()
