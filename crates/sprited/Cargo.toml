@@ -30,6 +30,7 @@ libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sprite-testkit = { path = "../sprite-testkit" }
 sprite-wasm = { path = "../sprite-wasm", features = ["standin"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }

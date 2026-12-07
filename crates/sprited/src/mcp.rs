@@ -93,13 +93,14 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "search",
-            "Full-text search across what this person keeps here: their notes, tasks and list items, and what their connected sources brought in, such as email. An empty query lists the most recent. Returns ids, titles and a snippet; use `get` for the whole item. `schema` says which types exist.",
+            "Full-text search across what this person keeps here: their notes, tasks and list items, and what their connected sources brought in, such as email. An empty query lists the most recent. For a calendar, give `since` and `until` to list what is on between two days, soonest first. Returns ids, titles and a snippet; use `get` for the whole item. `schema` says which types exist.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Words to look for. All must match; the last may be a prefix." },
                     "types": { "type": "array", "items": { "type": "string" }, "description": "Only these types, such as [\"email\"]. Default: all you may read." },
-                    "since": { "type": "string", "description": "Only items from sources (such as email) dated on or after this day, as YYYY-MM-DD." },
+                    "since": { "type": "string", "description": "Only items from sources (such as email or events) dated on or after this day, as YYYY-MM-DD." },
+                    "until": { "type": "string", "description": "Only items from sources dated on or before this day, as YYYY-MM-DD. With it, results come soonest first." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
                 },
                 "additionalProperties": false
@@ -349,14 +350,33 @@ impl SpriteMcp {
             Some(day) => crate::day_start(day).ok_or("`since` is a day, as YYYY-MM-DD")?,
             None => 0,
         };
+        let until = match args.get("until").and_then(Value::as_str) {
+            Some(day) => crate::day_start(day).ok_or("`until` is a day, as YYYY-MM-DD")? + 86_400,
+            None => 0,
+        };
         let wanted_items: Vec<String> = kinds.iter().filter(|k| item_kinds.contains(k)).cloned().collect();
         let mut hits = caller.store.search(query, &kinds, limit).map_err(|e| e.to_string())?;
-        hits.extend(caller.store.items_search(query, &wanted_items, since, limit).map_err(|e| e.to_string())?);
-        hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
+        hits.extend(
+            caller
+                .store
+                .items_search(query, &wanted_items, since, until, limit)
+                .map_err(|e| e.to_string())?,
+        );
+        if until > 0 {
+            // A stretch of days was asked for: only dated items, soonest first.
+            hits.retain(|h| item_kinds.contains(&h.kind));
+            hits.sort_by_key(|h| h.updated_at);
+        } else {
+            hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
+        }
         hits.truncate(limit);
         let results: Vec<Value> = hits
             .iter()
-            .map(|h| json!({ "id": h.id, "type": h.kind, "title": h.title, "snippet": h.snippet, "updated_at": iso(h.updated_at) }))
+            .map(|h| {
+                // A note has a time it was last changed; an email or event has the time it is dated.
+                let when = if item_kinds.contains(&h.kind) { "at" } else { "updated_at" };
+                json!({ "id": h.id, "type": h.kind, "title": h.title, "snippet": h.snippet, when: iso(h.updated_at) })
+            })
             .collect();
         Ok(json!({ "results": results }))
     }

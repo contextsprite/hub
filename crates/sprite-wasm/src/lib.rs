@@ -47,6 +47,8 @@ pub struct Grants {
 /// The box's side of a connector: where its items, state and log lines go.
 pub trait Backend: Send + Sync + 'static {
     fn put(&self, kind: &str, items: Vec<Item>) -> Result<(), String>;
+    /// Drop the items of this type whose ids are not listed.
+    fn keep(&self, kind: &str, ids: Vec<String>) -> Result<(), String>;
     fn secret(&self, name: &str) -> Option<String>;
     fn state_get(&self, key: &str) -> Option<String>;
     fn state_set(&self, key: &str, value: &str);
@@ -443,6 +445,17 @@ impl<T> items::HostWithStore<T> for SpriteHost {
         }
         Ok(backend.put(&kind, items))
     }
+
+    async fn keep(accessor: &Accessor<T, Self>, kind: String, ids: Vec<String>) -> wasmtime::Result<Result<(), String>> {
+        let (allowed, backend) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.grants.writes.contains(&kind), ctx.backend.clone())
+        });
+        if !allowed {
+            return Ok(Err(format!("this connector is not allowed to write {kind} items")));
+        }
+        Ok(backend.keep(&kind, ids))
+    }
 }
 
 impl items::Host for Ctx {}
@@ -485,6 +498,11 @@ impl Backend for MemoryBackend {
     fn put(&self, kind: &str, items: Vec<Item>) -> Result<(), String> {
         self.items.lock().unwrap().extend(items.into_iter().map(|i| (kind.to_string(), i)));
         self.changed.notify_waiters();
+        Ok(())
+    }
+
+    fn keep(&self, kind: &str, ids: Vec<String>) -> Result<(), String> {
+        self.items.lock().unwrap().retain(|(k, item)| k != kind || ids.contains(&item.id));
         Ok(())
     }
 

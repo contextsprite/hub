@@ -1,5 +1,12 @@
 [
   {
+    "id": "calendar",
+    "repo": "contextsprite/plugin-calendar",
+    "tag": "v0.1.0",
+    "wasm_sha256": "99de51787f0190500721ef732f567dad9a7438bbb1393a63784fad058e8b63e1",
+    "json_sha256": "c9a6e58f8c14db8027df6ecfedca02f1241d62312e91e398cc2c8335e5b0d086"
+  },
+  {
     "id": "mail",
     "repo": "contextsprite/plugin-mail",
     "tag": "v0.1.0",

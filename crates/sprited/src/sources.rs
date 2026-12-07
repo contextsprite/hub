@@ -97,6 +97,18 @@ fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, plain: bo
             let mut host = template.clone();
             for (name, value) in settings {
                 host = host.replace(&format!("{{{name}}}"), value.trim());
+                // A setting that is a web address also offers where it leads,
+                // as {name_origin}: its host and port.
+                if let Some((scheme, rest)) = value.trim().split_once("://") {
+                    let of = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    let of = of.rsplit('@').next().unwrap_or(of);
+                    let origin = if of.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
+                        of.to_string()
+                    } else {
+                        format!("{of}:{}", if scheme.eq_ignore_ascii_case("http") { 80 } else { 443 })
+                    };
+                    host = host.replace(&format!("{{{name}_origin}}"), &origin);
+                }
             }
             host
         })
@@ -131,6 +143,17 @@ impl Backend for StoreBackend {
         }
         let _ = self.store.source_status(&self.source_id, "");
         if changed {
+            self.hub.bump();
+        }
+        Ok(())
+    }
+
+    fn keep(&self, kind: &str, ids: Vec<String>) -> std::result::Result<(), String> {
+        let dropped = self
+            .store
+            .items_keep(&self.source_id, kind, &ids)
+            .map_err(|e| format!("the box could not drop old items: {e}"))?;
+        if dropped > 0 {
             self.hub.bump();
         }
         Ok(())
@@ -254,10 +277,15 @@ impl Hub {
             }
         }
         let account = settings.get("user").cloned().unwrap_or_default();
-        if store.sources()?.iter().any(|s| {
-            s.connector == info.id
-                && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user").cloned().unwrap_or_default() == account)
-        }) {
+        // One of each account, and one of a plugin that has nothing to set
+        // up. A plugin set up by a link, such as a calendar, can be added
+        // as often as there are links.
+        if (!account.is_empty() || info.settings.is_empty())
+            && store.sources()?.iter().any(|s| {
+                s.connector == info.id
+                    && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user").cloned().unwrap_or_default() == account)
+            })
+        {
             if account.is_empty() {
                 bail!("{} is already set up", info.name);
             }

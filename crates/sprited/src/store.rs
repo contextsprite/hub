@@ -420,28 +420,59 @@ impl Store {
     }
 
     /// Search connectors' items, newest first. All words must match.
-    pub fn items_search(&self, query: &str, kinds: &[String], since: u64, limit: usize) -> Result<Vec<SearchHit>> {
+    /// Drop a source's items of one type whose external ids are not listed.
+    pub fn items_keep(&self, source: &str, kind: &str, ids: &[String]) -> Result<usize> {
+        let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let gone: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id, external_id FROM items WHERE source = ?1 AND type = ?2 AND deleted = 0")?;
+            let rows = stmt.query_map([source, kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.filter_map(|r| r.ok())
+                .filter(|(_, ext)| !keep.contains(ext.as_str()))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let now = crate::now() as i64;
+        for id in &gone {
+            tx.execute(
+                "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, 'delete', ?3, 'source')",
+                rusqlite::params![kind, id, now],
+            )?;
+            tx.execute("DELETE FROM items_fts WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
+    /// Items dated from `since` up to, not including, `until` (0: no end).
+    /// With an end the soonest come first; without, the latest.
+    pub fn items_search(&self, query: &str, kinds: &[String], since: u64, until: u64, limit: usize) -> Result<Vec<SearchHit>> {
         if kinds.is_empty() {
             return Ok(Vec::new());
         }
         let db = self.db();
         let terms: Vec<String> = query.split_whitespace().map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
         let marks = vec!["?"; kinds.len()].join(", ");
+        let order = if until > 0 { "ASC" } else { "DESC" };
+        let until = if until > 0 { until as i64 } else { i64::MAX };
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let sql = if terms.is_empty() {
             format!(
                 "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at FROM items i
-                 WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.type IN ({marks}) ORDER BY i.occurred_at DESC LIMIT ?"
+                 WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
             )
         } else {
             values.push(Box::new(terms.join(" ")));
             format!(
                 "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at
                  FROM items_fts JOIN items i ON i.id = items_fts.id
-                 WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.type IN ({marks}) ORDER BY i.occurred_at DESC LIMIT ?"
+                 WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
             )
         };
         values.push(Box::new(since as i64));
+        values.push(Box::new(until));
         for kind in kinds {
             values.push(Box::new(kind.clone()));
         }
