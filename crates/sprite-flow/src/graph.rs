@@ -223,7 +223,7 @@ fn node_lines(w: &Workflow, s: &State) -> (String, Vec<(String, String)>) {
             "tell"
         } else if a.note.is_some() {
             "note"
-        } else if a.call.is_some() {
+        } else if a.call.is_some() || a.read.is_some() {
             "call"
         } else {
             "set"

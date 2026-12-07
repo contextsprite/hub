@@ -119,6 +119,70 @@ pub fn fill(text: &str, vars: &Fields, missing: &str) -> String {
     out
 }
 
+/// The first section of a template: where it opens, its sign (`#` or
+/// `^`), its name, its body, and where the text after it begins.
+fn section(text: &str) -> Result<Option<(usize, char, &str, &str, usize)>, String> {
+    let mut from = 0;
+    while let Some(open) = text[from..].find('{').map(|i| i + from) {
+        let Some(close) = text[open..].find('}').map(|i| i + open) else { break };
+        let tag = &text[open + 1..close];
+        let sign = tag.chars().next().unwrap_or(' ');
+        if sign == '/' {
+            return Err(format!("{{{tag}}} closes a part that was never opened"));
+        }
+        if sign == '#' || sign == '^' {
+            let name = &tag[1..];
+            let end = format!("{{/{name}}}");
+            let Some(stop) = text[close + 1..].find(&end).map(|i| i + close + 1) else {
+                return Err(format!("{{{tag}}} is never closed with {end}"));
+            };
+            return Ok(Some((open, sign, name, &text[close + 1..stop], stop + end.len())));
+        }
+        from = close + 1;
+    }
+    Ok(None)
+}
+
+/// Whether a template's repeated parts open and close as they should.
+pub fn render_check(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    while let Some((_, _, _, body, after)) = section(rest)? {
+        render_check(body)?;
+        rest = &rest[after..];
+    }
+    Ok(())
+}
+
+/// Fill a template in. `{name}` is a variable. `{#list}…{/list}` is
+/// written once for each of `list.0`, `list.1`, …, and inside it `{field}`
+/// is that one's field; `{^list}…{/list}` is written when there are none.
+pub fn render(template: &str, vars: &Fields) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Ok(Some((open, sign, name, body, after))) = section(rest) {
+        out.push_str(&fill(&rest[..open], vars, ""));
+        let each = |i: usize| format!("{name}.{i}.");
+        let count = (0..).take_while(|i| vars.keys().any(|k| k.starts_with(&each(*i)))).count();
+        if sign == '^' {
+            if count == 0 {
+                out.push_str(&render(body, vars));
+            }
+        } else {
+            for i in 0..count {
+                let mut inner = vars.clone();
+                let prefix = each(i);
+                for (k, v) in vars.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                    inner.insert(k[prefix.len()..].to_string(), v.clone());
+                }
+                out.push_str(&render(body, &inner));
+            }
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(&fill(rest, vars, ""));
+    out
+}
+
 /// A value with its variables filled in; `{amount} + 2` becomes a number.
 fn fill_value(v: &Value, vars: &Fields) -> Value {
     match v {

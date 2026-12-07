@@ -189,13 +189,14 @@ fn tools() -> Vec<Tool> {
         tool(
             "workflow_propose",
             "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me until…\", \"every Monday…\"). Nothing runs from this call: the person reads the workflow in words and as a diagram in the Sprite app and switches it on, or declines. Tell them it is waiting there. \
-             A workflow is a statechart: {name, events, start, capture?, initial, states}. \
+             A workflow is a statechart: {name, events, start, capture?, connections?, templates?, initial, states}. \
              `events` names the inputs: {item: kind, where?} for an item a source brings in (kind is an item type from `schema` that you may read; `where` is a condition on the item's fields: title, text and the fields `get` shows), {reply: word} for a one-word answer from the person such as done, or {time: condition} for the clock (fields now, weekday, time as HH:MM, hour, date, day, month, year; it happens when the condition becomes true). \
              `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables. \
              `capture` sets variables when a run starts: {field} of the starting item, {field, pattern} for what a pattern finds in it (its first group), or {from: variable, add: length} for a moment (`started` is always there; lengths are 30m, 24h, 3d, 2w, 6mo, 1y, with - to go back). Each may have a `default`. \
              `states` maps a name to a state. A state may have `entry` (actions done on entering) and these exits: `on` [{event, where?, if?, capture?, do?, target?}] (without target the run stays and only `do` happens), `after` [{delay, do?, target?, repeat?}] for timers that fire if the run is still there (delay is a length, a moment, or {before: variable, by: length}; repeat is {every, times?, for?, factor?, max?}), `checks` [{if, do?, target}] taken as soon as a condition on the variables and the clock holds, `stale` {after, target} to give up, or `always` [{if?, target}] to branch at once (the last has no if). A state with `ask` {question, yes, no, no_answer, within?} waits for the person's yes or no. A state with `final`: true ends the run. A state cannot lead to itself; use the snooze action to put its timers off. \
              Actions: {tell, text?, choices?} tells the person on their phone (choices are reply words of this workflow, shown as buttons), {note, text} writes a note, {set: {name: value}} sets variables, {snooze: length}, {call: tool, args?, save?} uses a tool of one of the person's plugins. In texts and condition values, {name} stands for a variable. \
              Tools: `schema` lists them under tools_from_sources; a tool listed as plugin_name is written plugin.name here. `args` is what the tool takes, and its texts may hold {name}. With `save`: w, the answer is kept as variables w.field, w.field.field and w.list.0.field (w.error if it failed); call the tool yourself first to see its fields. A tool that changes something, such as sending mail, goes in the `entry` of a state of its own, and the box asks the person's yes before each time. A state with `poll` {tool, args?, every?, save} asks a tool that only reads again and again (no more often than every 5m; default 15m) while the run is there: give it `checks` on what it saves and a `stale`. \
+             `connections` names what the workflow reads: {items: kind, where?, from?, until?, limit?} for items already on the box (from and until are now, today or tomorrow, with + 3d or - 12h if wanted, or a moment; today is the start of the day; with a from they come oldest first, without one newest first) or {tool, args?} for a tool that only reads. The action {read: [names]} reads them: items are kept as name.count and name.0.title, name.0.time, name.0.day and name.0.field for each field, a tool's answer as with save. `templates` names texts that lay that out: {name} is a variable, {#list}…{/list} is written once for each thing a connection read, with {title}, {time} and its other fields inside, and {^list}…{/list} is written when it read none. {tell, template} and {note, template} use one as their text. A daily summary is a workflow that starts with `every`, reads its connections, and tells or notes a template. \
              A condition is {field, op, value}, or {all: [...]}, {any: [...]}, {not: ...}; ops are eq, ne, contains, not_contains, starts, ends, matches, gt, gte, lt, lte, between, in, not_in, exists, before, after, within. Text is compared without regard to case; values may be \"{amount} + 2\" or \"{due} - 3d\". \
              Before proposing, look at a few real items with `search` and `get` so the conditions use fields and values that exist. If the workflow has mistakes the answer lists them all: fix them and propose again. The answer puts the workflow in words and says which recent items would have started it; if that is not what the person meant, propose a corrected one with `replaces`. To change a workflow, propose the whole new one with `replaces` set to the old one's id.",
             json!({
@@ -541,6 +542,17 @@ impl SpriteMcp {
             .into_iter()
             .flat_map(|e| e.values())
             .filter_map(|e| e["item"].as_str())
+        {
+            if !caller.can(kind, false) {
+                return Err(format!("there is no `{kind}` here that you may read; `schema` lists what there is"));
+            }
+        }
+        // What a connection reads ends up in messages and notes: the same rule.
+        for kind in def["connections"]
+            .as_object()
+            .into_iter()
+            .flat_map(|c| c.values())
+            .filter_map(|c| c["items"].as_str())
         {
             if !caller.can(kind, false) {
                 return Err(format!("there is no `{kind}` here that you may read; `schema` lists what there is"));

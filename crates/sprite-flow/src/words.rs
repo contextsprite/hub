@@ -58,8 +58,12 @@ pub fn action_short(a: &Action) -> Option<String> {
 }
 
 pub fn action_words(a: &Action) -> String {
+    if let Some(names) = &a.read {
+        return format!("read {}", names.iter().map(|n| var_words(n)).collect::<Vec<_>>().join(", "));
+    }
     if let Some(t) = &a.tell {
-        let more = a.text.as_ref().map(|x| format!(" — {}", text_words(x))).unwrap_or_default();
+        let laid = a.template.as_ref().map(|x| format!(" — laid out as {}", var_words(x)));
+        let more = laid.or(a.text.as_ref().map(|x| format!(" — {}", text_words(x)))).unwrap_or_default();
         let choices = if a.choices.is_empty() {
             String::new()
         } else {
@@ -68,7 +72,8 @@ pub fn action_words(a: &Action) -> String {
         return format!("tell you: “{}{more}”{choices}", text_words(t));
     }
     if let Some(n) = &a.note {
-        return format!("keep a note “{}”", text_words(n));
+        let laid = a.template.as_ref().map(|x| format!(", laid out as {}", var_words(x))).unwrap_or_default();
+        return format!("keep a note “{}”{laid}", text_words(n));
     }
     if let Some(s) = &a.snooze {
         return format!("put this step's reminders off by {}", span_words(s));
@@ -208,6 +213,19 @@ pub fn lines(w: &Workflow) -> Vec<Line> {
             1,
             format!("Remembers {}", capture_words(name, c)),
         );
+    }
+    for (name, c) in &w.connections {
+        let what = match (&c.items, &c.tool) {
+            (Some(kind), _) => {
+                let which = c.where_.as_ref().map(|x| format!(" where {}", x.words())).unwrap_or_default();
+                let from = c.from.as_ref().map(|t| format!(" from {t}")).unwrap_or_default();
+                let until = c.until.as_ref().map(|t| format!(" until {t}")).unwrap_or_default();
+                format!("{} items{which}{from}{until}", kind.replace('_', " "))
+            }
+            (_, Some(tool)) => tool.replace(['.', '_'], " "),
+            _ => String::new(),
+        };
+        line("call", 1, format!("Can read {}: {what}", var_words(name)));
     }
     let to = |t: &str| format!("→ {}", title(t));
     let did = |acts: &[Action]| {

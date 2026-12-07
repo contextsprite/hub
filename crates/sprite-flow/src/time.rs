@@ -85,6 +85,29 @@ pub fn parse_moment(text: &str, like: &Moment) -> Option<Moment> {
     like.timezone().from_local_datetime(&naive).single()
 }
 
+/// A moment counted from the day: `now`, `today` or `tomorrow` (the
+/// start of that day), with ` + 3d` or ` - 12h` if wanted; or a moment
+/// as [`parse_moment`] reads one.
+pub fn day_moment(text: &str, now: &Moment) -> Option<Moment> {
+    let t = text.trim();
+    let (base, shift) = match t.find(['+', '-']).filter(|i| *i > 0 && t[..*i].trim().chars().all(char::is_alphabetic)) {
+        Some(i) => (t[..i].trim(), Some((if &t[i..=i] == "-" { -1 } else { 1 }, t[i + 1..].trim()))),
+        None => (t, None),
+    };
+    let midnight = |m: &Moment| m.timezone().from_local_datetime(&m.date_naive().and_hms_opt(0, 0, 0)?).single();
+    let start = match base.to_lowercase().as_str() {
+        "now" => *now,
+        "today" => midnight(now)?,
+        "tomorrow" => midnight(&(*now + Duration::days(1)))?,
+        _ if shift.is_none() => return parse_moment(t, now),
+        _ => return None,
+    };
+    match shift {
+        Some((sign, length)) => add(start, length, sign).ok(),
+        None => Some(start),
+    }
+}
+
 pub fn iso(t: &Moment) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }

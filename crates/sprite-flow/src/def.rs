@@ -23,8 +23,44 @@ pub struct Workflow {
     /// Variables read when a run starts.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub capture: IndexMap<String, Capture>,
+    /// What the workflow reads when a `read` action asks: items a source
+    /// brought in, or a tool of a plugin that only reads. By name.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub connections: IndexMap<String, Connection>,
+    /// Texts to lay out what was read, by name. `{name}` stands for a
+    /// variable; `{#list}…{/list}` repeats for each thing a connection
+    /// read, and `{^list}…{/list}` shows when it read none.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub templates: IndexMap<String, String>,
     pub initial: String,
     pub states: IndexMap<String, State>,
+}
+
+/// Something a workflow reads. Exactly one of `items` and `tool`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    /// The kind of item, as its source names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<String>,
+    /// What must hold for an item's fields.
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_: Option<Cond>,
+    /// Items dated from here on: `now`, `today` or `tomorrow` (the start
+    /// of the day), each with ` + 3d` or ` - 12h` if wanted, or a moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Items dated before here, written the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// At most this many; 20 unless said, never over 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// A tool of a plugin that only reads, as `plugin.tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Fields>,
 }
 
 /// An input: an item a source brings in, a word the person replies with,
@@ -134,7 +170,7 @@ pub struct State {
     pub final_: bool,
 }
 
-/// One thing done. Exactly one of `tell`, `note`, `set`, `snooze`, `call`.
+/// One thing done. Exactly one of `tell`, `note`, `set`, `snooze`, `call`, `read`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -164,6 +200,12 @@ pub struct Action {
     /// With `call`: keep the answer as variables `name.field`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save: Option<String>,
+    /// Read these connections now; each is kept under its own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<Vec<String>>,
+    /// With `tell` or `note`: the text is this template, filled in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -404,6 +446,11 @@ impl Workflow {
                 }
             }
         }
+        for tool in self.connections.values().filter_map(|c| c.tool.clone()) {
+            if !out.contains(&tool) {
+                out.push(tool);
+            }
+        }
         out
     }
 
@@ -483,6 +530,55 @@ impl Workflow {
     /// Everything wrong with the workflow; empty when it can run.
     pub fn problems(&self, catalog: &dyn Catalog) -> Vec<String> {
         let mut out = Vec::new();
+        for (name, c) in &self.connections {
+            let at = format!("connection {name}");
+            if !word(name) {
+                out.push(format!("{at}: a connection's name is a word; what it reads is kept under it"));
+            }
+            match (&c.items, &c.tool) {
+                (Some(kind), None) => {
+                    if catalog.fields(kind).is_none() {
+                        out.push(format!("{at}: no source on this box brings in \"{kind}\""));
+                    }
+                    if c.args.is_some() {
+                        out.push(format!("{at}: args go with a tool"));
+                    }
+                    if c.limit.is_some_and(|n| n == 0 || n > 50) {
+                        out.push(format!("{at}: limit is 1 to 50"));
+                    }
+                    for (which, text) in [("from", &c.from), ("until", &c.until)] {
+                        if text
+                            .as_deref()
+                            .is_some_and(|t| !t.contains('{') && crate::time::day_moment(t, &Moment::default()).is_none())
+                        {
+                            out.push(format!("{at}: {which} is now, today or tomorrow, with + 3d or - 12h if wanted, or a moment"));
+                        }
+                    }
+                }
+                (None, Some(tool)) => {
+                    match catalog.tool(tool) {
+                        None => out.push(format!("{at}: no plugin on this box has the tool \"{tool}\"")),
+                        Some(true) => out.push(format!("{at}: \"{tool}\" changes things; a connection only reads")),
+                        Some(false) => {}
+                    }
+                    if c.where_.is_some() || c.from.is_some() || c.until.is_some() || c.limit.is_some() {
+                        out.push(format!("{at}: where, from, until and limit go with items"));
+                    }
+                }
+                _ => out.push(format!("{at}: a connection reads either items or a tool")),
+            }
+        }
+        for (name, text) in &self.templates {
+            if !word(name) {
+                out.push(format!("template {name}: a template's name is a word"));
+            }
+            if text.len() > 8000 {
+                out.push(format!("template {name}: keep a template under 8000 characters"));
+            }
+            if let Err(e) = crate::cond::render_check(text) {
+                out.push(format!("template {name}: {e}"));
+            }
+        }
         if self.name.trim().is_empty() || self.name.len() > 80 {
             out.push("name: give the workflow a short name".into());
         }
@@ -791,13 +887,36 @@ impl Workflow {
     }
 
     fn action_problems(&self, a: &Action, at: &str, entry: bool, catalog: &dyn Catalog, out: &mut Vec<String>) {
-        let ways = [a.tell.is_some(), a.note.is_some(), a.set.is_some(), a.snooze.is_some(), a.call.is_some()]
-            .iter()
-            .filter(|x| **x)
-            .count();
+        let ways = [
+            a.tell.is_some(),
+            a.note.is_some(),
+            a.set.is_some(),
+            a.snooze.is_some(),
+            a.call.is_some(),
+            a.read.is_some(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count();
         if ways != 1 {
-            out.push(format!("{at}: an action is exactly one of tell, note, set, snooze and call"));
+            out.push(format!("{at}: an action is exactly one of tell, note, set, snooze, call and read"));
             return;
+        }
+        for name in a.read.iter().flatten() {
+            if !self.connections.contains_key(name) {
+                out.push(format!("{at}: there is no connection \"{name}\" to read"));
+            }
+        }
+        if let Some(t) = &a.template {
+            if a.tell.is_none() && a.note.is_none() {
+                out.push(format!("{at}: a template goes with tell or note"));
+            }
+            if a.text.is_some() {
+                out.push(format!("{at}: give text or a template, not both"));
+            }
+            if !self.templates.contains_key(t) {
+                out.push(format!("{at}: there is no template \"{t}\""));
+            }
         }
         for c in &a.choices {
             if !self.events.values().any(|e| e.reply.as_deref() == Some(c)) {
@@ -807,7 +926,7 @@ impl Workflow {
         if a.tell.is_none() && !a.choices.is_empty() {
             out.push(format!("{at}: choices go with tell"));
         }
-        if a.note.is_some() && a.text.is_none() {
+        if a.note.is_some() && a.text.is_none() && a.template.is_none() {
             out.push(format!("{at}: a note needs its text"));
         }
         if let Some(s) = &a.snooze

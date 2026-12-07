@@ -17,8 +17,8 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{FixedOffset, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sprite_flow::cond::{Fields, fill, show, time_fields};
-use sprite_flow::time::{Moment, add, iso, parse_moment, seconds};
+use sprite_flow::cond::{Fields, fill, render, show, time_fields};
+use sprite_flow::time::{Moment, add, day_moment, iso, parse_moment, seconds};
 use sprite_flow::{ASK_WITHIN, Action, Catalog, Event, Workflow, words};
 use sprite_proto::{WfLine, WfRun, WfStep, WorkflowChange, WorkflowInfo, new_id};
 
@@ -110,7 +110,7 @@ fn keep(vars: &mut Fields, name: &str, value: &Value) {
         Value::Object(map) if !map.is_empty() => map.iter().for_each(|(k, v)| keep(vars, &format!("{name}.{k}"), v)),
         Value::Array(list) if !list.is_empty() => list.iter().take(20).enumerate().for_each(|(i, v)| keep(vars, &format!("{name}.{i}"), v)),
         other => {
-            if vars.len() < 400 {
+            if vars.len() < 1500 {
                 vars.insert(name.to_string(), other.clone());
             }
         }
@@ -346,7 +346,7 @@ impl<'a> Engine<'a> {
             end(run, "failed", "It kept calling tools without waiting for anything.");
             return;
         }
-        if !self.act(run, data, &c.rest, c.then.clone()) {
+        if !self.act(w, run, data, &c.rest, c.then.clone()) {
             return;
         }
         match c.then {
@@ -365,27 +365,103 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Read a connection's items into what the run remembers: how many
+    /// as `name.count`, and each one's fields as `name.0.title` and so on,
+    /// with `time` and `day` for when it is dated.
+    fn read_items(&mut self, run: &mut WfRun, name: &str, c: &sprite_flow::Connection) -> Result<usize> {
+        let kind = c.items.clone().unwrap_or_default();
+        let now = self.moment();
+        let edge = |text: &Option<String>| -> Result<u64> {
+            let Some(text) = text else { return Ok(0) };
+            let at = day_moment(&fill(text, &run.vars, ""), &now).ok_or_else(|| anyhow!("“{text}” is not a time it knows"))?;
+            Ok(at.timestamp().max(1) as u64)
+        };
+        let (from, mut until) = (edge(&c.from)?, edge(&c.until)?);
+        // From a time on, they come in the order they happened; with no
+        // start given, the newest come first.
+        if from > 0 && until == 0 {
+            until = 4_102_444_800;
+        }
+        let limit = c.limit.unwrap_or(20).clamp(1, 50) as usize;
+        let old = format!("{name}.");
+        run.vars.retain(|k, _| !k.starts_with(&old));
+        let mut found = 0;
+        // Look at more than asked for: `where` drops some.
+        for hit in self.store.items_search("", &[kind], from, until, 200)? {
+            if found >= limit {
+                break;
+            }
+            let Some((kind, title, at, _, payload)) = self.store.item(&hit.id)? else {
+                continue;
+            };
+            let mut fields = item_fields(&kind, &title, at, &payload, &self.zone);
+            if !c.where_.as_ref().is_none_or(|w| w.holds(&fields, &run.vars, &now)) {
+                continue;
+            }
+            if at > 0 {
+                let when = moment(at, &self.zone);
+                fields.insert("time".into(), when.format("%H:%M").to_string().into());
+                fields.insert("day".into(), when.format("%A %-d %B").to_string().into());
+            }
+            for (field, value) in fields {
+                // A long text is cut: this is for lists, not for reading mail.
+                let value = match value {
+                    Value::String(s) if s.chars().count() > 300 => Value::String(s.chars().take(300).collect::<String>() + "…"),
+                    other => other,
+                };
+                keep(&mut run.vars, &format!("{name}.{found}.{field}"), &value);
+            }
+            found += 1;
+        }
+        run.vars.insert(format!("{name}.count"), found.into());
+        Ok(found)
+    }
+
     /// Do a list of actions for a run. False if the run stopped part of
     /// the way to call a tool: it carries on from `then` when that answers.
-    fn act(&mut self, run: &mut WfRun, data: &mut Data, actions: &[Action], then: Then) -> bool {
+    fn act(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, actions: &[Action], then: Then) -> bool {
         for (i, a) in actions.iter().enumerate() {
             if let Some(tool) = &a.call {
                 self.call(run, data, tool, a.args.as_ref(), a.save.as_deref().unwrap_or(""), &actions[i + 1..], then);
                 return false;
             }
+            if let Some(names) = &a.read {
+                for (k, name) in names.iter().enumerate() {
+                    let Some(c) = w.connections.get(name) else { continue };
+                    if let Some(tool) = &c.tool {
+                        // A tool takes a moment: stop here, and read the others after it.
+                        let mut rest: Vec<Action> = Vec::new();
+                        if k + 1 < names.len() {
+                            rest.push(Action {
+                                read: Some(names[k + 1..].to_vec()),
+                                ..Default::default()
+                            });
+                        }
+                        rest.extend_from_slice(&actions[i + 1..]);
+                        self.call(run, data, tool, c.args.as_ref(), name, &rest, then);
+                        return false;
+                    }
+                    match self.read_items(run, name, c) {
+                        Ok(n) => step(run, &format!("Read {}: {n} found.", name.replace('_', " "))),
+                        Err(e) => step(run, &format!("Could not read {}: {e}", name.replace('_', " "))),
+                    }
+                }
+                continue;
+            }
+            let laid = a.template.as_ref().and_then(|t| w.templates.get(t)).map(|t| render(t, &run.vars));
             let by = format!("workflow:{}", run.workflow_id);
             let result: Result<String> = (|| {
                 if let Some(tell) = &a.tell {
                     let title = fill(tell, &run.vars, "?");
-                    let text = a.text.as_deref().map(|t| fill(t, &run.vars, "?")).unwrap_or_default();
+                    let text = laid.clone().or(a.text.as_deref().map(|t| fill(t, &run.vars, "?"))).unwrap_or_default();
                     self.notices.push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices)?);
                     run.choices = a.choices.clone();
                     return Ok(format!("Told you: {title}"));
                 }
                 if let Some(note) = &a.note {
                     let title = fill(note, &run.vars, "?");
-                    self.store
-                        .note_create("note", &title, &fill(a.text.as_deref().unwrap_or(""), &run.vars, "?"), &[], &by)?;
+                    let text = laid.clone().unwrap_or_else(|| fill(a.text.as_deref().unwrap_or(""), &run.vars, "?"));
+                    self.store.note_create("note", &title, &text, &[], &by)?;
                     return Ok(format!("Wrote the note “{title}”."));
                 }
                 if let Some(set) = &a.set {
@@ -441,7 +517,7 @@ impl<'a> Engine<'a> {
                 calls: data.calls,
                 ..Default::default()
             };
-            if !self.act(run, data, &state.entry, Then::Entry) {
+            if !self.act(w, run, data, &state.entry, Then::Entry) {
                 return;
             }
             next = self.entered(w, run, data);
@@ -497,7 +573,7 @@ impl<'a> Engine<'a> {
         }
         if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
             step(run, &format!("{}.", words::cap(&check.if_.words())));
-            if !self.act(run, data, &check.do_, Then::Go(Some(check.target.clone()))) {
+            if !self.act(w, run, data, &check.do_, Then::Go(Some(check.target.clone()))) {
                 return None;
             }
             return Some(check.target.clone());
@@ -510,7 +586,7 @@ impl<'a> Engine<'a> {
     /// it leads, or stay.
     fn go(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, why: &str, actions: &[Action], target: Option<&str>) {
         step(run, why);
-        if !self.act(run, data, actions, Then::Go(target.map(str::to_string))) {
+        if !self.act(w, run, data, actions, Then::Go(target.map(str::to_string))) {
             return;
         }
         match target {
