@@ -1,0 +1,27 @@
+{
+  "name": "Leave on time for the dentist",
+  "events": {
+    "APPT": {"item": "calendar", "where": {"field": "title", "op": "contains", "value": "dentist"}},
+    "GONE": {"item": "location", "where": {"all": [{"field": "place", "value": "Home"}, {"field": "event", "value": "leave"}]}}
+  },
+  "start": {"on": ["APPT"], "mode": "single"},
+  "capture": {"at": {"field": "start"}, "where": {"field": "location"}, "watch": {"from": "at", "add": "-2h"}},
+  "initial": "IDLE",
+  "states": {
+    "IDLE": {"checks": [{"if": {"field": "now", "op": "gte", "value": "{watch}"}, "target": "WATCH"}], "stale": {"after": "60d", "target": "END"}},
+    "WATCH": {
+      "poll": {"tool": "travel.drive", "args": {"to": "{where}", "arrive_by": "{at}"}, "every": "10m", "save": "trip"},
+      "on": [{"event": "GONE", "target": "END"}],
+      "checks": [
+        {"if": {"field": "trip.delay_min", "op": "gt", "value": 20}, "target": "THINK"},
+        {"if": {"field": "now", "op": "gte", "value": "{trip.leave} - 10m"}, "target": "GO"}
+      ],
+      "stale": {"after": "3h", "target": "END"}
+    },
+    "THINK": {"think": {"question": "Traffic adds {trip.delay_min} minutes. Is it better to leave now or to call and move the appointment?", "send": ["trip", "at"], "choices": {"leave": "GO", "move": "MOVE"}, "unclear": "GO", "why": "Weighing a long delay against moving an appointment is a judgement, not a threshold."}},
+    "GO": {"entry": [{"tell": "Leave in 10 minutes for the dentist", "text": "{trip.minutes} min drive"}], "always": [{"target": "WARM"}]},
+    "WARM": {"entry": [{"call": "home.climate_on", "args": {"entity": "car"}}], "always": [{"target": "END"}]},
+    "MOVE": {"entry": [{"tell": "Traffic is bad: consider moving the dentist"}], "always": [{"target": "END"}]},
+    "END": {"final": true}
+  }
+}

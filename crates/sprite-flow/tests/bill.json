@@ -1,0 +1,33 @@
+{
+  "name": "Energy bill",
+  "events": {
+    "BILL": {"item": "email", "where": {"all": [{"field": "from", "op": "contains", "value": "energy.example"}, {"field": "subject", "op": "contains", "value": "invoice"}]}},
+    "PAID": {"item": "bank", "where": {"field": "text", "op": "contains", "value": "energy"}},
+    "DONE": {"reply": "done"},
+    "LATER": {"reply": "later"}
+  },
+  "start": {"on": ["BILL"], "mode": "each"},
+  "capture": {
+    "amount": {"field": "text", "pattern": "EUR ([0-9]+[.,][0-9]{2})"},
+    "due": {"from": "started", "add": "14d"},
+    "nudge": {"from": "due", "add": "-3d"}
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {"always": [{"if": {"field": "amount", "op": "gt", "value": 150}, "target": "ASK_PAY"}, {"target": "WAIT_PAID"}]},
+    "ASK_PAY": {"ask": {"question": "The energy bill is {amount}, more than usual. Still pay it?", "yes": "WAIT_PAID", "no": "DROPPED", "within": "2d", "no_answer": "WAIT_PAID"}},
+    "WAIT_PAID": {
+      "entry": [{"tell": "Energy bill {amount}, due {due}", "choices": ["done", "later"]}],
+      "on": [
+        {"event": "PAID", "where": {"field": "amount", "op": "between", "value": ["{amount} - 2", "{amount} + 2"]}, "target": "PAID"},
+        {"event": "DONE", "target": "PAID"},
+        {"event": "LATER", "do": [{"snooze": "1d"}]}
+      ],
+      "after": [{"delay": {"before": "due", "by": "3d"}, "do": [{"tell": "Energy bill {amount} is due in 3 days", "choices": ["done", "later"]}], "repeat": {"every": "1d", "times": 3}}],
+      "stale": {"after": "30d", "target": "DROPPED"}
+    },
+    "PAID": {"entry": [{"note": "Energy bill paid", "text": "{amount}, paid before {due}"}], "always": [{"target": "END"}]},
+    "DROPPED": {"entry": [{"tell": "I stopped watching the energy bill of {amount}"}], "always": [{"target": "END"}]},
+    "END": {"final": true}
+  }
+}
