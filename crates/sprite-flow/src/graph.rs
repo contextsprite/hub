@@ -531,7 +531,6 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
         });
     }
     // Trim the picture to what was drawn, with the same margin all round.
-    let mut nodes = nodes;
     let mut start_box = start_box;
     let mut lo = start_box.0;
     let mut hi = start_box.0 + start_box.2;
