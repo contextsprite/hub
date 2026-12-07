@@ -13,10 +13,12 @@ use crate::def::*;
 use crate::time::span_words;
 use crate::words::{action_short, action_words, cap, delay_words, event_words, repeat_words, short, start_words, title};
 
-pub const NODE_W: f64 = 230.0;
+pub const NODE_W: f64 = 240.0;
+/// Everything inside a box or a label sits on this grid.
+pub const GRID: f64 = 8.0;
 const COL_GAP: f64 = 70.0;
 const ROW_GAP: f64 = 120.0;
-const LINE_H: f64 = 17.0;
+const LINE_H: f64 = 16.0;
 const PAD: f64 = 40.0;
 
 /// What a state is: it waits for its input, polls for it, asks the
@@ -200,7 +202,7 @@ fn node_lines(w: &Workflow, s: &State) -> (String, Vec<(String, String)>) {
     let mut lines: Vec<(String, String)> = Vec::new();
     let mut add = |kind: &str, text: String| {
         lines.extend(
-            wrap(&text, 32, 3)
+            wrap(&text, 33, 3)
                 .into_iter()
                 .enumerate()
                 .map(|(i, l)| (if i == 0 { kind.to_string() } else { String::new() }, l)),
@@ -358,7 +360,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
     let inner = (widest * NODE_W + (widest - 1.0) * COL_GAP).max(360.0);
     let width = inner + 2.0 * (PAD + side);
     let start = wrap(&format!("Starts {}", start_words(w)), 52, 5);
-    let start_h = 34.0 + LINE_H * start.len() as f64;
+    let start_h = 48.0 + LINE_H * start.len() as f64;
     let start_box = (width / 2.0 - 190.0, PAD, 380.0, start_h);
     let mut nodes: Vec<Node> = Vec::new();
     let mut y = PAD + start_h + 70.0;
@@ -370,7 +372,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
         for (k, id) in row.iter().enumerate() {
             let s = &w.states[*id];
             let (waits, lines) = node_lines(w, s);
-            let h = 58.0 + LINE_H * lines.len() as f64 + if lines.is_empty() { 0.0 } else { 10.0 };
+            let h = 64.0 + if lines.is_empty() { 0.0 } else { LINE_H * lines.len() as f64 + 24.0 };
             tallest = tallest.max(h);
             nodes.push(Node {
                 id: id.to_string(),
@@ -419,8 +421,8 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
     for (i, (from, to, kind, label)) in edges.iter().enumerate() {
         let (a, b) = (at[from.as_str()], at[to.as_str()]);
         let (ra, rb) = (row_of[from.as_str()], row_of[to.as_str()]);
-        let lw = label.iter().map(|l| l.chars().count()).max().unwrap_or(4) as f64 * 6.4 + 18.0;
-        let lh = 8.0 + 15.0 * label.len() as f64;
+        let lw = ((label.iter().map(|l| l.chars().count()).max().unwrap_or(4) as f64 * 5.5 + 48.0) / GRID).ceil() * GRID;
+        let lh = 16.0 + LINE_H * label.len() as f64;
         let mut points;
         let mut stub = false;
         let mut spots: Vec<(f64, f64)> = Vec::new();

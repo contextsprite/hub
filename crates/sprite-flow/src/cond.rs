@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn every_operator() {
-        let mail = json!({ "from": "Billing <bills@Energy.example>", "subject": "Your invoice 2231", "amount": "82,40", "due": "2026-12-20", "seen_at": "2026-12-09T09:00:00+01:00" });
+        let mail = json!({ "from": "Energy Billing <bills@example.org>", "subject": "Your invoice 2231", "amount": "82,40", "due": "2026-12-20", "seen_at": "2026-12-09T09:00:00+01:00" });
         let t = |field: &str, op: &str, value: Value| {
             holds(
                 json!({ "field": field, "op": op, "value": value }),
