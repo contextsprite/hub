@@ -73,6 +73,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/workflows", get(workflows).post(workflow_add))
         .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
         .route("/v1/runs/{id}/reply", post(run_reply))
+        .route("/v1/zone", put(zone))
         .route("/v1/notices", get(notices))
         .route("/v1/notices/{seq}", get(notice))
         .route("/v1/access_log", get(access_log))
@@ -600,6 +601,17 @@ async fn workflow_remove(
         return Err(no_workflow());
     }
     Ok(Json(serde_json::json!({ "removed": true })))
+}
+
+/// A phone says what time zone its person is in.
+async fn zone(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Zone> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let zone: Zone = parse(&body)?;
+    if zone.utc_offset_min.abs() > 16 * 60 {
+        return Err(ApiErr::bad("no time zone is that far from UTC".to_string()));
+    }
+    store_for(&hub, &device)?.set_meta("utc_offset_min", &zone.utc_offset_min.to_string())?;
+    Ok(Json(zone))
 }
 
 /// The person's answer to a run that waits for one: yes or no to its

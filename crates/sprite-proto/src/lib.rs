@@ -819,6 +819,14 @@ pub struct WfLine {
     pub depth: u8,
 }
 
+/// The person's time zone as their phone has it now: what "every day at
+/// 09:00" means on the box. A phone sends it whenever it opens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Zone {
+    /// Minutes east of UTC.
+    pub utc_offset_min: i32,
+}
+
 /// The person's answer to a run that waits for one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReply {

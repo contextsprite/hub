@@ -251,6 +251,18 @@ async fn a_run_remembers_waits_and_takes_answers() {
     feed("fix-11", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
     until("no answer", async || titles(&phone).await, |t| t[0] == "No answer").await;
 
+    // ---- the phone says what zone its person is in; runs started after that tell time in it ----
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 330 }))).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 5000 }))).await.0, 400);
+    feed("fix-zone", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    let zoned: WorkflowInfo = until("a run in the new zone", async || phone.get::<WorkflowInfo>(&two).await, |w| w.active == 1).await;
+    assert!(
+        zoned.recent[0].vars["started"].as_str().unwrap().ends_with("+05:30"),
+        "{:?}",
+        zoned.recent[0].vars
+    );
+    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", zoned.recent[0].id), json!({ "word": "no" })).await;
+
     // ---- a set moment starts a run ----
     let at = (chrono::Local::now() + chrono::Duration::seconds(2)).to_rfc3339();
     let once = json!({ "name": "Once", "start": { "at": at }, "initial": "SAY",
