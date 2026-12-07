@@ -61,7 +61,12 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/notes/{id}/sync", post(note_sync))
         .route("/v1/changes", get(changes))
         .route("/v1/agents", get(agents).post(agent_create))
-        .route("/v1/agents/{id}", delete(agent_revoke))
+        .route("/v1/agents/{id}", delete(agent_revoke).put(agent_grants))
+        .route("/v1/connectors", get(connectors))
+        .route("/v1/sources", get(sources).post(source_add))
+        .route("/v1/sources/{id}", get(source).post(source_change).delete(source_remove))
+        .route("/v1/approvals", get(approvals))
+        .route("/v1/approvals/{id}", post(approval_answer))
         .route("/v1/access_log", get(access_log))
         .route("/v1/connect", get(connect_state).post(connect_open))
         .route("/v1/connect/{id}", post(connect_answer))
@@ -329,6 +334,99 @@ async fn agent_revoke(
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such agent"));
     }
     Ok(Json(serde_json::json!({ "revoked": true })))
+}
+
+/// Change what an assistant may read and write, such as letting it see mail.
+async fn agent_grants(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Vec<AgentInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let change: GrantsChange = parse(&body)?;
+    if change.grants.iter().any(|g| g.access != "read" && g.access != "write") {
+        return Err(ApiErr::bad("access is read or write"));
+    }
+    if !store.agent_grants_set(&id, &change.grants)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such agent"));
+    }
+    Ok(Json(store.agents()?))
+}
+
+// ---- sources and approvals ----
+
+async fn connectors(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ConnectorInfo>> {
+    authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.connectors.list()))
+}
+
+async fn sources(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<SourceInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(store.sources()?.iter().map(|row| hub.source_info(&store, row, false)).collect()))
+}
+
+async fn source(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<SourceInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let row = store.source(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
+    Ok(Json(hub.source_info(&store, &row, true)))
+}
+
+async fn source_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<SourceInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let new: NewSource = parse(&body)?;
+    hub.source_add(&store, &new).map(Json).map_err(|e| ApiErr::bad(e.to_string()))
+}
+
+async fn source_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<SourceInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let change: SourceChange = parse(&body)?;
+    if let Some(paused) = change.paused
+        && !store.source_pause(&id, paused)?
+    {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such source"));
+    }
+    // Either way the connector starts afresh, or stops.
+    hub.source_restart(&device.person_id, &id);
+    hub.bump();
+    let row = store.source(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
+    Ok(Json(hub.source_info(&store, &row, true)))
+}
+
+async fn source_remove(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    // Stop it first, so nothing lands after its items are gone.
+    store.source_pause(&id, true)?;
+    hub.source_restart(&device.person_id, &id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !store.source_remove(&id)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such source"));
+    }
+    hub.bump();
+    Ok(Json(serde_json::json!({ "removed": true })))
+}
+
+async fn approvals(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ApprovalInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(store.approvals(50)?.iter().map(|row| hub.approval_info(&store, row)).collect()))
+}
+
+async fn approval_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ApprovalInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let answer: ApprovalAnswer = parse(&body)?;
+    hub.approval_answer(&store, &id, answer.approve)
+        .map(Json)
+        .map_err(|e| ApiErr::new(StatusCode::CONFLICT, e.to_string()))
 }
 
 #[derive(Deserialize)]

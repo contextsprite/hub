@@ -1,0 +1,485 @@
+//! Sources: the connectors a person has connected, kept running while their
+//! data is open, and the approvals for what a connector does on request.
+//!
+//! A connector is a WebAssembly component plus a manifest. It runs only
+//! with what the manifest names and the person's settings fill in: the
+//! hosts it may reach, the item types it may write. A locked person's
+//! connectors do not run, because there is nowhere to put what they bring.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
+use sprite_proto::{ApprovalInfo, ConnectorInfo, LogLine, NewSource, SourceInfo, new_id};
+use sprite_wasm::{Backend, Grants, Item, Ledger, Level, Loaded, Runtime};
+
+use crate::hub::Hub;
+use crate::store::{ApprovalRow, SourceRow, Store};
+
+pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
+
+/// The connectors this box can run: `<id>.wasm` and `<id>.json` in one folder.
+pub struct Connectors {
+    dir: PathBuf,
+    /// For tests against a local stand-in: connect without TLS.
+    plain: bool,
+    runtime: OnceLock<std::result::Result<Runtime, String>>,
+    loaded: Mutex<HashMap<String, Loaded>>,
+}
+
+impl Connectors {
+    pub fn new(dir: PathBuf, plain: bool) -> Self {
+        Connectors {
+            dir,
+            plain,
+            runtime: OnceLock::new(),
+            loaded: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn list(&self) -> Vec<ConnectorInfo> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut out: Vec<ConnectorInfo> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn info(&self, id: &str) -> Option<ConnectorInfo> {
+        self.list().into_iter().find(|c| c.id == id)
+    }
+
+    /// The compiled connector. Compiling takes a moment the first time; call
+    /// this off the async workers.
+    fn loaded(&self, id: &str) -> Result<(Runtime, Loaded)> {
+        let runtime = self
+            .runtime
+            .get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
+            .clone()
+            .map_err(|e| anyhow!(e))?;
+        if let Some(loaded) = self.loaded.lock().unwrap().get(id) {
+            return Ok((runtime, loaded.clone()));
+        }
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            bail!("no connector called {id}");
+        }
+        let wasm = std::fs::read(self.dir.join(format!("{id}.wasm"))).with_context(|| format!("this box has no connector called {id}"))?;
+        let loaded = runtime.load(&wasm)?;
+        self.loaded.lock().unwrap().insert(id.to_string(), loaded.clone());
+        Ok((runtime, loaded))
+    }
+}
+
+/// A source's settings with the manifest's defaults filled in.
+fn settings_of(info: &ConnectorInfo, row: &SourceRow) -> HashMap<String, String> {
+    let mut settings: HashMap<String, String> = serde_json::from_str(&row.settings).unwrap_or_default();
+    for field in &info.settings {
+        if let Some(default) = &field.default {
+            settings.entry(field.name.clone()).or_insert_with(|| default.clone());
+        }
+    }
+    settings
+}
+
+/// What a source may do: the manifest's hosts with this person's settings
+/// filled in, and the types it writes.
+fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, plain: bool) -> Grants {
+    let hosts = info
+        .hosts
+        .iter()
+        .map(|template| {
+            let mut host = template.clone();
+            for (name, value) in settings {
+                host = host.replace(&format!("{{{name}}}"), value.trim());
+            }
+            host
+        })
+        .filter(|h| !h.contains('{') && !h.starts_with(':'))
+        .collect();
+    Grants {
+        hosts,
+        writes: info.writes.clone(),
+        memory: (info.memory_mb.clamp(8, 256) as usize) << 20,
+        plain,
+    }
+}
+
+/// Where a running connector's items, state and log lines go.
+struct StoreBackend {
+    hub: Arc<Hub>,
+    store: Arc<Store>,
+    source_id: String,
+    account: String,
+    settings: HashMap<String, String>,
+}
+
+impl Backend for StoreBackend {
+    fn put(&self, kind: &str, items: Vec<Item>) -> std::result::Result<(), String> {
+        let mut changed = false;
+        for item in items {
+            let wrote = self
+                .store
+                .item_put(&self.source_id, &self.account, kind, &item.id, item.at, &item.title, &item.text, &item.json)
+                .map_err(|e| format!("the box could not keep an item: {e}"))?;
+            changed |= wrote.is_some();
+        }
+        let _ = self.store.source_status(&self.source_id, "");
+        if changed {
+            self.hub.bump();
+        }
+        Ok(())
+    }
+
+    fn secret(&self, name: &str) -> Option<String> {
+        self.settings.get(name).cloned()
+    }
+
+    fn state_get(&self, key: &str) -> Option<String> {
+        self.store.source_state_get(&self.source_id, key)
+    }
+
+    fn state_set(&self, key: &str, value: &str) {
+        self.store.source_state_set(&self.source_id, key, value);
+    }
+
+    fn log(&self, level: Level, text: &str) {
+        let level = match level {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+        };
+        self.store.source_log(&self.source_id, level, text);
+        // A connector that has something to say got as far as its server.
+        if level != "warn" {
+            let _ = self.store.source_status(&self.source_id, "");
+        }
+    }
+}
+
+/// The connectors now running, by person and source.
+#[derive(Default)]
+pub struct Runners {
+    running: HashMap<(String, String), tokio::task::AbortHandle>,
+    /// People whose half-done approvals were tidied since they unlocked.
+    swept: HashSet<String>,
+}
+
+impl Hub {
+    fn backend(self: &Arc<Self>, store: &Arc<Store>, info: &ConnectorInfo, row: &SourceRow) -> (Arc<StoreBackend>, Grants) {
+        let settings = settings_of(info, row);
+        let grants = grants_of(info, &settings, self.connectors.plain);
+        let account = settings.get("user").cloned().unwrap_or_default();
+        (
+            Arc::new(StoreBackend {
+                hub: self.clone(),
+                store: store.clone(),
+                source_id: row.id.clone(),
+                account,
+                settings,
+            }),
+            grants,
+        )
+    }
+
+    // ---- what the app asks ----
+
+    pub fn source_info(&self, store: &Store, row: &SourceRow, with_log: bool) -> SourceInfo {
+        let info = self.connectors.info(&row.connector);
+        let all: BTreeMap<String, String> = serde_json::from_str(&row.settings).unwrap_or_default();
+        // Only settings the manifest names and does not call secret are shown.
+        let shown = all
+            .into_iter()
+            .filter(|(name, _)| info.as_ref().is_some_and(|i| i.settings.iter().any(|f| f.name == *name && !f.secret)))
+            .collect();
+        let state = if row.paused {
+            "paused"
+        } else if !row.error.is_empty() {
+            "trouble"
+        } else if row.last_ok > 0 {
+            "working"
+        } else {
+            "starting"
+        };
+        let log = if with_log {
+            store
+                .source_log_tail(&row.id, 30)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(at, level, text)| LogLine { at, level, text })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        SourceInfo {
+            id: row.id.clone(),
+            connector: row.connector.clone(),
+            name: row.name.clone(),
+            settings: shown,
+            paused: row.paused,
+            state: state.into(),
+            last_ok: row.last_ok,
+            error: row.error.clone(),
+            items: row.items,
+            log,
+        }
+    }
+
+    pub fn source_add(&self, store: &Store, new: &NewSource) -> Result<SourceInfo> {
+        let info = self
+            .connectors
+            .info(&new.connector)
+            .ok_or_else(|| anyhow!("this box has no connector called {}", new.connector))?;
+        let mut settings = BTreeMap::new();
+        for field in &info.settings {
+            let value = new
+                .settings
+                .get(&field.name)
+                .map(|v| if field.secret { v.clone() } else { v.trim().to_string() })
+                .unwrap_or_default();
+            if value.is_empty() {
+                if field.default.is_none() {
+                    bail!("{} is needed", field.label);
+                }
+            } else {
+                settings.insert(field.name.clone(), value);
+            }
+        }
+        let account = settings.get("user").cloned().unwrap_or_default();
+        if store
+            .sources()?
+            .iter()
+            .any(|s| s.connector == info.id && serde_json::from_str::<BTreeMap<String, String>>(&s.settings).is_ok_and(|x| x.get("user") == Some(&account)))
+        {
+            bail!("{account} is already connected");
+        }
+        let name = match new.name.trim() {
+            "" if account.is_empty() => info.name.clone(),
+            "" => account,
+            name => name.to_string(),
+        };
+        let id = new_id("src");
+        store.source_add(&id, &info.id, &name, &serde_json::to_string(&settings)?)?;
+        self.sources_kick.notify_one();
+        self.bump();
+        let row = store.source(&id)?.ok_or_else(|| anyhow!("the source was not kept"))?;
+        Ok(self.source_info(store, &row, false))
+    }
+
+    /// Stop a source's connector; the supervisor starts it again if it should run.
+    pub fn source_restart(&self, person_id: &str, source_id: &str) {
+        if let Some(handle) = self.runners.lock().unwrap().running.remove(&(person_id.to_string(), source_id.to_string())) {
+            handle.abort();
+        }
+        self.sources_kick.notify_one();
+    }
+
+    pub fn approval_info(&self, store: &Store, row: &ApprovalRow) -> ApprovalInfo {
+        let source = store.source(&row.source_id).ok().flatten();
+        let connector = source.as_ref().map(|s| s.connector.clone()).unwrap_or_default();
+        let about = self
+            .connectors
+            .info(&connector)
+            .and_then(|i| i.actions.into_iter().find(|a| a.name == row.action))
+            .map(|a| a.about)
+            .unwrap_or_default();
+        ApprovalInfo {
+            id: row.id.clone(),
+            source_id: row.source_id.clone(),
+            source_name: source.map(|s| s.name).unwrap_or_default(),
+            connector,
+            action: row.action.clone(),
+            about,
+            input: serde_json::from_str(&row.input).unwrap_or(Value::Null),
+            asked_by: row.asked_by.clone(),
+            asked_at: row.asked_at,
+            state: row.state.clone(),
+            result: row.result.clone(),
+            answered_at: row.answered_at,
+        }
+    }
+
+    /// An agent asks for an action. Nothing happens until the person answers.
+    pub fn approval_ask(&self, store: &Store, source_id: &str, action: &str, input: &Value, by: &str) -> Result<String> {
+        let source = store.source(source_id)?.ok_or_else(|| anyhow!("no such source"))?;
+        let info = self
+            .connectors
+            .info(&source.connector)
+            .ok_or_else(|| anyhow!("this box no longer has that connector"))?;
+        if !info.actions.iter().any(|a| a.name == action) {
+            bail!("{} has no action called {action}", info.name);
+        }
+        if store.approvals(200)?.iter().filter(|a| a.state == "waiting").count() >= 20 {
+            bail!("twenty requests are already waiting for the person's answer; wait for some to be answered");
+        }
+        let id = new_id("ask");
+        store.approval_add(&id, source_id, action, &input.to_string(), by)?;
+        self.bump();
+        Ok(id)
+    }
+
+    /// The person's answer. Approving carries the action out, once.
+    pub fn approval_answer(self: &Arc<Self>, store: &Arc<Store>, id: &str, approve: bool) -> Result<ApprovalInfo> {
+        let row = store.approval(id)?.ok_or_else(|| anyhow!("no such request"))?;
+        if !approve {
+            if !store.approval_move(id, "waiting", "declined", "")? {
+                bail!("that request was already answered");
+            }
+        } else {
+            let source = store.source(&row.source_id)?.ok_or_else(|| anyhow!("its source was removed"))?;
+            let info = self
+                .connectors
+                .info(&source.connector)
+                .ok_or_else(|| anyhow!("this box no longer has that connector"))?;
+            if !store.approval_move(id, "waiting", "approved", "")? {
+                bail!("that request was already answered");
+            }
+            let (hub, store, id) = (self.clone(), store.clone(), id.to_string());
+            tokio::spawn(async move {
+                let (backend, grants) = hub.backend(&store, &info, &source);
+                let loaded = {
+                    let (hub, connector) = (hub.clone(), source.connector.clone());
+                    tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector)).await
+                };
+                let outcome = match loaded {
+                    Ok(Ok((runtime, loaded))) => {
+                        let act = runtime.act(&loaded, grants, backend, Arc::new(Ledger::default()), &row.action, &row.input);
+                        match tokio::time::timeout(Duration::from_secs(120), act).await {
+                            Ok(Ok(result)) => result,
+                            Ok(Err(e)) => Err(format!("the connector stopped unexpectedly: {e}")),
+                            Err(_) => Err("it took longer than two minutes and was stopped; it may or may not have gone through".into()),
+                        }
+                    }
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = match &outcome {
+                    Ok(result) => store.approval_move(&id, "approved", "done", result),
+                    Err(text) => store.approval_move(&id, "approved", "failed", text),
+                };
+                hub.bump();
+            });
+        }
+        self.bump();
+        let row = store.approval(id)?.ok_or_else(|| anyhow!("no such request"))?;
+        Ok(self.approval_info(store, &row))
+    }
+
+    // ---- keeping connectors running ----
+
+    /// Make what runs match what should: every unpaused source of every
+    /// person whose data is open, and nothing else.
+    fn reconcile(self: &Arc<Self>) {
+        let open = self.open_people();
+        let mut wanted: HashMap<(String, String), (Arc<Store>, SourceRow)> = HashMap::new();
+        for (person_id, store) in &open {
+            for row in store.sources().unwrap_or_default().into_iter().filter(|s| !s.paused) {
+                wanted.insert((person_id.clone(), row.id.clone()), (store.clone(), row));
+            }
+        }
+        let mut runners = self.runners.lock().unwrap();
+        runners.running.retain(|key, handle| {
+            let keep = wanted.contains_key(key) && !handle.is_finished();
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+        runners.swept.retain(|person| open.iter().any(|(p, _)| p == person));
+        for (person_id, store) in &open {
+            if runners.swept.insert(person_id.clone()) {
+                // The box stopped between "approved" and the result.
+                for row in store.approvals(200).unwrap_or_default().iter().filter(|a| a.state == "approved") {
+                    let _ = store.approval_move(
+                        &row.id,
+                        "approved",
+                        "failed",
+                        "the box restarted while this was being carried out; it may or may not have gone through",
+                    );
+                }
+            }
+        }
+        for (key, (store, row)) in wanted {
+            if !runners.running.contains_key(&key) {
+                let task = tokio::spawn(self.clone().keep_running(store, row));
+                runners.running.insert(key, task.abort_handle());
+            }
+        }
+    }
+
+    /// Run one source's connector, again and again: a minute after it
+    /// finishes, and after a growing pause when it fails.
+    async fn keep_running(self: Arc<Self>, store: Arc<Store>, row: SourceRow) {
+        let mut pause = Duration::from_secs(30);
+        loop {
+            let started = Instant::now();
+            let outcome: std::result::Result<(), String> = async {
+                let info = self
+                    .connectors
+                    .info(&row.connector)
+                    .ok_or(format!("this box has no connector called {}", row.connector))?;
+                let (backend, grants) = self.backend(&store, &info, &row);
+                let (hub, connector) = (self.clone(), row.connector.clone());
+                let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                runtime
+                    .run(&loaded, grants, backend, Arc::new(Ledger::default()))
+                    .await
+                    .map_err(|e| format!("the connector stopped unexpectedly: {e}"))?
+            }
+            .await;
+            let wait = match outcome {
+                Ok(()) => {
+                    let _ = store.source_status(&row.id, "");
+                    pause = Duration::from_secs(30);
+                    Duration::from_secs(60)
+                }
+                Err(text) => {
+                    store.source_log(&row.id, "warn", &text);
+                    let _ = store.source_status(&row.id, &text);
+                    // A connection that held for a while and then dropped is ordinary.
+                    if started.elapsed() > Duration::from_secs(300) {
+                        pause = Duration::from_secs(30);
+                    }
+                    let wait = pause;
+                    pause = (pause * 2).min(Duration::from_secs(900));
+                    wait
+                }
+            };
+            self.bump();
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Stop every connector of a person, at once. Called when they lock.
+    pub(crate) fn sources_stop(&self, person_id: &str) {
+        let mut runners = self.runners.lock().unwrap();
+        runners.running.retain(|(person, _), handle| {
+            if person == person_id {
+                handle.abort();
+            }
+            person != person_id
+        });
+        runners.swept.remove(person_id);
+    }
+}
+
+/// Keep connectors matched to what should run, for as long as the box is up.
+pub fn spawn(hub: Arc<Hub>) {
+    tokio::spawn(async move {
+        loop {
+            hub.reconcile();
+            tokio::select! {
+                _ = hub.sources_kick.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+        }
+    });
+}

@@ -99,7 +99,20 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
         .await;
     let agent = Agent::connect(addr, &info.cert_pem, &created.token).await;
     let tools: Vec<String> = agent.client.list_all_tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(tools, ["schema", "search", "get", "save", "update"]);
+    assert_eq!(
+        tools,
+        [
+            "schema",
+            "search",
+            "get",
+            "save",
+            "update",
+            "sources",
+            "refresh",
+            "send_email",
+            "request_status"
+        ]
+    );
 
     let schema = agent.call("schema", json!({})).await;
     let types: Vec<&str> = schema["types"].as_array().unwrap().iter().map(|t| t["type"].as_str().unwrap()).collect();
@@ -259,7 +272,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     let agent = Agent::connect(addr, &info.cert_pem, &created.token).await;
     assert_eq!(
         agent.client.list_all_tools().await.unwrap().len(),
-        5,
+        9,
         "the tool list stays the same while locked"
     );
     assert_eq!(agent.refused("get", json!({ "id": note_id })).await, sprited::mcp::LOCKED);

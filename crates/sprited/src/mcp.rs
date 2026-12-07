@@ -93,12 +93,13 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "search",
-            "Full-text search across the person's notes, tasks and list items. An empty query lists the most recently changed. Returns ids, titles and a snippet; use `get` for the whole item.",
+            "Full-text search across what this person keeps here: their notes, tasks and list items, and what their connected sources brought in, such as email. An empty query lists the most recent. Returns ids, titles and a snippet; use `get` for the whole item. `schema` says which types exist.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Words to look for. All must match; the last may be a prefix." },
-                    "types": { "type": "array", "items": types, "description": "Only these types. Default: all you may read." },
+                    "types": { "type": "array", "items": { "type": "string" }, "description": "Only these types, such as [\"email\"]. Default: all you may read." },
+                    "since": { "type": "string", "description": "Only items from sources (such as email) dated on or after this day, as YYYY-MM-DD." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
                 },
                 "additionalProperties": false
@@ -106,7 +107,7 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "get",
-            "Read one item: its blocks with their ids, its text as Markdown, and the `version` you read. Pass that version to `update`.",
+            "Read one item. A note, task or list item comes with its blocks and their ids, its text as Markdown, and the `version` you read; pass that version to `update`. An item from a source, such as an email, comes with its fields and text.",
             json!({
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
@@ -148,10 +149,52 @@ fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "sources",
+            "List the sources this person connected, such as a mail account: what each brings in, whether it is working, and when it last did. A type with no source has no data here.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "refresh",
+            "Ask a source to look for new items now. Sources that hold a connection open, like mail, are usually already up to date.",
+            json!({
+                "type": "object",
+                "properties": { "source": { "type": "string", "description": "The source's id, from `sources`. Default: all you may read." } },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "send_email",
+            "Ask to send an email from the person's connected mail account. Nothing is sent by this call: the person sees the exact message in the Sprite app and approves or declines it. Returns a request id; check it with `request_status`. Write the message exactly as it should go out, and tell the person it is waiting for their approval.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Recipient email addresses." },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string", "description": "The message as plain text." },
+                    "in_reply_to": { "type": "string", "description": "When answering an email: its `message_id`, to keep the thread." },
+                    "source": { "type": "string", "description": "Which mail account, by source id, when more than one is connected." }
+                },
+                "required": ["to", "subject", "body"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "request_status",
+            "What became of something you asked to do, such as `send_email`: waiting for the person, declined, done, or failed and why.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
 struct Caller {
+    person_id: String,
     info: AgentInfo,
     store: Arc<Store>,
 }
@@ -166,6 +209,20 @@ impl Caller {
 
     fn readable(&self) -> Vec<String> {
         OWN_TYPES.iter().filter(|t| self.can(t, false)).map(|t| t.to_string()).collect()
+    }
+
+    /// The types sources bring in that this agent may read.
+    fn readable_items(&self, hub: &Hub) -> Vec<String> {
+        let mut kinds: Vec<String> = hub
+            .connectors
+            .list()
+            .into_iter()
+            .flat_map(|c| c.writes)
+            .filter(|k| self.can(k, false))
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
     }
 
     fn by(&self) -> String {
@@ -212,27 +269,58 @@ impl SpriteMcp {
                 })
             })
             .collect();
-        Ok(json!({
-            "types": types,
-            "note": "Only the types listed exist on this Sprite. No other source (mail, calendar, money, health) is connected, so there is no such data to query.",
-        }))
+        let mut types = types;
+        let item_counts = caller.store.item_counts().map_err(|e| e.to_string())?;
+        let sources = caller.store.sources().map_err(|e| e.to_string())?;
+        let mut connected = Vec::new();
+        for info in self.hub.connectors.list() {
+            let mine: Vec<&crate::store::SourceRow> = sources.iter().filter(|s| s.connector == info.id).collect();
+            for kind in info.writes.iter().filter(|k| caller.can(k, false) && !mine.is_empty()) {
+                connected.push(kind.clone());
+                types.push(json!({
+                    "type": kind,
+                    "access": if caller.can(kind, true) && !info.actions.is_empty() { "read, and ask to act (each request waits for the person's approval)" } else { "read" },
+                    "count": item_counts.iter().find(|(k, _)| k == kind).map(|(_, n)| *n).unwrap_or(0),
+                    "source": mine.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        let note = if connected.is_empty() {
+            "Only the types listed exist on this Sprite. No source (mail, calendar, money, health) is connected or shared with you, so there is no such data to query.".to_string()
+        } else {
+            format!(
+                "Only the types listed exist on this Sprite. From sources you can read: {}. Nothing else (calendar, money, health) is connected, so there is no such data to query.",
+                connected.join(", ")
+            )
+        };
+        Ok(json!({ "types": types, "note": note }))
     }
 
     fn search(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
         let query = args.get("query").and_then(Value::as_str).unwrap_or("");
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
-        let readable = caller.readable();
+        let item_kinds = caller.readable_items(&self.hub);
+        let mut readable = caller.readable();
+        readable.extend(item_kinds.iter().cloned());
         let mut kinds: Vec<String> = match args.get("types").and_then(Value::as_array) {
             Some(list) => list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             None => readable.clone(),
         };
         if let Some(denied) = kinds.iter().find(|k| !readable.contains(k)) {
-            return Err(format!("you may not read `{denied}`; `schema` lists what you may"));
+            return Err(format!("there is no `{denied}` here that you may read; `schema` lists what there is"));
         }
         if kinds.is_empty() {
             kinds = readable;
         }
-        let hits = caller.store.search(query, &kinds, limit).map_err(|e| e.to_string())?;
+        let since = match args.get("since").and_then(Value::as_str) {
+            Some(day) => crate::day_start(day).ok_or("`since` is a day, as YYYY-MM-DD")?,
+            None => 0,
+        };
+        let wanted_items: Vec<String> = kinds.iter().filter(|k| item_kinds.contains(k)).cloned().collect();
+        let mut hits = caller.store.search(query, &kinds, limit).map_err(|e| e.to_string())?;
+        hits.extend(caller.store.items_search(query, &wanted_items, since, limit).map_err(|e| e.to_string())?);
+        hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
+        hits.truncate(limit);
         let results: Vec<Value> = hits
             .iter()
             .map(|h| json!({ "id": h.id, "type": h.kind, "title": h.title, "snippet": h.snippet, "updated_at": iso(h.updated_at) }))
@@ -243,8 +331,134 @@ impl SpriteMcp {
     fn get(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
         let id = arg_str(args, "id")?;
         let view = caller.store.note(id).map_err(|e| e.to_string())?.filter(|v| caller.can(&v.summary.kind, false));
+        if let Some(view) = view {
+            return Ok(note_json(&view));
+        }
+        let item = caller.store.item(id).map_err(|e| e.to_string())?.filter(|(kind, ..)| caller.can(kind, false));
         // The same answer for "no such item" and "not yours to read".
-        view.map(|v| note_json(&v)).ok_or_else(|| format!("no item with id {id}"))
+        let (kind, title, at, source, payload) = item.ok_or_else(|| format!("no item with id {id}"))?;
+        let mut out = json!({ "id": id, "type": kind, "title": title, "at": iso(at), "source": source });
+        if let (Some(out), Ok(Value::Object(fields))) = (out.as_object_mut(), serde_json::from_str::<Value>(&payload)) {
+            for (key, value) in fields {
+                out.entry(key).or_insert(value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The sources whose items this agent may read.
+    fn my_sources(&self, caller: &Caller) -> Result<Vec<(crate::store::SourceRow, sprite_proto::ConnectorInfo)>, String> {
+        let rows = caller.store.sources().map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| self.hub.connectors.info(&row.connector).map(|info| (row, info)))
+            .filter(|(_, info)| info.writes.iter().any(|k| caller.can(k, false)))
+            .collect())
+    }
+
+    fn sources(&self, caller: &Caller) -> ToolResult {
+        let sources: Vec<Value> = self
+            .my_sources(caller)?
+            .iter()
+            .map(|(row, info)| {
+                let s = self.hub.source_info(&caller.store, row, false);
+                json!({
+                    "id": s.id, "name": s.name, "kind": info.name, "brings_in": info.writes, "state": s.state,
+                    "last_worked": if s.last_ok > 0 { Value::String(iso(s.last_ok)) } else { Value::Null },
+                    "trouble": s.error, "items": s.items,
+                })
+            })
+            .collect();
+        let note = if sources.is_empty() {
+            "No source is connected, or none is shared with you. The person connects sources and shares them in the Sprite app."
+        } else {
+            ""
+        };
+        Ok(json!({ "sources": sources, "note": note }))
+    }
+
+    fn refresh(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let only = args.get("source").and_then(Value::as_str);
+        let mut asked = Vec::new();
+        for (row, _) in self
+            .my_sources(caller)?
+            .iter()
+            .filter(|(row, _)| only.is_none_or(|id| id == row.id) && !row.paused)
+        {
+            self.hub.source_restart(&caller.person_id, &row.id);
+            asked.push(row.name.clone());
+        }
+        if asked.is_empty() {
+            return Err("there is no such source that you may read, or it is paused".into());
+        }
+        Ok(json!({ "asked": asked, "note": "New items appear in `search` within a few seconds." }))
+    }
+
+    fn send_email(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        if !caller.can("email", true) {
+            return Err("the person has not let you ask to send email; they can change that under Assistants in the Sprite app".into());
+        }
+        let only = args.get("source").and_then(Value::as_str);
+        let accounts: Vec<_> = self
+            .my_sources(caller)?
+            .into_iter()
+            .filter(|(row, info)| {
+                info.actions.iter().any(|a| a.name == "send") && info.writes.iter().any(|k| k == "email") && only.is_none_or(|id| id == row.id)
+            })
+            .collect();
+        let (row, _) = match accounts.as_slice() {
+            [] => return Err("no mail account is connected to this Sprite".into()),
+            [one] => one,
+            many => {
+                return Err(format!(
+                    "several mail accounts are connected; pass `source` as one of: {}",
+                    many.iter().map(|(r, _)| format!("{} ({})", r.id, r.name)).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        };
+        if row.paused {
+            return Err(format!("{} is paused", row.name));
+        }
+        let mut input = args.clone();
+        input.remove("source");
+        arg_str(&input, "subject")?;
+        arg_str(&input, "body")?;
+        if input
+            .get("to")
+            .and_then(Value::as_array)
+            .is_none_or(|to| to.is_empty() || to.iter().any(|a| !a.is_string()))
+        {
+            return Err("`to` is a list of at least one email address".into());
+        }
+        let id = self
+            .hub
+            .approval_ask(&caller.store, &row.id, "send", &Value::Object(input), &caller.info.name)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "request_id": id,
+            "state": "waiting",
+            "from": row.name,
+            "note": "Not sent yet. The person sees this exact message in the Sprite app and approves or declines it. Tell them it is waiting there.",
+        }))
+    }
+
+    fn request_status(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let id = arg_str(args, "id")?;
+        // An agent sees only what it asked for itself.
+        let row = caller
+            .store
+            .approval(id)
+            .map_err(|e| e.to_string())?
+            .filter(|a| a.asked_by == caller.info.name)
+            .ok_or_else(|| format!("no request with id {id}"))?;
+        let explain = match row.state.as_str() {
+            "waiting" => "The person has not answered yet.",
+            "approved" => "The person approved it and it is being carried out.",
+            "done" => "The person approved it and it was carried out.",
+            "declined" => "The person declined it. Do not ask again unless they tell you to.",
+            _ => "The person approved it, but it could not be carried out.",
+        };
+        Ok(json!({ "request_id": id, "state": row.state, "result": row.result, "note": explain }))
     }
 
     fn save(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
@@ -309,6 +523,16 @@ fn detail(name: &str, args: &Map<String, Value>) -> String {
         "search" => format!("query: {}", s("query")),
         "get" => s("id"),
         "save" => format!("{} {}", s("type"), s("title")).trim().to_string(),
+        "refresh" => s("source"),
+        "request_status" => s("id"),
+        "send_email" => {
+            let to: Vec<&str> = args
+                .get("to")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            format!("to {}: {}", to.join(", "), s("subject"))
+        }
         "update" => {
             let n = args.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
             format!("{} ({n} edits, from version {})", s("id"), s("version"))
@@ -324,7 +548,9 @@ impl ServerHandler for SpriteMcp {
             .with_instructions(
                 "Sprite is this person's own data box. Call `schema` first to see which types exist here. \
                  Read with `search` and `get`; create with `save`; change with `update`, sending small edits \
-                 and the version you read. Never resend a whole note.",
+                 and the version you read. Never resend a whole note. Connected sources, such as mail, show up \
+                 in `schema` and `sources` when the person shares them with you. Anything that acts for the \
+                 person outside the box, such as `send_email`, waits for their approval in the Sprite app.",
             )
     }
 
@@ -353,7 +579,11 @@ impl ServerHandler for SpriteMcp {
             Ok(Some(info)) if !info.revoked => info,
             _ => return fail("this agent is no longer allowed on this Sprite"),
         };
-        let caller = Caller { info, store };
+        let caller = Caller {
+            person_id: agent.person_id.clone(),
+            info,
+            store,
+        };
 
         let hub = self.clone();
         let (tool_name, call_args) = (name.clone(), args.clone());
@@ -365,6 +595,10 @@ impl ServerHandler for SpriteMcp {
                 "get" => hub.get(&caller, &call_args),
                 "save" => hub.save(&caller, &call_args),
                 "update" => hub.update(&caller, &call_args),
+                "sources" => hub.sources(&caller),
+                "refresh" => hub.refresh(&caller, &call_args),
+                "send_email" => hub.send_email(&caller, &call_args),
+                "request_status" => hub.request_status(&caller, &call_args),
                 _ => Err("unknown tool".to_string()),
             };
             (caller, result)

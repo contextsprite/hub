@@ -45,6 +45,29 @@ CREATE TABLE IF NOT EXISTS changes (
 -- Layer 4, derived: full-text search. Rebuilt from notes at any time.
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5 (id UNINDEXED, title, body, tokenize = 'unicode61 remove_diacritics 2');
 
+-- Derived: full-text search over connectors' items.
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5 (id UNINDEXED, title, body, tokenize = 'unicode61 remove_diacritics 2');
+CREATE INDEX IF NOT EXISTS items_type ON items (type, deleted, occurred_at);
+
+-- The sources this person connected. Settings hold the connector's
+-- secrets, such as an app password; they never leave this database.
+CREATE TABLE IF NOT EXISTS sources (
+  id TEXT PRIMARY KEY, connector TEXT NOT NULL, name TEXT NOT NULL, settings TEXT NOT NULL,
+  paused INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  last_ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS source_state (source_id TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (source_id, k));
+CREATE TABLE IF NOT EXISTS source_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT NOT NULL, at INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL
+);
+
+-- Things an agent asked to do that wait for the person's answer.
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY, source_id TEXT NOT NULL, action TEXT NOT NULL, input TEXT NOT NULL,
+  asked_by TEXT NOT NULL, asked_at INTEGER NOT NULL, state TEXT NOT NULL,
+  result TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS devices_info (device_id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents_info (
   agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, grants TEXT NOT NULL,
@@ -57,6 +80,34 @@ CREATE TABLE IF NOT EXISTS access_log (
 "#;
 
 const SCHEMA_VERSION: &str = "1";
+
+#[derive(Debug, Clone)]
+pub struct SourceRow {
+    pub id: String,
+    pub connector: String,
+    pub name: String,
+    /// JSON object of the connector's settings, secrets included.
+    pub settings: String,
+    pub paused: bool,
+    pub created_at: u64,
+    pub last_ok: u64,
+    pub error: String,
+    pub items: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRow {
+    pub id: String,
+    pub source_id: String,
+    pub action: String,
+    pub input: String,
+    pub asked_by: String,
+    pub asked_at: u64,
+    /// waiting, approved (being carried out), done, failed, declined.
+    pub state: String,
+    pub result: String,
+    pub answered_at: u64,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -96,6 +147,10 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        // Stores made before items had a title.
+        if conn.prepare("SELECT title FROM items LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")?;
+        }
         conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema_version', ?1)", [SCHEMA_VERSION])?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -320,6 +375,269 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---- connectors' items ----
+
+    /// Write one item from a source. Writing the same content again changes
+    /// nothing. Returns the item's id when it was new or different.
+    #[allow(clippy::too_many_arguments)]
+    pub fn item_put(
+        &self,
+        source: &str,
+        account: &str,
+        kind: &str,
+        external_id: &str,
+        at: u64,
+        title: &str,
+        text: &str,
+        payload: &str,
+    ) -> Result<Option<String>> {
+        use sha2::Digest;
+        let id = format!("{kind}_{}", &hex::encode(sha2::Sha256::digest(format!("{source}\n{external_id}")))[..20]);
+        let hash = hex::encode(sha2::Sha256::digest(format!("{at}\n{title}\n{text}\n{payload}")));
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let old: Option<String> = tx
+            .query_row("SELECT hash FROM items WHERE id = ?1 AND deleted = 0", [&id], |r| r.get(0))
+            .optional()?;
+        if old.as_deref() == Some(hash.as_str()) {
+            return Ok(None);
+        }
+        let now = crate::now() as i64;
+        tx.execute(
+            "INSERT INTO items (id, source, account, external_id, type, occurred_at, payload, schema_version, ingested_at, hash, title, deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, 0)
+             ON CONFLICT (id) DO UPDATE SET occurred_at = ?6, payload = ?7, ingested_at = ?8, hash = ?9, title = ?10, deleted = 0",
+            rusqlite::params![id, source, account, external_id, kind, at as i64, payload, now, hash, title],
+        )?;
+        tx.execute("DELETE FROM items_fts WHERE id = ?1", [&id])?;
+        tx.execute("INSERT INTO items_fts (id, title, body) VALUES (?1, ?2, ?3)", [&id, title, text])?;
+        tx.execute(
+            "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![kind, id, if old.is_some() { "update" } else { "create" }, now, format!("source:{source}")],
+        )?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Search connectors' items, newest first. All words must match.
+    pub fn items_search(&self, query: &str, kinds: &[String], since: u64, limit: usize) -> Result<Vec<SearchHit>> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.db();
+        let terms: Vec<String> = query.split_whitespace().map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
+        let marks = vec!["?"; kinds.len()].join(", ");
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let sql = if terms.is_empty() {
+            format!(
+                "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at FROM items i
+                 WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.type IN ({marks}) ORDER BY i.occurred_at DESC LIMIT ?"
+            )
+        } else {
+            values.push(Box::new(terms.join(" ")));
+            format!(
+                "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at
+                 FROM items_fts JOIN items i ON i.id = items_fts.id
+                 WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.type IN ({marks}) ORDER BY i.occurred_at DESC LIMIT ?"
+            )
+        };
+        values.push(Box::new(since as i64));
+        for kind in kinds {
+            values.push(Box::new(kind.clone()));
+        }
+        values.push(Box::new(limit as i64));
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| v.as_ref())), |r| {
+            Ok(SearchHit {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                snippet: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                updated_at: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One item: (type, title, when, source id, payload).
+    pub fn item(&self, id: &str) -> Result<Option<(String, String, u64, String, String)>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT type, title, occurred_at, source, payload FROM items WHERE id = ?1 AND deleted = 0",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?)
+    }
+
+    /// How many items of each type the sources brought in.
+    pub fn item_counts(&self) -> Result<Vec<(String, u64)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT type, count(*) FROM items WHERE deleted = 0 GROUP BY type")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- sources ----
+
+    pub fn source_add(&self, id: &str, connector: &str, name: &str, settings: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO sources (id, connector, name, settings, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, connector, name, settings, crate::now() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn sources(&self) -> Result<Vec<SourceRow>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT s.id, s.connector, s.name, s.settings, s.paused, s.created_at, s.last_ok, s.error,
+                    (SELECT count(*) FROM items i WHERE i.source = s.id AND i.deleted = 0)
+             FROM sources s ORDER BY s.created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SourceRow {
+                id: r.get(0)?,
+                connector: r.get(1)?,
+                name: r.get(2)?,
+                settings: r.get(3)?,
+                paused: r.get::<_, i64>(4)? != 0,
+                created_at: r.get::<_, i64>(5)? as u64,
+                last_ok: r.get::<_, i64>(6)? as u64,
+                error: r.get(7)?,
+                items: r.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn source(&self, id: &str) -> Result<Option<SourceRow>> {
+        Ok(self.sources()?.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn source_pause(&self, id: &str, paused: bool) -> Result<bool> {
+        Ok(self
+            .db()
+            .execute("UPDATE sources SET paused = ?2 WHERE id = ?1", rusqlite::params![id, paused as i64])?
+            > 0)
+    }
+
+    /// Record that a source just worked, or what went wrong.
+    pub fn source_status(&self, id: &str, error: &str) -> Result<()> {
+        if error.is_empty() {
+            self.db().execute(
+                "UPDATE sources SET last_ok = ?2, error = '' WHERE id = ?1",
+                rusqlite::params![id, crate::now() as i64],
+            )?;
+        } else {
+            self.db().execute("UPDATE sources SET error = ?2 WHERE id = ?1", [id, error])?;
+        }
+        Ok(())
+    }
+
+    /// Remove a source and everything it brought in. Nothing else changes.
+    pub fn source_remove(&self, id: &str) -> Result<bool> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let now = crate::now() as i64;
+        tx.execute(
+            "INSERT INTO changes (type, id, op, at, by) SELECT type, id, 'delete', ?2, 'person' FROM items WHERE source = ?1 AND deleted = 0",
+            rusqlite::params![id, now],
+        )?;
+        tx.execute("DELETE FROM items_fts WHERE id IN (SELECT id FROM items WHERE source = ?1)", [id])?;
+        tx.execute("DELETE FROM items WHERE source = ?1", [id])?;
+        tx.execute("DELETE FROM source_state WHERE source_id = ?1", [id])?;
+        tx.execute("DELETE FROM source_log WHERE source_id = ?1", [id])?;
+        tx.execute("DELETE FROM approvals WHERE source_id = ?1 AND state = 'waiting'", [id])?;
+        let removed = tx.execute("DELETE FROM sources WHERE id = ?1", [id])? > 0;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn source_state_get(&self, id: &str, key: &str) -> Option<String> {
+        self.db()
+            .query_row("SELECT v FROM source_state WHERE source_id = ?1 AND k = ?2", [id, key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn source_state_set(&self, id: &str, key: &str, value: &str) {
+        let _ = self.db().execute(
+            "INSERT INTO source_state (source_id, k, v) VALUES (?1, ?2, ?3) ON CONFLICT (source_id, k) DO UPDATE SET v = ?3",
+            [id, key, value],
+        );
+    }
+
+    pub fn source_log(&self, id: &str, level: &str, text: &str) {
+        let db = self.db();
+        let _ = db.execute(
+            "INSERT INTO source_log (source_id, at, level, text) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, crate::now() as i64, level, text],
+        );
+        // Keep the last 200 lines per source.
+        let _ = db.execute(
+            "DELETE FROM source_log WHERE source_id = ?1 AND id <= (SELECT id FROM source_log WHERE source_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET 200)",
+            [id],
+        );
+    }
+
+    /// The newest log lines of a source: (when, level, text).
+    pub fn source_log_tail(&self, id: &str, limit: usize) -> Result<Vec<(u64, String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT at, level, text FROM source_log WHERE source_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = stmt.query_map(rusqlite::params![id, limit as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- approvals ----
+
+    pub fn approval_add(&self, id: &str, source_id: &str, action: &str, input: &str, asked_by: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO approvals (id, source_id, action, input, asked_by, asked_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting')",
+            rusqlite::params![id, source_id, action, input, asked_by, crate::now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Waiting first, then the most recently answered.
+    pub fn approvals(&self, limit: usize) -> Result<Vec<ApprovalRow>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, source_id, action, input, asked_by, asked_at, state, result, answered_at FROM approvals
+             ORDER BY state = 'waiting' DESC, asked_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(ApprovalRow {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                action: r.get(2)?,
+                input: r.get(3)?,
+                asked_by: r.get(4)?,
+                asked_at: r.get::<_, i64>(5)? as u64,
+                state: r.get(6)?,
+                result: r.get(7)?,
+                answered_at: r.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn approval(&self, id: &str) -> Result<Option<ApprovalRow>> {
+        Ok(self.approvals(10_000)?.into_iter().find(|a| a.id == id))
+    }
+
+    /// Move an approval from one state to the next. False when it was not
+    /// in `from`, so an answer is taken only once.
+    pub fn approval_move(&self, id: &str, from: &str, to: &str, result: &str) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE approvals SET state = ?3, result = ?4, answered_at = ?5 WHERE id = ?1 AND state = ?2",
+            rusqlite::params![id, from, to, result, crate::now() as i64],
+        )?;
+        Ok(n > 0)
+    }
+
     // ---- change feed ----
 
     pub fn changes_since(&self, seq: u64) -> Result<(Vec<Change>, u64)> {
@@ -348,6 +666,14 @@ impl Store {
             params![agent_id, name, serde_json::to_string(grants)?, now() as i64],
         )?;
         Ok(())
+    }
+
+    pub fn agent_grants_set(&self, agent_id: &str, grants: &[Grant]) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE agents_info SET grants = ?2 WHERE agent_id = ?1 AND revoked = 0",
+            params![agent_id, serde_json::to_string(grants)?],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn agent(&self, agent_id: &str) -> Result<Option<AgentInfo>> {

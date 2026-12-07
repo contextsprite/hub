@@ -8,6 +8,7 @@ pub mod lease;
 pub mod mcp;
 pub mod oauth;
 pub mod push;
+pub mod sources;
 pub mod store;
 pub mod update;
 
@@ -40,6 +41,10 @@ pub struct Config {
     pub update_url: String,
     /// The file of release keys this box trusts; it ships in the image.
     pub release_keys: PathBuf,
+    /// The folder of connectors this box can run; it ships in the image.
+    pub connectors: PathBuf,
+    /// For tests against a local stand-in: connectors connect without TLS.
+    pub plain_connections: bool,
 }
 
 impl Config {
@@ -54,6 +59,8 @@ impl Config {
             push_url: String::new(),
             update_url: String::new(),
             release_keys: PathBuf::from(DEFAULT_RELEASE_KEYS),
+            connectors: PathBuf::from(sources::DEFAULT_CONNECTORS),
+            plain_connections: false,
         }
     }
 
@@ -73,6 +80,8 @@ impl Config {
             push_url: var("SPRITE_PUSH_URL", ""),
             update_url: var("SPRITE_UPDATE_URL", ""),
             release_keys: PathBuf::from(var("SPRITE_RELEASE_KEYS", DEFAULT_RELEASE_KEYS)),
+            connectors: PathBuf::from(var("SPRITE_CONNECTORS", sources::DEFAULT_CONNECTORS)),
+            plain_connections: var("SPRITE_TEST_PLAIN_CONNECTIONS", "") == "1",
         })
     }
 }
@@ -84,6 +93,21 @@ pub fn now() -> u64 {
 }
 
 /// Seconds since 1970 as `2026-12-06T10:15:00Z`.
+/// The first second of a day given as YYYY-MM-DD, in UTC.
+pub fn day_start(day: &str) -> Option<u64> {
+    let mut parts = day.trim().splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(((era * 146_097 + doe - 719_468) * 86_400) as u64)
+}
+
 pub fn iso(secs: u64) -> String {
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil date from a day count (Howard Hinnant's algorithm).
@@ -148,6 +172,7 @@ pub async fn run(config: Config) -> Result<()> {
         }
     }
     push::spawn(hub.clone());
+    sources::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await
@@ -204,6 +229,9 @@ mod tests {
     #[test]
     fn iso_dates() {
         assert_eq!(super::iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::day_start("2026-12-06").map(super::iso).as_deref(), Some("2026-12-06T00:00:00Z"));
+        assert_eq!(super::day_start("2000-02-29").map(super::iso).as_deref(), Some("2000-02-29T00:00:00Z"));
+        assert_eq!(super::day_start("yesterday"), None);
         assert_eq!(super::iso(1_796_552_100), "2026-12-06T10:15:00Z");
         assert_eq!(super::iso(951_782_400), "2000-02-29T00:00:00Z");
     }

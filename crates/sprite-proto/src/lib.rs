@@ -511,3 +511,129 @@ mod tests {
         assert_ne!(new_id("n"), new_id("n"));
     }
 }
+
+// ---- sources and approvals ----
+
+/// One setting a connector asks for when it is connected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingField {
+    pub name: String,
+    pub label: String,
+    /// A secret is typed hidden and never shown again.
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// Something a connector can do when asked, such as send a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionInfo {
+    pub name: String,
+    pub about: String,
+    /// `always`: the person approves each one in the app.
+    #[serde(default)]
+    pub approval: String,
+    /// JSON Schema of the action's input.
+    #[serde(default)]
+    pub input: serde_json::Value,
+}
+
+/// A connector this box can run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectorInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub about: String,
+    /// The item types it writes.
+    #[serde(default)]
+    pub writes: Vec<String>,
+    /// `host:port` it may reach; `{setting}` is filled in from its settings.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub memory_mb: u64,
+    #[serde(default)]
+    pub settings: Vec<SettingField>,
+    #[serde(default)]
+    pub actions: Vec<ActionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewSource {
+    pub connector: String,
+    /// What the person calls it, such as "Work mail".
+    #[serde(default)]
+    pub name: String,
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogLine {
+    pub at: u64,
+    pub level: String,
+    pub text: String,
+}
+
+/// A connected source and how it is doing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub id: String,
+    pub connector: String,
+    pub name: String,
+    /// Its settings, without the secret ones.
+    pub settings: std::collections::BTreeMap<String, String>,
+    pub paused: bool,
+    /// `paused`, `working`, `starting` or `trouble`.
+    pub state: String,
+    /// When it last worked, in seconds since 1970; 0 for never.
+    pub last_ok: u64,
+    /// What went wrong, in words; empty when nothing did.
+    pub error: String,
+    /// How many items it has brought in.
+    pub items: u64,
+    #[serde(default)]
+    pub log: Vec<LogLine>,
+}
+
+/// `{"paused": true}`, `{"paused": false}` or `{"refresh": true}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourceChange {
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Something an assistant asked to do that waits for the person.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalInfo {
+    pub id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub connector: String,
+    pub action: String,
+    /// What the action does, from the connector's manifest.
+    pub about: String,
+    /// The action's input: exactly what will be done.
+    pub input: serde_json::Value,
+    pub asked_by: String,
+    pub asked_at: u64,
+    /// `waiting`, `approved` (being carried out), `done`, `failed`, `declined`.
+    pub state: String,
+    pub result: String,
+    pub answered_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalAnswer {
+    pub approve: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantsChange {
+    pub grants: Vec<Grant>,
+}

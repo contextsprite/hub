@@ -48,7 +48,20 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
     let server = agent.peer_info().expect("server info");
     assert_eq!(server.server_info.as_ref().map(|s| s.name.as_str()), Some("sprite"));
     let tools: Vec<String> = agent.list_all_tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(tools, ["schema", "search", "get", "save", "update"]);
+    assert_eq!(
+        tools,
+        [
+            "schema",
+            "search",
+            "get",
+            "save",
+            "update",
+            "sources",
+            "refresh",
+            "send_email",
+            "request_status"
+        ]
+    );
 
     let saved = agent
         .call_tool(CallToolRequestParams::new("save").with_arguments(json!({ "type": "note", "text": "Through the bridge" }).as_object().unwrap().clone()))

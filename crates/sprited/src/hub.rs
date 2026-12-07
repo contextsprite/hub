@@ -76,6 +76,10 @@ pub struct Hub {
     pub(crate) release_keys: PathBuf,
     pub(crate) available: Mutex<Option<sprite_proto::update::Manifest>>,
     pub(crate) http: reqwest::Client,
+    /// The connectors this box can run, and the ones running now.
+    pub connectors: crate::sources::Connectors,
+    pub(crate) runners: Mutex<crate::sources::Runners>,
+    pub(crate) sources_kick: tokio::sync::Notify,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -137,6 +141,9 @@ impl Hub {
             release_keys: config.release_keys.clone(),
             available: Mutex::new(None),
             http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
+            connectors: crate::sources::Connectors::new(config.connectors.clone(), config.plain_connections),
+            runners: Mutex::new(Default::default()),
+            sources_kick: tokio::sync::Notify::new(),
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),
@@ -312,6 +319,11 @@ impl Hub {
         }
     }
 
+    /// Everyone whose data is open now.
+    pub(crate) fn open_people(&self) -> Vec<(String, Arc<Store>)> {
+        self.open.lock().unwrap().iter().map(|(p, s)| (p.clone(), s.clone())).collect()
+    }
+
     /// The person's store, when one of their devices has unlocked it since
     /// this process started.
     pub fn store(&self, person_id: &str) -> Option<Arc<Store>> {
@@ -334,6 +346,7 @@ impl Hub {
             kept_household = Some(key);
         }
         self.keep(person_id, &data_key, kept_household.as_ref());
+        self.sources_kick.notify_one();
         self.bump();
         Ok(())
     }
@@ -375,6 +388,7 @@ impl Hub {
     /// "Lock now": forget this person's key until a device sends it again,
     /// and delete their leases, so no phone brings it back unasked.
     pub fn lock(&self, person_id: &str) {
+        self.sources_stop(person_id);
         let mut open = self.open.lock().unwrap();
         open.remove(person_id);
         self.keys.lock().unwrap().remove(person_id);

@@ -141,6 +141,8 @@ impl Guest for Connector {
         session.greeting().await?;
         session.login(&user, &password).await?;
         let validity = session.select(&folder).await?;
+        // Says the account works, even when there is nothing new to bring in.
+        log::write(Level::Debug, &format!("signed in, watching {folder}"));
 
         // A mailbox that was rebuilt numbers its messages afresh.
         let fresh = state::get("uidvalidity").as_deref() != Some(validity.as_str());

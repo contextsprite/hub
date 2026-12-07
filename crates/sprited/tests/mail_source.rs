@@ -1,0 +1,309 @@
+//! Mail through a connector (build plan, slice 3): a person connects a mail
+//! account, the connector runs as a WebAssembly component and brings mail
+//! in, an agent finds an email once mail is shared with it, a message the
+//! agent writes is sent only after the person approves it, and removing
+//! the source changes nothing else.
+//!
+//! Build the connector first: scripts/build-connectors.sh
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sprite_proto::*;
+use sprite_testkit::*;
+use sprite_wasm::standin::{MailServer, message};
+
+const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
+const USER: &str = "noor@example.org";
+const PASSWORD: &str = "app-password-for-tests";
+
+/// A folder laid out like the image's /usr/lib/sprite/connectors.
+fn connectors(dir: &std::path::Path) -> String {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors/mail");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(from.join("target/wasm32-wasip2/release/sprite_connector_mail.wasm"), dir.join("mail.wasm"))
+        .expect("build the connectors first: scripts/build-connectors.sh");
+    std::fs::copy(from.join("manifest.json"), dir.join("mail.json")).unwrap();
+    dir.to_str().unwrap().to_string()
+}
+
+/// Ask until the answer satisfies `done`, for up to 30 seconds.
+async fn until<T, F: AsyncFnMut() -> T>(what: &str, mut ask: F, done: impl Fn(&T) -> bool) -> T {
+    for _ in 0..300 {
+        let answer = ask().await;
+        if done(&answer) {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("waited 30 seconds for {what}");
+}
+
+fn grants(email: Option<&str>) -> Value {
+    let mut grants: Vec<Value> = ["note", "task", "list_item"].iter().map(|t| json!({ "type": t, "access": "write" })).collect();
+    if let Some(access) = email {
+        grants.push(json!({ "type": "email", "access": access }));
+    }
+    json!({ "grants": grants })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_is_connected_found_sent_with_approval_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MailServer::start(USER, PASSWORD, &[message("First", "Hello there."), message("Second", "The boiler is fixed.")]).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+
+    let created: AgentCreated = phone
+        .post(
+            "/v1/agents",
+            NewAgent {
+                name: "claude".into(),
+                grants: vec![],
+            },
+        )
+        .await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let note = agent
+        .call("save", json!({ "type": "note", "title": "Plumber", "text": "Call about the boiler" }))
+        .await;
+
+    // ---- before anything is connected ----
+    let list: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mail"]);
+    assert!(phone.get::<Vec<SourceInfo>>("/v1/sources").await.is_empty());
+    assert!(
+        agent.call("sources", json!({})).await["note"]
+            .as_str()
+            .unwrap()
+            .contains("No source is connected")
+    );
+    assert!(agent.refused("search", json!({ "types": ["email"] })).await.contains("no `email` here"));
+
+    // ---- the person connects their mail ----
+    let settings = json!({ "user": USER, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" });
+    let (code, body) = phone
+        .send("POST", "/v1/sources", Some(json!({ "connector": "mail", "settings": settings })))
+        .await;
+    assert_eq!((code, body["error"].as_str().unwrap_or("")), (400, "App password is needed"));
+    let mut with_password = settings.clone();
+    with_password["password"] = json!(PASSWORD);
+    let source: SourceInfo = phone.post("/v1/sources", json!({ "connector": "mail", "settings": with_password })).await;
+    assert_eq!((source.name.as_str(), source.state.as_str()), (USER, "starting"));
+    assert!(!source.settings.contains_key("password"), "a secret setting is never sent back");
+    let (code, _) = phone
+        .send("POST", "/v1/sources", Some(json!({ "connector": "mail", "settings": with_password })))
+        .await;
+    assert_eq!(code, 400, "the same account is not connected twice");
+
+    let sources = until(
+        "the mail to land",
+        async || phone.get::<Vec<SourceInfo>>("/v1/sources").await,
+        |s| s[0].items == 2,
+    )
+    .await;
+    assert_eq!((sources[0].state.as_str(), sources[0].error.as_str()), ("working", ""));
+    let detail: SourceInfo = phone.get(&format!("/v1/sources/{}", source.id)).await;
+    assert!(detail.log.iter().any(|l| l.text == "2 new in INBOX"), "{:?}", detail.log);
+
+    // ---- an assistant sees mail only once the person shares it ----
+    let schema = agent.call("schema", json!({})).await;
+    assert!(
+        schema["types"].as_array().unwrap().iter().all(|t| t["type"] != "email"),
+        "connecting mail shares it with nobody"
+    );
+    assert!(agent.refused("search", json!({ "types": ["email"] })).await.contains("no `email` here"));
+    assert!(
+        agent
+            .refused("send_email", json!({ "to": ["samira@example.org"], "subject": "x", "body": "y" }))
+            .await
+            .contains("has not let you")
+    );
+
+    let (code, _) = phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grants(Some("read")))).await;
+    assert_eq!(code, 200);
+    let schema = agent.call("schema", json!({})).await;
+    let email = schema["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "email")
+        .expect("email is listed now");
+    assert_eq!((email["count"].as_u64(), email["access"].as_str()), (Some(2), Some("read")));
+    assert_eq!(agent.call("sources", json!({})).await["sources"][0]["state"], "working");
+
+    // "Claude finds an email": a word from the body, next to a note with the same word.
+    let found = agent.call("search", json!({ "query": "boiler" })).await;
+    let kinds: Vec<&str> = found["results"].as_array().unwrap().iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.contains(&"email") && kinds.contains(&"note"));
+    let hit = agent.call("search", json!({ "query": "samira boiler", "types": ["email"] })).await["results"][0].clone();
+    assert_eq!(hit["title"], "Second");
+    let mail = agent.call("get", json!({ "id": hit["id"] })).await;
+    assert_eq!(
+        (mail["type"].as_str(), mail["text"].as_str(), mail["from"][0]["address"].as_str()),
+        (Some("email"), Some("The boiler is fixed."), Some("samira@example.org"))
+    );
+    assert_eq!(mail["at"], "2026-12-01T10:00:00Z");
+    assert!(
+        agent.call("search", json!({ "types": ["email"], "since": "2026-12-02" })).await["results"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // New mail arrives on the open connection, with nobody asking.
+    server.mailbox.deliver(&message("Invoice for the boiler", "It comes to 120 euros."));
+    until(
+        "new mail to be found",
+        async || agent.call("search", json!({ "query": "euros" })).await,
+        |r| r["results"].as_array().is_some_and(|a| a.len() == 1),
+    )
+    .await;
+
+    // ---- sending waits for the person ----
+    assert!(
+        agent
+            .refused("send_email", json!({ "to": ["samira@example.org"], "subject": "x", "body": "y" }))
+            .await
+            .contains("has not let you"),
+        "reading is not sending"
+    );
+    phone
+        .send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grants(Some("write"))))
+        .await;
+    let draft = json!({ "to": ["samira@example.org"], "subject": "Re: Second", "body": "Thank you, Samira.\n\nNoor", "in_reply_to": mail["message_id"] });
+    let asked = agent.call("send_email", draft.clone()).await;
+    assert_eq!(asked["state"], "waiting");
+    let request = asked["request_id"].as_str().unwrap().to_string();
+    assert_eq!(agent.call("request_status", json!({ "id": request })).await["state"], "waiting");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(server.mailbox.sent.lock().unwrap().is_empty(), "asking sends nothing");
+
+    let waiting: Vec<ApprovalInfo> = phone.get("/v1/approvals").await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (
+            waiting[0].state.as_str(),
+            waiting[0].asked_by.as_str(),
+            waiting[0].action.as_str(),
+            waiting[0].source_name.as_str()
+        ),
+        ("waiting", "claude", "send", USER)
+    );
+    assert_eq!(waiting[0].input, draft, "the person sees exactly what would be sent");
+
+    let answered: ApprovalInfo = phone.post(&format!("/v1/approvals/{request}"), json!({ "approve": true })).await;
+    assert!(answered.state == "approved" || answered.state == "done");
+    let status = until(
+        "the message to go out",
+        async || agent.call("request_status", json!({ "id": request })).await,
+        |s| s["state"] != "approved",
+    )
+    .await;
+    assert_eq!(status["state"], "done", "{status}");
+    let sent = server.mailbox.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, ["samira@example.org"]);
+    assert!(
+        sent[0].data.contains("Subject: Re: Second") && sent[0].data.contains("In-Reply-To: <second@example.org>"),
+        "{}",
+        sent[0].data
+    );
+    assert_eq!(
+        phone
+            .send("POST", &format!("/v1/approvals/{request}"), Some(json!({ "approve": true })))
+            .await
+            .0,
+        409,
+        "an answer is taken once"
+    );
+
+    // Declined: nothing goes out, and the assistant is told.
+    let second = agent
+        .call("send_email", json!({ "to": ["omar@example.org"], "subject": "Hello", "body": "Hi Omar" }))
+        .await["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let declined: ApprovalInfo = phone.post(&format!("/v1/approvals/{second}"), json!({ "approve": false })).await;
+    assert_eq!(declined.state, "declined");
+    assert_eq!(agent.call("request_status", json!({ "id": second })).await["state"], "declined");
+    assert_eq!(server.mailbox.sent.lock().unwrap().len(), 1);
+
+    // ---- locked: the connector stops; unlocked: it catches up ----
+    let _: Locked = phone.post("/v1/lock", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.mailbox.deliver(&message("While you were out", "Arrived while the box was locked."));
+    let _: Locked = phone
+        .post(
+            "/v1/unlock",
+            UnlockRequest {
+                data_key: phone.data_key.clone(),
+                household_key: Some(phone.household_key.clone()),
+            },
+        )
+        .await;
+    until(
+        "mail from the locked time",
+        async || phone.get::<Vec<SourceInfo>>("/v1/sources").await,
+        |s| s[0].items == 4,
+    )
+    .await;
+
+    // ---- pausing, and removing: nothing else changes ----
+    let paused: SourceInfo = phone.post(&format!("/v1/sources/{}", source.id), json!({ "paused": true })).await;
+    assert_eq!(paused.state, "paused");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.mailbox.deliver(&message("Paused", "Not brought in while paused."));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(phone.get::<Vec<SourceInfo>>("/v1/sources").await[0].items, 4);
+
+    let (code, _) = phone.send("DELETE", &format!("/v1/sources/{}", source.id), Some(json!({}))).await;
+    assert_eq!(code, 200);
+    assert!(phone.get::<Vec<SourceInfo>>("/v1/sources").await.is_empty());
+    assert!(
+        agent.call("search", json!({ "query": "boiler", "types": ["email"] })).await["results"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        agent.call("get", json!({ "id": note["id"] })).await["title"],
+        "Plumber",
+        "the person's own notes are untouched"
+    );
+    assert!(agent.refused("get", json!({ "id": hit["id"] })).await.contains("no item"));
+    assert!(
+        agent
+            .refused("send_email", json!({ "to": ["samira@example.org"], "subject": "x", "body": "y" }))
+            .await
+            .contains("no mail account")
+    );
+
+    // Nothing of the mail is readable on disk.
+    for entry in walk(&dir.path().join("data")) {
+        let bytes = std::fs::read(&entry).unwrap();
+        for needle in ["boiler", PASSWORD, "samira@example.org"] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "{needle} is readable in {}",
+                entry.display()
+            );
+        }
+    }
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() { out.extend(walk(&path)) } else { out.push(path) }
+    }
+    out
+}

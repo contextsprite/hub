@@ -119,7 +119,10 @@ async fn mail_lands_and_idle_brings_in_what_arrives_later() {
         .unwrap();
     assert_eq!(result, Ok(()));
     assert_eq!(backend.items.lock().unwrap().len(), 3);
-    assert_eq!(backend.log.lock().unwrap().as_slice(), ["2 new in INBOX", "1 new in INBOX"]);
+    assert_eq!(
+        backend.log.lock().unwrap().as_slice(),
+        ["signed in, watching INBOX", "2 new in INBOX", "1 new in INBOX"]
+    );
 
     // Every byte was counted on its way through the host; nothing was changed on the server.
     assert!(
