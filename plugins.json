@@ -9,6 +9,15 @@
     "json_sha256": "c9a6e58f8c14db8027df6ecfedca02f1241d62312e91e398cc2c8335e5b0d086"
   },
   {
+    "id": "location",
+    "name": "Location",
+    "about": "Where you are and the places you name, such as home or the gym. Your phone sends its position to your box.",
+    "repo": "contextsprite/plugin-location",
+    "tag": "v0.1.0",
+    "wasm_sha256": "6ee655865b87f3a8fd6f8c43a3ab75991b1f1b8550b1f5d4b34996346dd97c06",
+    "json_sha256": "852917439a4ce02a4f961c1def710be394084ecbe1f327b6733886b943b2558c"
+  },
+  {
     "id": "mail",
     "name": "Mail",
     "about": "Brings in mail over IMAP and sends over SMTP, with an app password.",

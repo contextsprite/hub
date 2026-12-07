@@ -67,6 +67,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/plugins/{id}", post(plugin_install).delete(plugin_remove))
         .route("/v1/sources", get(sources).post(source_add))
         .route("/v1/sources/{id}", get(source).post(source_change).delete(source_remove))
+        .route("/v1/sources/{id}/items", get(source_items).post(source_feed))
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}", post(approval_answer))
         .route("/v1/access_log", get(access_log))
@@ -420,6 +421,92 @@ async fn source_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, meth
     hub.bump();
     let row = store.source(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
     Ok(Json(hub.source_info(&store, &row, true)))
+}
+
+/// The source and its plugin, when the plugin is one a phone feeds and
+/// may write this type.
+fn fed(hub: &Hub, store: &crate::store::Store, id: &str, kind: &str) -> Result<crate::store::SourceRow, ApiErr> {
+    let row = store.source(id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
+    let info = hub
+        .connectors
+        .info(&row.connector)
+        .ok_or_else(|| ApiErr::new(StatusCode::CONFLICT, "this box does not have that plugin"))?;
+    if info.fed_by != "phone" || !info.writes.iter().any(|k| k == kind) {
+        return Err(ApiErr::new(
+            StatusCode::FORBIDDEN,
+            format!("{} does not take {kind} items from a phone", info.name),
+        ));
+    }
+    Ok(row)
+}
+
+/// The phone sends items into a source it feeds, such as where it is.
+async fn source_feed(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let fed_items: FedItems = parse(&body)?;
+    let row = fed(&hub, &store, &id, &fed_items.kind)?;
+    if row.paused {
+        return Err(ApiErr::new(StatusCode::CONFLICT, "this source is switched off"));
+    }
+    if fed_items.items.len() > 500 {
+        return Err(ApiErr::bad("at most 500 items at a time"));
+    }
+    let mut changed = 0;
+    for item in &fed_items.items {
+        if item.id.is_empty() || item.id.len() > 200 || item.title.len() > 500 {
+            return Err(ApiErr::bad("an item needs a short id and title"));
+        }
+        let fields = if item.fields.is_object() { item.fields.to_string() } else { "{}".into() };
+        if store
+            .item_put(&row.id, "", &fed_items.kind, &item.id, item.at, &item.title, &item.text, &fields)?
+            .is_some()
+        {
+            changed += 1;
+        }
+    }
+    if let Some(keep) = &fed_items.keep {
+        changed += store.items_keep(&row.id, &fed_items.kind, keep)?;
+    }
+    let _ = store.source_status(&row.id, "");
+    if changed > 0 {
+        hub.bump();
+    }
+    Ok(Json(serde_json::json!({ "changed": changed })))
+}
+
+#[derive(serde::Deserialize)]
+struct ItemsQuery {
+    kind: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// What a phone-fed source holds of one type, latest first, for the phone to show.
+async fn source_items(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    Query(q): Query<ItemsQuery>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Res<Vec<FedItem>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let row = fed(&hub, &store, &id, &q.kind)?;
+    let items = store.source_items(&row.id, &q.kind, q.limit.unwrap_or(100).min(500))?;
+    Ok(Json(
+        items
+            .into_iter()
+            .map(|(id, at, title, payload)| FedItem {
+                id,
+                at,
+                title,
+                text: String::new(),
+                fields: serde_json::from_str(&payload).unwrap_or_default(),
+            })
+            .collect(),
+    ))
 }
 
 async fn source_remove(

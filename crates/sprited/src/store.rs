@@ -420,6 +420,16 @@ impl Store {
     }
 
     /// Search connectors' items, newest first. All words must match.
+    /// A source's items of one type, latest first: (external id, when, title, fields).
+    pub fn source_items(&self, source: &str, kind: &str, limit: usize) -> Result<Vec<(String, u64, String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT external_id, occurred_at, title, payload FROM items WHERE source = ?1 AND type = ?2 AND deleted = 0 ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?3")?;
+        let rows = stmt.query_map(rusqlite::params![source, kind, limit as i64], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Drop a source's items of one type whose external ids are not listed.
     pub fn items_keep(&self, source: &str, kind: &str, ids: &[String]) -> Result<usize> {
         let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();

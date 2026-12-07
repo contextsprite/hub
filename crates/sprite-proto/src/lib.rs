@@ -626,10 +626,43 @@ pub struct ConnectorInfo {
     /// beyond talking to the person's own account.
     #[serde(default)]
     pub leaves: String,
+    /// `phone` for a plugin whose items the person's phone sends in, such
+    /// as where it is. Empty: the plugin brings its own.
+    #[serde(default)]
+    pub fed_by: String,
     #[serde(default)]
     pub settings: Vec<SettingField>,
     #[serde(default)]
     pub actions: Vec<ActionInfo>,
+}
+
+/// One item a phone sends into a source it feeds, or reads back from it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedItem {
+    /// Stable within the source: sending it again replaces the item.
+    pub id: String,
+    /// When it happened, in seconds since 1970.
+    #[serde(default)]
+    pub at: u64,
+    pub title: String,
+    /// What a search should find it by.
+    #[serde(default)]
+    pub text: String,
+    /// The item's fields.
+    #[serde(default)]
+    pub fields: serde_json::Value,
+}
+
+/// `POST /v1/sources/{id}/items`: items of one type from the phone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedItems {
+    pub kind: String,
+    #[serde(default)]
+    pub items: Vec<FedItem>,
+    /// When given, the source's items of this type whose ids are not
+    /// listed are dropped.
+    #[serde(default)]
+    pub keep: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
