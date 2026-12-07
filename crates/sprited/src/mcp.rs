@@ -815,7 +815,12 @@ impl ServerHandler for SpriteMcp {
             let input = Value::Object(args.clone()).to_string();
             let result = self.hub.source_act(&caller.store, &plugin, &source, &action.name, &input).await;
             let said = input.chars().take(200).collect::<String>();
-            let _ = caller.store.log_access(&caller.info.agent_id, &caller.info.name, &name, &said, result.is_ok());
+            let sent = match &result {
+                Ok(text) | Err(text) => text.as_str(),
+            };
+            let _ = caller
+                .store
+                .log_access(&caller.info.agent_id, &caller.info.name, &name, &said, result.is_ok(), sent);
             self.hub.bump();
             return match result {
                 Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into()),
@@ -846,11 +851,17 @@ impl ServerHandler for SpriteMcp {
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
+        // Logged word for word as it leaves: the person can read back
+        // everything an assistant was ever given.
+        let sent = match &result {
+            Ok(value) => serde_json::to_string_pretty(value).unwrap_or_default(),
+            Err(text) => text.clone(),
+        };
         let _ = caller
             .store
-            .log_access(&caller.info.agent_id, &caller.info.name, &name, &detail(&name, &args), result.is_ok());
+            .log_access(&caller.info.agent_id, &caller.info.name, &name, &detail(&name, &args), result.is_ok(), &sent);
         match result {
-            Ok(value) => Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&value).unwrap_or_default())]).into()),
+            Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(sent)]).into()),
             Err(text) => fail(&text),
         }
     }

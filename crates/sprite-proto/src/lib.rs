@@ -325,8 +325,27 @@ pub struct AccessEntry {
     pub at: u64,
     pub agent: String,
     pub tool: String,
+    /// What was asked for.
     pub detail: String,
     pub ok: bool,
+    /// The entry's number; `GET /v1/access_log/{id}` gives everything that was sent.
+    #[serde(default)]
+    pub id: u64,
+    /// What the answer held, by title: the items, notes and workflows in it.
+    #[serde(default)]
+    pub gave: Vec<String>,
+    /// How much was sent to the assistant, in bytes.
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// One answer to an assistant, word for word as it left the box.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessSent {
+    #[serde(flatten)]
+    pub entry: AccessEntry,
+    /// The answer. Long answers are kept up to 200,000 characters.
+    pub sent: String,
 }
 
 // ---- leases: a phone unlocks the box without the person ----

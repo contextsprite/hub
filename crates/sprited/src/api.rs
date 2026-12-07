@@ -76,6 +76,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/notices", get(notices))
         .route("/v1/notices/{seq}", get(notice))
         .route("/v1/access_log", get(access_log))
+        .route("/v1/access_log/{id}", get(access_sent))
         .route("/v1/connect", get(connect_state).post(connect_open))
         .route("/v1/connect/{id}", post(connect_answer))
         .with_state(hub)
@@ -633,6 +634,15 @@ async fn notice(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Metho
 struct LogQuery {
     #[serde(default)]
     limit: Option<usize>,
+}
+
+/// One call of an assistant, with everything it was sent.
+async fn access_sent(State(hub): State<Arc<Hub>>, Path(id): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<AccessSent> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    store_for(&hub, &device)?
+        .access_sent(id)?
+        .map(Json)
+        .ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such entry"))
 }
 
 async fn access_log(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<AccessEntry>> {

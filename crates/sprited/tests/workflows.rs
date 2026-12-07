@@ -416,6 +416,23 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
     until("the changed run", async || phone.get::<WorkflowInfo>(&next).await, |w| w.runs == 1).await;
     assert_eq!(phone.get::<Vec<Notice>>("/v1/notices").await[0].title, "Gym time");
 
+    // Everything the assistant was sent is on record, word for word.
+    let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
+    let listing = log.iter().find(|e| e.tool == "workflows").expect("the listing is logged");
+    assert_eq!(listing.gave, ["At the gym"]);
+    let sent: AccessSent = phone.get(&format!("/v1/access_log/{}", listing.id)).await;
+    assert_eq!(serde_json::from_str::<Value>(&sent.sent).unwrap(), listed);
+    assert_eq!(listing.bytes as usize, sent.sent.len());
+    let refused = log.iter().find(|e| e.tool == "workflow_propose" && !e.ok).unwrap();
+    assert!(
+        phone
+            .get::<AccessSent>(&format!("/v1/access_log/{}", refused.id))
+            .await
+            .sent
+            .contains("no workflow with id")
+    );
+    assert_eq!(phone.send("GET", "/v1/access_log/999999", None).await.0, 404);
+
     // Declining is removing: a proposal the person removes is gone for the assistant too.
     let third = agent.call("workflow_propose", json!({ "workflow": gym("Third") })).await;
     assert_eq!(

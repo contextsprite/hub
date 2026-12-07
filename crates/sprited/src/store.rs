@@ -175,6 +175,14 @@ impl Store {
                  ALTER TABLE workflows ADD COLUMN replaces TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        // Stores made before the log kept what was sent.
+        if conn.prepare("SELECT sent FROM access_log LIMIT 0").is_err() {
+            conn.execute_batch(
+                "ALTER TABLE access_log ADD COLUMN gave TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE access_log ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE access_log ADD COLUMN sent TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         // Stores made before workflows were statecharts: those workflows
         // cannot be read any more, and their runs go with them.
         if conn.prepare("SELECT version FROM workflows LIMIT 0").is_err() {
@@ -1031,28 +1039,96 @@ impl Store {
         Ok(self.db().execute("UPDATE agents_info SET revoked = 1 WHERE agent_id = ?1", [agent_id])? > 0)
     }
 
-    pub fn log_access(&self, agent_id: &str, agent: &str, tool: &str, detail: &str, ok: bool) -> Result<()> {
-        self.db().execute(
-            "INSERT INTO access_log (at, agent_id, agent, tool, detail, ok) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![now() as i64, agent_id, agent, tool, detail, ok as i64],
+    /// Keep what an assistant asked for and, word for word, what it was
+    /// sent. It is kept inside the person's encrypted database, next to
+    /// the data it describes: the last 5000 calls.
+    pub fn log_access(&self, agent_id: &str, agent: &str, tool: &str, detail: &str, ok: bool, sent: &str) -> Result<()> {
+        let kept: String = sent.chars().take(200_000).collect();
+        let db = self.db();
+        db.execute(
+            "INSERT INTO access_log (at, agent_id, agent, tool, detail, ok, gave, bytes, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                now() as i64,
+                agent_id,
+                agent,
+                tool,
+                detail,
+                ok as i64,
+                serde_json::to_string(&gave(sent))?,
+                sent.len() as i64,
+                kept
+            ],
         )?;
+        db.execute("DELETE FROM access_log WHERE id <= ?1", [db.last_insert_rowid() - 5000])?;
         Ok(())
     }
 
     pub fn access_log(&self, limit: usize) -> Result<Vec<AccessEntry>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT at, agent, tool, detail, ok FROM access_log ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit as i64], |r| {
-            Ok(AccessEntry {
-                at: r.get::<_, i64>(0)? as u64,
-                agent: r.get(1)?,
-                tool: r.get(2)?,
-                detail: r.get(3)?,
-                ok: r.get::<_, i64>(4)? != 0,
-            })
-        })?;
+        let mut stmt = db.prepare("SELECT at, agent, tool, detail, ok, id, gave, bytes FROM access_log ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], access_entry)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// One call, with everything that was sent.
+    pub fn access_sent(&self, id: u64) -> Result<Option<sprite_proto::AccessSent>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT at, agent, tool, detail, ok, id, gave, bytes, sent FROM access_log WHERE id = ?1",
+                [id as i64],
+                |r| {
+                    Ok(sprite_proto::AccessSent {
+                        entry: access_entry(r)?,
+                        sent: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
+fn access_entry(r: &rusqlite::Row) -> rusqlite::Result<AccessEntry> {
+    Ok(AccessEntry {
+        at: r.get::<_, i64>(0)? as u64,
+        agent: r.get(1)?,
+        tool: r.get(2)?,
+        detail: r.get(3)?,
+        ok: r.get::<_, i64>(4)? != 0,
+        id: r.get::<_, i64>(5)? as u64,
+        gave: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        bytes: r.get::<_, i64>(7)? as u64,
+    })
+}
+
+/// What an answer to an assistant held, by title: every thing in it that
+/// has one, at most 30.
+fn gave(sent: &str) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Array(list) => list.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(map) => {
+                let word = |k: &str| map.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                if let Some(title) = word("title").or(word("name")).filter(|_| map.contains_key("id")) {
+                    let line = match word("type").or(word("kind")) {
+                        Some(kind) => format!("{kind}: {title}"),
+                        None => title.to_string(),
+                    };
+                    if out.len() < 30 && !out.contains(&line) {
+                        out.push(line);
+                    }
+                }
+                map.values().for_each(|x| walk(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(v) = serde_json::from_str(sent) {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 fn view_vv(view: &NoteView) -> Result<Vec<u8>> {
