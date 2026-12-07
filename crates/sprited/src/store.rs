@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS notices (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, by TEXT NOT NULL
 );
 
+-- What workflows show on the dashboard: one card a workflow.
+CREATE TABLE IF NOT EXISTS cards (workflow_id TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL, body TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS devices_info (device_id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents_info (
   agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, grants TEXT NOT NULL,
@@ -834,10 +837,61 @@ impl Store {
         let db = self.db();
         db.execute("DELETE FROM workflow_runs WHERE workflow_id = ?1", [id])?;
         db.execute("DELETE FROM workflow_versions WHERE id = ?1", [id])?;
+        db.execute("DELETE FROM cards WHERE workflow_id = ?1", [id])?;
         let n = db.execute("DELETE FROM workflows WHERE id = ?1", [id])?;
         drop(db);
         self.changed("workflow", id, "delete");
         Ok(n > 0)
+    }
+
+    /// Show a workflow's card, in place of the one it showed before.
+    pub fn card_put(&self, card: &sprite_proto::Card) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO cards (workflow_id, at, until, body) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (workflow_id) DO UPDATE SET at = ?2, until = ?3, body = ?4",
+            rusqlite::params![card.workflow_id, card.at as i64, card.until as i64, serde_json::to_string(card)?],
+        )?;
+        self.changed("card", &card.workflow_id, "update");
+        Ok(())
+    }
+
+    pub fn card_remove(&self, workflow_id: &str) -> Result<bool> {
+        let n = self.db().execute("DELETE FROM cards WHERE workflow_id = ?1", [workflow_id])?;
+        if n > 0 {
+            self.changed("card", workflow_id, "delete");
+        }
+        Ok(n > 0)
+    }
+
+    /// The cards to show now: those that need the person first, then the
+    /// newest. A card can be answered only while its run still waits.
+    pub fn cards(&self) -> Result<Vec<sprite_proto::Card>> {
+        let db = self.db();
+        let now = crate::now() as i64;
+        db.execute("DELETE FROM cards WHERE until > 0 AND until <= ?1", [now])?;
+        let mut stmt = db.prepare(
+            "SELECT c.body, EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = json_extract(c.body, '$.run') AND r.ended_at = 0),
+                    coalesce((SELECT enabled FROM workflows w WHERE w.id = c.workflow_id), 0)
+             FROM cards c ORDER BY c.at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (body, waits, on) = row?;
+            let Ok(mut card) = serde_json::from_str::<sprite_proto::Card>(&body) else {
+                continue;
+            };
+            // A workflow that was switched off shows nothing.
+            if !on {
+                continue;
+            }
+            if !waits {
+                card.choices.clear();
+            }
+            out.push(card);
+        }
+        out.sort_by_key(|c| !c.urgent);
+        Ok(out)
     }
 
     /// Every workflow, oldest first, with how many runs it had and has under way.

@@ -71,6 +71,20 @@ pub fn action_words(a: &Action) -> String {
         };
         return format!("tell you: “{}{more}”{choices}", text_words(t));
     }
+    if let Some(name) = &a.show {
+        let main = a.headline.as_ref().map(|h| format!(": “{}”", text_words(h))).unwrap_or_default();
+        let map = if a.map.is_some() { ", with a map" } else { "" };
+        let until = a.until.as_ref().map(|u| format!(", until {}", text_words(u))).unwrap_or_default();
+        let choices = if a.choices.is_empty() {
+            String::new()
+        } else {
+            format!(" · you can answer {}", a.choices.join(", "))
+        };
+        return format!("show “{}” on your dashboard{main}{map}{until}{choices}", text_words(name));
+    }
+    if a.hide {
+        return "take its card off your dashboard".into();
+    }
     if let Some(n) = &a.note {
         let laid = a.template.as_ref().map(|x| format!(", laid out as {}", var_words(x))).unwrap_or_default();
         return format!("keep a note “{}”{laid}", text_words(n));

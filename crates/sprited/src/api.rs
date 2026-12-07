@@ -75,6 +75,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/zone", put(zone))
         .route("/v1/notices", get(notices))
+        .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice))
         .route("/v1/access_log", get(access_log))
         .route("/v1/access_log/{id}", get(access_sent))
@@ -630,6 +631,12 @@ async fn run_reply(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
         hub.workflow_reply(&device.person_id, &store, &id, &reply.word)
             .map_err(|e| ApiErr::bad(e.to_string()))?,
     ))
+}
+
+/// What this person's workflows show on the dashboard now.
+async fn cards(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Card>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.cards()?))
 }
 
 /// The latest things the box told this person, newest first.

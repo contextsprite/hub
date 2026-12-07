@@ -219,7 +219,7 @@ fn node_lines(w: &Workflow, s: &State) -> (String, Vec<(String, String)>) {
         )
     };
     for a in &s.entry {
-        let kind = if a.tell.is_some() {
+        let kind = if a.tell.is_some() || a.show.is_some() || a.hide {
             "tell"
         } else if a.note.is_some() {
             "note"

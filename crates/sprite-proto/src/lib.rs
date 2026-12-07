@@ -984,6 +984,60 @@ pub struct Notice {
     pub choices: Vec<String>,
 }
 
+/// A place marked on a card's map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardMark {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub label: String,
+    /// What it is, such as `accident` or `slow`; empty for a plain place.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// The map on a card: a route's line, encoded, and marks along it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardMap {
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub precision: u32,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub marks: Vec<CardMark>,
+}
+
+/// What a workflow shows on the person's dashboard. A workflow has one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub workflow_id: String,
+    /// What the card is, such as "Leave on time".
+    pub name: String,
+    #[serde(default)]
+    pub headline: String,
+    #[serde(default)]
+    pub text: String,
+    /// About something that needs the person now.
+    #[serde(default)]
+    pub urgent: bool,
+    /// When it was last shown, and when it goes away (0: when replaced).
+    pub at: u64,
+    #[serde(default)]
+    pub until: u64,
+    /// The run that showed it, and the words the person can answer with
+    /// while that run waits.
+    #[serde(default)]
+    pub run: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub map: Option<CardMap>,
+}
+
 #[cfg(test)]
 mod room_tests {
     use super::Room;

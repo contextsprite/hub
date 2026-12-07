@@ -170,7 +170,28 @@ pub struct State {
     pub final_: bool,
 }
 
-/// One thing done. Exactly one of `tell`, `note`, `set`, `snooze`, `call`, `read`.
+/// A map on a card: the line of a route, and marks along it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapSpec {
+    /// The route's line, encoded, usually a variable such as `{route.line}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// How finely the line is encoded; 7 if left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
+    /// What to call the line's two ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Variables that hold places to mark: `name` for one with `name.lat`
+    /// and `name.lon`, or a list `name.0.lat`, `name.1.lat` and so on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
+}
+
+/// One thing done. Exactly one of `tell`, `note`, `show`, `hide`, `set`, `snooze`, `call`, `read`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -203,9 +224,30 @@ pub struct Action {
     /// Read these connections now; each is kept under its own name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Vec<String>>,
-    /// With `tell` or `note`: the text is this template, filled in.
+    /// With `tell`, `note` or `show`: the text is this template, filled in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Show a card on the person's dashboard, under this name. A workflow
+    /// has one card: showing again replaces it. Takes `text` or
+    /// `template`, and `choices`, as `tell` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show: Option<String>,
+    /// With `show`: the card's main line, such as "Leave in 13 minutes".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<String>,
+    /// With `show`: a map on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<MapSpec>,
+    /// With `show`: when the card goes away by itself; a length of time
+    /// from now, or a moment. Without it the card stays until replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// With `show`: the card is about something that needs the person now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
+    /// Take this workflow's card off the dashboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -894,13 +936,18 @@ impl Workflow {
             a.snooze.is_some(),
             a.call.is_some(),
             a.read.is_some(),
+            a.show.is_some(),
+            a.hide,
         ]
         .iter()
         .filter(|x| **x)
         .count();
         if ways != 1 {
-            out.push(format!("{at}: an action is exactly one of tell, note, set, snooze, call and read"));
+            out.push(format!("{at}: an action is exactly one of tell, note, show, hide, set, snooze, call and read"));
             return;
+        }
+        if a.show.is_none() && (a.headline.is_some() || a.map.is_some() || a.until.is_some() || a.urgent) {
+            out.push(format!("{at}: headline, map, until and urgent go with show"));
         }
         for name in a.read.iter().flatten() {
             if !self.connections.contains_key(name) {
@@ -908,8 +955,8 @@ impl Workflow {
             }
         }
         if let Some(t) = &a.template {
-            if a.tell.is_none() && a.note.is_none() {
-                out.push(format!("{at}: a template goes with tell or note"));
+            if a.tell.is_none() && a.note.is_none() && a.show.is_none() {
+                out.push(format!("{at}: a template goes with tell, note or show"));
             }
             if a.text.is_some() {
                 out.push(format!("{at}: give text or a template, not both"));
@@ -923,8 +970,8 @@ impl Workflow {
                 out.push(format!("{at}: the choice \"{c}\" is not a reply event of this workflow"));
             }
         }
-        if a.tell.is_none() && !a.choices.is_empty() {
-            out.push(format!("{at}: choices go with tell"));
+        if a.tell.is_none() && a.show.is_none() && !a.choices.is_empty() {
+            out.push(format!("{at}: choices go with tell or show"));
         }
         if a.note.is_some() && a.text.is_none() && a.template.is_none() {
             out.push(format!("{at}: a note needs its text"));

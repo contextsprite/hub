@@ -458,6 +458,18 @@ impl<'a> Engine<'a> {
                     run.choices = a.choices.clone();
                     return Ok(format!("Told you: {title}"));
                 }
+                if let Some(name) = &a.show {
+                    let card = self.card(run, a, name, laid.clone());
+                    self.store.card_put(&card)?;
+                    if !a.choices.is_empty() {
+                        run.choices = a.choices.clone();
+                    }
+                    return Ok(format!("Showed “{}” on your dashboard.", card.name));
+                }
+                if a.hide {
+                    self.store.card_remove(&run.workflow_id)?;
+                    return Ok("Took its card off your dashboard.".into());
+                }
                 if let Some(note) = &a.note {
                     let title = fill(note, &run.vars, "?");
                     let text = laid.clone().unwrap_or_else(|| fill(a.text.as_deref().unwrap_or(""), &run.vars, "?"));
@@ -496,6 +508,58 @@ impl<'a> Engine<'a> {
             }
         }
         true
+    }
+
+    /// The card an action shows, with the run's variables filled in.
+    fn card(&self, run: &WfRun, a: &Action, name: &str, laid: Option<String>) -> sprite_proto::Card {
+        let text_of = |name: &str| run.vars.get(name).map(show).filter(|v| !v.is_empty());
+        let number_of = |name: &str| text_of(name).and_then(|v| v.parse::<f64>().ok());
+        let map = a.map.as_ref().map(|spec| {
+            let filled = |t: &Option<String>| t.as_deref().map(|t| fill(t, &run.vars, "")).unwrap_or_default();
+            let mut marks = Vec::new();
+            for prefix in &spec.marks {
+                // One place, or a list of them.
+                let places = std::iter::once(prefix.clone()).chain((0..20).map(|i| format!("{prefix}.{i}")));
+                for place in places {
+                    let (Some(lat), Some(lon)) = (number_of(&format!("{place}.lat")), number_of(&format!("{place}.lon"))) else {
+                        continue;
+                    };
+                    let label = ["label", "where", "name", "kind"]
+                        .iter()
+                        .find_map(|f| text_of(&format!("{place}.{f}")))
+                        .unwrap_or_default();
+                    marks.push(sprite_proto::CardMark {
+                        lat,
+                        lon,
+                        label,
+                        kind: text_of(&format!("{place}.kind")).unwrap_or_default(),
+                    });
+                }
+            }
+            sprite_proto::CardMap {
+                line: filled(&spec.line),
+                precision: filled(&spec.precision).parse().unwrap_or(7),
+                from: filled(&spec.from),
+                to: filled(&spec.to),
+                marks,
+            }
+        });
+        let until = a.until.as_deref().map(|t| fill(t, &run.vars, "")).map_or(0, |t| match seconds(&t) {
+            Ok(span) => self.now + span,
+            Err(_) => parse_moment(&t, &self.moment()).map_or(0, |m| m.timestamp().max(1) as u64),
+        });
+        sprite_proto::Card {
+            workflow_id: run.workflow_id.clone(),
+            name: fill(name, &run.vars, "?"),
+            headline: a.headline.as_deref().map(|h| fill(h, &run.vars, "?")).unwrap_or_default(),
+            text: laid.or(a.text.as_deref().map(|t| fill(t, &run.vars, "?"))).unwrap_or_default(),
+            urgent: a.urgent,
+            at: self.now,
+            until,
+            run: run.id.clone(),
+            choices: a.choices.clone(),
+            map,
+        }
     }
 
     /// Enter `target` and every state after it, until one waits or the
