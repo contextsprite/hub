@@ -17,11 +17,11 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
     let note = sprite_notes::Note::from_markdown(7, "device:smoke", "", "Written into a container").unwrap();
     phone.sync("n_smoke", &note, "").await;
 
-    // The image carries the mail connector, and it runs in there: with a
+    // The image carries the pinned plugins, and mail runs in there: with a
     // read-only root, no capabilities and no shell, the component compiles,
     // starts, and reports in words that its server cannot be reached.
     let connectors: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert_eq!(connectors.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mail"]);
+    assert_eq!(connectors.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["calendar", "mail", "weather"]);
     let settings = serde_json::json!({ "user": "smoke@example.org", "password": "none", "imap_host": "127.0.0.1", "imap_port": "1", "smtp_host": "127.0.0.1", "smtp_port": "1" });
     let source: SourceInfo = phone
         .post("/v1/sources", serde_json::json!({ "connector": "mail", "settings": settings }))
