@@ -388,6 +388,25 @@ impl Workflow {
         out
     }
 
+    /// The tools of plugins the workflow uses, each once.
+    pub fn tools(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in self.states.values() {
+            let lists = [&s.entry]
+                .into_iter()
+                .chain(s.on.iter().map(|t| &t.do_))
+                .chain(s.after.iter().map(|t| &t.do_))
+                .chain(s.checks.iter().map(|c| &c.do_));
+            let called = lists.flat_map(|l| l.iter()).filter_map(|a| a.call.clone());
+            for tool in called.chain(s.poll.iter().map(|p| p.tool.clone())) {
+                if !out.contains(&tool) {
+                    out.push(tool);
+                }
+            }
+        }
+        out
+    }
+
     /// Put an approval gate in front of every state that changes
     /// something outside the box and is not already behind one.
     pub fn add_gates(&mut self, catalog: &dyn Catalog) {

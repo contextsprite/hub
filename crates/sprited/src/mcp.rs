@@ -194,7 +194,8 @@ fn tools() -> Vec<Tool> {
              `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables. \
              `capture` sets variables when a run starts: {field} of the starting item, {field, pattern} for what a pattern finds in it (its first group), or {from: variable, add: length} for a moment (`started` is always there; lengths are 30m, 24h, 3d, 2w, 6mo, 1y, with - to go back). Each may have a `default`. \
              `states` maps a name to a state. A state may have `entry` (actions done on entering) and these exits: `on` [{event, where?, if?, capture?, do?, target?}] (without target the run stays and only `do` happens), `after` [{delay, do?, target?, repeat?}] for timers that fire if the run is still there (delay is a length, a moment, or {before: variable, by: length}; repeat is {every, times?, for?, factor?, max?}), `checks` [{if, do?, target}] taken as soon as a condition on the variables and the clock holds, `stale` {after, target} to give up, or `always` [{if?, target}] to branch at once (the last has no if). A state with `ask` {question, yes, no, no_answer, within?} waits for the person's yes or no. A state with `final`: true ends the run. A state cannot lead to itself; use the snooze action to put its timers off. \
-             Actions: {tell, text?, choices?} tells the person on their phone (choices are reply words of this workflow, shown as buttons), {note, text} writes a note, {set: {name: value}} sets variables, {snooze: length}. In texts and condition values, {name} stands for a variable. \
+             Actions: {tell, text?, choices?} tells the person on their phone (choices are reply words of this workflow, shown as buttons), {note, text} writes a note, {set: {name: value}} sets variables, {snooze: length}, {call: tool, args?, save?} uses a tool of one of the person's plugins. In texts and condition values, {name} stands for a variable. \
+             Tools: `schema` lists them under tools_from_sources; a tool listed as plugin_name is written plugin.name here. `args` is what the tool takes, and its texts may hold {name}. With `save`: w, the answer is kept as variables w.field, w.field.field and w.list.0.field (w.error if it failed); call the tool yourself first to see its fields. A tool that changes something, such as sending mail, goes in the `entry` of a state of its own, and the box asks the person's yes before each time. A state with `poll` {tool, args?, every?, save} asks a tool that only reads again and again (no more often than every 5m; default 15m) while the run is there: give it `checks` on what it saves and a `stale`. \
              A condition is {field, op, value}, or {all: [...]}, {any: [...]}, {not: ...}; ops are eq, ne, contains, not_contains, starts, ends, matches, gt, gte, lt, lte, between, in, not_in, exists, before, after, within. Text is compared without regard to case; values may be \"{amount} + 2\" or \"{due} - 3d\". \
              Before proposing, look at a few real items with `search` and `get` so the conditions use fields and values that exist. If the workflow has mistakes the answer lists them all: fix them and propose again. The answer puts the workflow in words and says which recent items would have started it; if that is not what the person meant, propose a corrected one with `replaces`. To change a workflow, propose the whole new one with `replaces` set to the old one's id.",
             json!({
@@ -587,6 +588,18 @@ impl SpriteMcp {
                 .any(|p| p.writes.iter().any(|k| k == kind) && sources.iter().any(|s| s.connector == p.id));
             if !connected {
                 return Err(format!("no source of this person brings in `{kind}`, so nothing would ever start this"));
+            }
+        }
+        // It may build only on the plugins shared with it, and only on ones that are set up.
+        for name in w.tools() {
+            let Some((plugin, _)) = crate::workflows::tool_of(&self.hub, &name) else {
+                continue;
+            };
+            if !caller.can_plugin(&plugin, false) {
+                return Err(format!("there is no tool `{name}` here that you may use; `schema` lists what there is"));
+            }
+            if !sources.iter().any(|s| s.connector == plugin.id && !s.paused) {
+                return Err(format!("{} is not set up or is switched off, so `{name}` would never answer", plugin.name));
             }
         }
         // A note written from an item is a copy of it the agent could read.

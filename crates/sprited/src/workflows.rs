@@ -33,8 +33,15 @@ const FRESH_SECS: u64 = 3600;
 const MAX_STEPS: usize = 40;
 const MAX_WORKFLOWS: usize = 100;
 
+/// A run that calls this many tools without waiting for anything has a loop in it.
+const MAX_CALLS: u32 = 20;
+/// A tool that has not answered after this long never will: the box
+/// stops a connector at two minutes, or was restarted meanwhile.
+const CALL_SECS: u64 = 180;
+
 /// What the engine keeps for a run beside what the person sees of it.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Data {
     /// When the run entered its state.
     entered: u64,
@@ -45,6 +52,69 @@ struct Data {
     truth: HashMap<String, bool>,
     /// The item that started the run: it cannot also move it.
     item_id: String,
+    /// The tool of a plugin the run is waiting on. Nothing else moves
+    /// the run until it answers.
+    calling: Option<Calling>,
+    /// When a state that polls asks its tool next.
+    poll_at: u64,
+    /// Tools called since the run last waited for anything.
+    calls: u32,
+}
+
+/// A tool being asked, and how the run carries on with its answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Calling {
+    tool: String,
+    /// What the tool is given, as JSON.
+    input: String,
+    /// The name its answer is kept under; empty to keep nothing.
+    save: String,
+    /// The actions that come after it in the same list.
+    rest: Vec<Action>,
+    then: Then,
+    /// When the box began asking; 0 until it has.
+    started: u64,
+}
+
+/// Where a run was when it stopped to call a tool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+enum Then {
+    /// In the entry actions of its state.
+    #[default]
+    Entry,
+    /// In the actions of an exit, on the way to this state or staying.
+    Go(Option<String>),
+    /// In a state that polls: this was the poll.
+    Poll,
+}
+
+/// A tool to ask for a run, once the pass that found it is over.
+pub(crate) struct Call {
+    run: String,
+    tool: String,
+    input: String,
+}
+
+/// A plugin's tool by the name a workflow calls it: `plugin.tool`.
+pub(crate) fn tool_of(hub: &Hub, name: &str) -> Option<(sprite_proto::ConnectorInfo, sprite_proto::ActionInfo)> {
+    hub.connectors.list().into_iter().find_map(|p| {
+        let action = p.actions.iter().find(|a| name == format!("{}.{}", p.id, a.name))?.clone();
+        Some((p, action))
+    })
+}
+
+/// Keep a tool's answer as variables `name.field`: an object's fields by
+/// name, a list's by number, down to the values.
+fn keep(vars: &mut Fields, name: &str, value: &Value) {
+    match value {
+        Value::Object(map) if !map.is_empty() => map.iter().for_each(|(k, v)| keep(vars, &format!("{name}.{k}"), v)),
+        Value::Array(list) if !list.is_empty() => list.iter().take(20).enumerate().for_each(|(i, v)| keep(vars, &format!("{name}.{i}"), v)),
+        other => {
+            if vars.len() < 400 {
+                vars.insert(name.to_string(), other.clone());
+            }
+        }
+    }
 }
 
 /// An `after` of the run's state.
@@ -66,8 +136,10 @@ impl Catalog for BoxCatalog<'_> {
         // Any field may be named: sources do not declare theirs yet.
         self.0.connectors.list().iter().any(|p| p.writes.iter().any(|k| k == kind)).then(Vec::new)
     }
-    fn tool(&self, _: &str) -> Option<bool> {
-        None
+    fn tool(&self, name: &str) -> Option<bool> {
+        // A tool that needs the person's approval changes things; one that
+        // never does only reads.
+        tool_of(self.0, name).map(|(_, action)| action.approval != "never")
     }
 }
 
@@ -131,6 +203,8 @@ struct Engine<'a> {
     /// When the clock next starts something; 0 if nothing is set to.
     wake: u64,
     defs: HashMap<(String, u32), Option<Arc<Workflow>>>,
+    /// Tools to ask once this pass is over.
+    calls: Vec<Call>,
 }
 
 impl<'a> Engine<'a> {
@@ -143,6 +217,7 @@ impl<'a> Engine<'a> {
             notices: Vec::new(),
             changed: false,
             defs: HashMap::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -183,7 +258,12 @@ impl<'a> Engine<'a> {
 
     /// When the run next wants looking at, for the person to see.
     fn wake(&self, run: &mut WfRun, data: &Data) {
-        let times = data.timers.iter().filter(|t| !t.done).map(|t| t.at).chain([data.stale_at, data.ask_until]);
+        let times = data
+            .timers
+            .iter()
+            .filter(|t| !t.done)
+            .map(|t| t.at)
+            .chain([data.stale_at, data.ask_until, data.poll_at]);
         run.wake_at = times.filter(|t| *t > 0).min().unwrap_or(0);
     }
 
@@ -218,9 +298,81 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Do a list of actions for a run.
-    fn act(&mut self, run: &mut WfRun, data: &mut Data, actions: &[Action]) {
-        for a in actions {
+    /// Stop the run to ask a tool of a plugin. The answer comes back
+    /// through [`Engine::called`], which carries on from `then`.
+    fn call(&mut self, run: &mut WfRun, data: &mut Data, tool: &str, args: Option<&Fields>, save: &str, rest: &[Action], then: Then) {
+        let filled = |v: &Value| match v {
+            Value::String(s) => Value::String(fill(s, &run.vars, "")),
+            other => other.clone(),
+        };
+        let input: Fields = args.map(|a| a.iter().map(|(k, v)| (k.clone(), filled(v))).collect()).unwrap_or_default();
+        data.calling = Some(Calling {
+            tool: tool.to_string(),
+            input: Value::Object(input).to_string(),
+            save: save.to_string(),
+            rest: rest.to_vec(),
+            then,
+            started: 0,
+        });
+        run.wake_at = 0;
+    }
+
+    /// A tool answered, or could not: keep what it said and carry on
+    /// from where the run stopped for it.
+    fn called(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, result: std::result::Result<String, String>) {
+        let Some(c) = data.calling.take() else { return };
+        let name = c.tool.replace(['.', '_'], " ");
+        if !c.save.is_empty() {
+            let old = format!("{}.", c.save);
+            run.vars.retain(|k, _| *k != c.save && !k.starts_with(&old));
+        }
+        match result {
+            Ok(text) => {
+                if !c.save.is_empty() {
+                    let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+                    keep(&mut run.vars, &c.save, &value);
+                }
+                step(run, &format!("Used {name}."));
+            }
+            Err(e) => {
+                if !c.save.is_empty() {
+                    run.vars.insert(format!("{}.error", c.save), Value::String(e.clone()));
+                }
+                step(run, &format!("Could not use {name}: {e}"));
+            }
+        }
+        data.calls += 1;
+        if data.calls > MAX_CALLS {
+            end(run, "failed", "It kept calling tools without waiting for anything.");
+            return;
+        }
+        if !self.act(run, data, &c.rest, c.then.clone()) {
+            return;
+        }
+        match c.then {
+            Then::Entry => {
+                if let Some(next) = self.entered(w, run, data) {
+                    self.enter(w, run, data, &next);
+                }
+            }
+            Then::Go(Some(target)) => self.enter(w, run, data, &target),
+            Then::Go(None) => self.settle(w, run, data),
+            Then::Poll => {
+                let every = w.states.get(&run.state).and_then(|s| s.poll.as_ref()).and_then(|p| p.every.as_deref());
+                data.poll_at = self.now + seconds(every.unwrap_or("15m")).unwrap_or(900).max(300);
+                self.settle(w, run, data);
+            }
+        }
+    }
+
+    /// Do a list of actions for a run. False if the run stopped part of
+    /// the way to call a tool: it carries on from `then` when that answers.
+    fn act(&mut self, run: &mut WfRun, data: &mut Data, actions: &[Action], then: Then) -> bool {
+        for (i, a) in actions.iter().enumerate() {
+            if let Some(tool) = &a.call {
+                self.call(run, data, tool, a.args.as_ref(), a.save.as_deref().unwrap_or(""), &actions[i + 1..], then);
+                return false;
+            }
             let by = format!("workflow:{}", run.workflow_id);
             let result: Result<String> = (|| {
                 if let Some(tell) = &a.tell {
@@ -260,13 +412,14 @@ impl<'a> Engine<'a> {
                     }
                     return Ok(format!("Put the reminders off by {}.", sprite_flow::time::span_words(snooze)));
                 }
-                bail!("the box cannot call tools of plugins from a workflow yet")
+                bail!("it is not something the box knows how to do")
             })();
             match result {
                 Ok(text) => step(run, &text),
                 Err(e) => step(run, &format!("Could not {}: {e}", words::action_short(a).unwrap_or_else(|| "do a step".into()))),
             }
         }
+        true
     }
 
     /// Enter `target` and every state after it, until one waits or the
@@ -285,63 +438,81 @@ impl<'a> Engine<'a> {
             *data = Data {
                 entered: self.now,
                 item_id: std::mem::take(&mut data.item_id),
+                calls: data.calls,
                 ..Default::default()
             };
-            self.act(run, data, &state.entry);
-            if state.final_ {
-                end(run, "done", "Done.");
+            if !self.act(run, data, &state.entry, Then::Entry) {
                 return;
             }
-            if let Some(branch) = state
-                .always
-                .iter()
-                .find(|b| b.if_.as_ref().is_none_or(|c| c.holds(&self.seen(run), &run.vars, &self.moment())))
-            {
-                if let Some(c) = &branch.if_ {
-                    step(run, &format!("{}.", words::cap(&c.words())));
-                }
-                next = Some(branch.target.clone());
-                continue;
-            }
-            if let Some(think) = &state.think {
-                step(run, "There is no model on this box to ask.");
-                next = Some(think.unclear.clone());
-                continue;
-            }
-            if let Some(ask) = &state.ask {
-                let question = fill(&ask.question, &run.vars, "?");
-                let choices = vec!["yes".to_string(), "no".to_string()];
-                let by = format!("workflow:{}", run.workflow_id);
-                match self.store.notice_ask(&question, "", &by, &run.id, &choices) {
-                    Ok(seq) => self.notices.push(seq),
-                    Err(e) => step(run, &format!("Could not ask you: {e}")),
-                }
-                let within = seconds(ask.within.as_deref().unwrap_or(ASK_WITHIN)).unwrap_or(1800);
-                data.ask_until = self.now + within;
-                run.question = question.clone();
-                run.choices = choices;
-                step(run, &format!("Asked you: {question}"));
-                self.wake(run, data);
-                return;
-            }
-            self.arm(w, run, data, true);
-            if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
-                step(run, &format!("{}.", words::cap(&check.if_.words())));
-                self.act(run, data, &check.do_);
-                next = Some(check.target.clone());
-                continue;
-            }
-            self.wake(run, data);
-            return;
+            next = self.entered(w, run, data);
         }
-        end(run, "failed", "It went round in a circle without waiting for anything.");
+        if next.is_some() {
+            end(run, "failed", "It went round in a circle without waiting for anything.");
+        }
+    }
+
+    /// What follows a state's entry actions. The next state, or None
+    /// when the run waits here, has ended, or stopped to call a tool.
+    fn entered(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data) -> Option<String> {
+        let state = w.states.get(&run.state)?;
+        if state.final_ {
+            end(run, "done", "Done.");
+            return None;
+        }
+        if let Some(branch) = state
+            .always
+            .iter()
+            .find(|b| b.if_.as_ref().is_none_or(|c| c.holds(&self.seen(run), &run.vars, &self.moment())))
+        {
+            if let Some(c) = &branch.if_ {
+                step(run, &format!("{}.", words::cap(&c.words())));
+            }
+            return Some(branch.target.clone());
+        }
+        if let Some(think) = &state.think {
+            step(run, "There is no model on this box to ask.");
+            return Some(think.unclear.clone());
+        }
+        if let Some(ask) = &state.ask {
+            let question = fill(&ask.question, &run.vars, "?");
+            let choices = vec!["yes".to_string(), "no".to_string()];
+            let by = format!("workflow:{}", run.workflow_id);
+            match self.store.notice_ask(&question, "", &by, &run.id, &choices) {
+                Ok(seq) => self.notices.push(seq),
+                Err(e) => step(run, &format!("Could not ask you: {e}")),
+            }
+            let within = seconds(ask.within.as_deref().unwrap_or(ASK_WITHIN)).unwrap_or(1800);
+            data.ask_until = self.now + within;
+            run.question = question.clone();
+            run.choices = choices;
+            step(run, &format!("Asked you: {question}"));
+            self.wake(run, data);
+            return None;
+        }
+        self.arm(w, run, data, true);
+        if let Some(poll) = &state.poll {
+            // The first look is at once; its checks follow the answer.
+            self.call(run, data, &poll.tool, poll.args.as_ref(), &poll.save, &[], Then::Poll);
+            return None;
+        }
+        if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
+            step(run, &format!("{}.", words::cap(&check.if_.words())));
+            if !self.act(run, data, &check.do_, Then::Go(Some(check.target.clone()))) {
+                return None;
+            }
+            return Some(check.target.clone());
+        }
+        self.wake(run, data);
+        None
     }
 
     /// Take an exit: say why, do what is done on the way, and go where
     /// it leads, or stay.
     fn go(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, why: &str, actions: &[Action], target: Option<&str>) {
         step(run, why);
-        self.act(run, data, actions);
+        if !self.act(run, data, actions, Then::Go(target.map(str::to_string))) {
+            return;
+        }
         match target {
             Some(target) => self.enter(w, run, data, target),
             None => self.settle(w, run, data),
@@ -374,9 +545,10 @@ impl<'a> Engine<'a> {
     /// Offer a new item to a run. True if the run took it.
     #[allow(clippy::too_many_arguments)]
     fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, id: &str, kind: &str, title: &str, fields: &Fields) -> bool {
-        if data.item_id == id {
+        if data.item_id == id || data.calling.is_some() {
             return false;
         }
+        data.calls = 0;
         let Some(state) = w.states.get(&run.state) else { return false };
         let seen = self.seen(run);
         let hit = state.on.iter().find(|t| {
@@ -401,6 +573,14 @@ impl<'a> Engine<'a> {
             end(run, "failed", "Its state is not in the workflow any more.");
             return true;
         };
+        if let Some(calling) = &data.calling {
+            if calling.started > 0 && calling.started + CALL_SECS <= self.now {
+                self.called(w, run, data, Err("no answer came".into()));
+                return true;
+            }
+            return false;
+        }
+        data.calls = 0;
         if let Some(ask) = &state.ask {
             if data.ask_until > 0 && data.ask_until <= self.now {
                 self.go(w, run, data, "You did not answer in time.", &[], Some(&ask.no_answer));
@@ -442,7 +622,7 @@ impl<'a> Engine<'a> {
             }
             let why = format!("Still here {}.", words::delay_words(&after.delay));
             self.go(w, run, data, &why, &after.do_, after.target.as_deref());
-            if after.target.is_some() || run.ended_at > 0 {
+            if after.target.is_some() || run.ended_at > 0 || data.calling.is_some() {
                 return true;
             }
         }
@@ -456,7 +636,7 @@ impl<'a> Engine<'a> {
             let before = data.truth.insert(t.event.clone(), holds).unwrap_or(false);
             if holds && !before && t.if_.as_ref().is_none_or(|c| c.holds(&self.seen(run), &run.vars, &self.moment())) {
                 self.go(w, run, data, &format!("{}.", words::cap(&cond.words())), &t.do_, t.target.as_deref());
-                if t.target.is_some() || run.ended_at > 0 {
+                if t.target.is_some() || run.ended_at > 0 || data.calling.is_some() {
                     return true;
                 }
                 happened = true;
@@ -470,6 +650,11 @@ impl<'a> Engine<'a> {
             self.go(w, run, data, "Nothing happened for too long; giving up here.", &[], Some(&stale.target));
             return true;
         }
+        if let (Some(poll), true) = (&state.poll, data.poll_at > 0 && data.poll_at <= self.now) {
+            data.poll_at = 0;
+            self.call(run, data, &poll.tool, poll.args.as_ref(), &poll.save, &[], Then::Poll);
+            return true;
+        }
         if happened {
             self.wake(run, data);
         }
@@ -479,6 +664,10 @@ impl<'a> Engine<'a> {
     /// The person's answer to a run.
     fn reply(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, word: &str) -> Result<()> {
         let state = w.states.get(&run.state).ok_or_else(|| anyhow!("this run is not waiting for an answer"))?;
+        if data.calling.is_some() {
+            bail!("this run is busy for a moment; answer again shortly");
+        }
+        data.calls = 0;
         if let Some(ask) = &state.ask {
             let target = match word {
                 "yes" => &ask.yes,
@@ -663,6 +852,21 @@ impl<'a> Engine<'a> {
                 self.save(&run, &data)?;
             }
         }
+
+        // Tools the runs stopped for and nobody has asked yet.
+        for (run, data) in self.store.runs_active()? {
+            let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+            let Some(calling) = data.calling.as_mut().filter(|c| c.started == 0) else {
+                continue;
+            };
+            calling.started = self.now;
+            self.calls.push(Call {
+                run: run.id.clone(),
+                tool: calling.tool.clone(),
+                input: calling.input.clone(),
+            });
+            self.store.run_save(&run, &serde_json::to_string(&data)?)?;
+        }
         Ok(())
     }
 }
@@ -835,6 +1039,40 @@ impl Hub {
         Ok(removed)
     }
 
+    /// Ask a plugin's tool for a run and give the run its answer.
+    async fn workflow_call(self: Arc<Self>, person_id: String, store: Arc<Store>, call: Call) {
+        let result = match tool_of(&self, &call.tool) {
+            None => Err("no plugin on this box has that tool any more".to_string()),
+            Some((plugin, action)) => match store.sources().unwrap_or_default().into_iter().find(|s| s.connector == plugin.id && !s.paused) {
+                None => Err(format!("{} is not set up, or is paused", plugin.name)),
+                Some(source) => self.source_act(&store, &plugin, &source, &action.name, &call.input).await,
+            },
+        };
+        let (hub, run) = (self.clone(), call.run.clone());
+        let done = tokio::task::spawn_blocking(move || hub.workflow_called(&person_id, &store, &run, result)).await;
+        if let Ok(Err(e)) = done {
+            eprintln!("sprited: a workflow's tool answered, and its run could not carry on: {e:#}");
+        }
+    }
+
+    /// A tool a run stopped for has answered.
+    fn workflow_called(&self, person_id: &str, store: &Store, run_id: &str, result: std::result::Result<String, String>) -> Result<()> {
+        let Some((mut run, data)) = store.run(run_id)? else { return Ok(()) };
+        if run.ended_at > 0 {
+            return Ok(());
+        }
+        let mut engine = Engine::new(store);
+        let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
+        let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+        engine.called(&w, &mut run, &mut data, result);
+        engine.save(&run, &data)?;
+        let mut news = self.news.lock().unwrap();
+        news.extend(engine.notices.iter().map(|seq| (person_id.to_string(), *seq)));
+        drop(news);
+        self.bump();
+        Ok(())
+    }
+
     /// The person answers a run: yes or no to a question, or one of the
     /// words a message offered.
     pub fn workflow_reply(&self, person_id: &str, store: &Store, run_id: &str, word: &str) -> Result<WfRun> {
@@ -869,6 +1107,9 @@ pub fn spawn(hub: Arc<Hub>) {
                     eprintln!("sprited: a pass over workflows failed: {e:#}");
                 }
                 let (notices, changed) = (std::mem::take(&mut engine.notices), engine.changed);
+                for call in std::mem::take(&mut engine.calls) {
+                    tokio::spawn(hub.clone().workflow_call(person_id.clone(), store.clone(), call));
+                }
                 if engine.wake > 0 {
                     wake = wake.min(engine.wake);
                 }
