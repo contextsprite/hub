@@ -92,7 +92,62 @@ impl Hub {
             return Ok(None);
         };
         info.recent = store.runs_of(id, 20)?;
+        // What lately would have started it: the person's check on a
+        // workflow someone else wrote, before they switch it on.
+        if let Some(input) = info.def.state(&info.def.start).and_then(|s| s.waits.as_ref()) {
+            for hit in store.items_search("", std::slice::from_ref(&input.kind), 0, 0, 200)? {
+                let Some((kind, title, _, _, payload)) = store.item(&hit.id)? else { continue };
+                info.looked_at += 1;
+                if passes(input, &context_of(&kind, &title, &payload)) {
+                    info.would_start_count += 1;
+                    if info.would_start.len() < 5 {
+                        info.would_start.push(title);
+                    }
+                }
+            }
+        }
         Ok(Some(info))
+    }
+
+    /// Tell a person something: keep it as a notice and announce it on
+    /// their phones.
+    pub fn tell(&self, person_id: &str, store: &Store, title: &str, text: &str, by: &str) -> Result<u64> {
+        let seq = store.notice_add(title, text, by)?;
+        self.news.lock().unwrap().push((person_id.to_string(), seq));
+        self.bump();
+        Ok(seq)
+    }
+
+    /// An assistant wrote a workflow. It is kept switched off until the
+    /// person reads it in the app and says yes; with `replaces`, it then
+    /// takes that workflow's place.
+    pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &WorkflowDef, by: &str, replaces: &str) -> Result<WorkflowInfo> {
+        def.check().map_err(|e| anyhow!(e))?;
+        let all = store.workflows()?;
+        if all.len() >= MAX_WORKFLOWS || all.iter().filter(|w| w.waiting).count() >= 10 {
+            bail!("too many workflows are waiting for the person already; ask them to look at those first");
+        }
+        if !replaces.is_empty() && !all.iter().any(|w| w.id == replaces && !w.waiting) {
+            bail!("there is no workflow {replaces} to replace");
+        }
+        if store.meta("workflow_seq")?.is_none() {
+            store.set_meta("workflow_seq", &store.last_seq()?.to_string())?;
+        }
+        let id = new_id("wf");
+        store.workflow_propose(&id, def, by, replaces)?;
+        let what = if replaces.is_empty() {
+            "wrote a workflow for you"
+        } else {
+            "wants to change a workflow"
+        };
+        self.tell(
+            person_id,
+            store,
+            &format!("{by} {what}"),
+            &format!("\"{}\" does nothing until you read it and switch it on, under Workflows.", def.name),
+            &format!("agent:{by}"),
+        )?;
+        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
     }
 
     pub fn workflow_add(&self, store: &Store, def: &WorkflowDef) -> Result<WorkflowInfo> {
@@ -113,8 +168,12 @@ impl Hub {
     /// Switch a workflow on or off, or rewrite it. Either way the runs it
     /// has under way stop: they were started under the old terms.
     pub fn workflow_change(&self, store: &Store, id: &str, change: &WorkflowChange) -> Result<Option<WorkflowInfo>> {
-        if !store.workflows()?.iter().any(|w| w.id == id) {
+        let Some(before) = store.workflows()?.into_iter().find(|w| w.id == id) else {
             return Ok(None);
+        };
+        // Saying yes to a workflow written to take another's place.
+        if before.waiting && change.enabled == Some(true) && !before.replaces.is_empty() {
+            store.workflow_remove(&before.replaces)?;
         }
         if let Some(def) = &change.def {
             def.check().map_err(|e| anyhow!(e))?;
@@ -218,10 +277,7 @@ impl Hub {
                 let Some((kind, title, at, _, payload)) = store.item(&change.id)? else {
                     continue;
                 };
-                let mut context: Context = serde_json::from_str(&payload).unwrap_or_default();
-                context.insert("title".into(), title.clone().into());
-                context.insert("kind".into(), kind.into());
-                context.entry("text").or_insert(Value::String(String::new()));
+                let context = context_of(&kind, &title, &payload);
 
                 for (mut run, started_by) in store.runs_active()? {
                     let Some(def) = def_of(&run.workflow_id) else { continue };
@@ -287,6 +343,14 @@ impl Hub {
     }
 }
 
+fn context_of(kind: &str, title: &str, payload: &str) -> Context {
+    let mut context: Context = serde_json::from_str(payload).unwrap_or_default();
+    context.insert("title".into(), title.into());
+    context.insert("kind".into(), kind.into());
+    context.entry("text").or_insert(Value::String(String::new()));
+    context
+}
+
 fn step(run: &mut WfRun, text: &str) {
     run.steps.push(WfStep {
         at: now(),
@@ -336,6 +400,10 @@ pub fn spawn(hub: Arc<Hub>) {
                 for notice in pass.notices {
                     crate::push::news(&hub, &person_id, notice).await;
                 }
+            }
+            let waiting: Vec<(String, u64)> = std::mem::take(&mut *hub.news.lock().unwrap());
+            for (person_id, notice) in waiting {
+                crate::push::news(&hub, &person_id, notice).await;
             }
             let pause = Duration::from_secs(wake.saturating_sub(now()).clamp(1, 30));
             tokio::select! {

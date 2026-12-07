@@ -182,6 +182,49 @@ fn tools() -> Vec<Tool> {
             }),
         ),
         tool(
+            "workflows",
+            "List this person's workflows that you may see: what each waits for and does, whether it is on, off or waiting for the person's yes, and how often it ran. A workflow runs on the box by itself: something a source brings in starts it, and it then tells the person, writes notes, and waits.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "workflow_propose",
+            "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me after…\"). Nothing runs from this call: the person reads the workflow in plain words in the Sprite app and switches it on, or declines. Tell them it is waiting there. \
+             A workflow is a list of states. Each state may do one thing on entry (`does`), then wait for one input (`waits`), then go to the state named in `then` (empty or absent: the run ends). The state named by `start` only waits, for an item; every new item that passes its checks starts one run. \
+             `waits` is {on: \"item\", kind, checks?, within_secs?} or {on: \"time\", after_secs}. `kind` is an item type from `schema` that you may read, such as location or email. Each check is {field, op, value}: `field` is title, text or a field of the item as `get` shows it; `op` is is, is_not, contains, has (the field is there), above or below; all checks must hold. Text is compared without regard to case. On a state after the first, `within_secs` gives up waiting after that long and goes to `otherwise` instead of `then`. \
+             `does` is {act: \"notify\", title, text?} to tell the person on their phone, or {act: \"note\", title, text?} to write a note. In title and text, {title}, {text} and {field} stand for the item that started the run. \
+             Before proposing, look at a few real items with `search` and `get` so the checks use fields and values that exist: for example a position has `arrived` and `left` holding the name of a place the person named, and an email has `from` and `subject`. The answer says which recent items would have started the workflow; if that is not what the person meant, propose a corrected one with `replaces`. To change a workflow, propose the whole new one with `replaces` set to the old one's id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflow": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "A short name the person will recognise it by." },
+                            "start": { "type": "string", "description": "The id of the first state." },
+                            "states": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "does": { "type": "object" },
+                                        "waits": { "type": "object" },
+                                        "then": { "type": "string" },
+                                        "otherwise": { "type": "string" }
+                                    },
+                                    "required": ["id"]
+                                }
+                            }
+                        },
+                        "required": ["name", "start", "states"]
+                    },
+                    "replaces": { "type": "string", "description": "The id of a workflow this one should take the place of, from `workflows`." }
+                },
+                "required": ["workflow"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "request_status",
             "What became of something you asked to do, such as `send_email`: waiting for the person, declined, done, or failed and why.",
             json!({
@@ -495,6 +538,80 @@ impl SpriteMcp {
         }))
     }
 
+    /// An agent sees a workflow when it may read every type the workflow
+    /// waits for: the workflow shows what those items hold.
+    fn may_see(caller: &Caller, def: &sprite_proto::WorkflowDef) -> Result<(), String> {
+        for input in def.states.iter().filter_map(|s| s.waits.as_ref()).filter(|i| i.on == "item") {
+            if !caller.can(&input.kind, false) {
+                return Err(format!("there is no `{}` here that you may read; `schema` lists what there is", input.kind));
+            }
+        }
+        Ok(())
+    }
+
+    fn workflow_json(info: &sprite_proto::WorkflowInfo) -> Value {
+        let state = if info.waiting {
+            "waiting for the person to read it and switch it on"
+        } else if info.enabled {
+            "on"
+        } else {
+            "off"
+        };
+        json!({
+            "id": info.id, "name": info.def.name, "state": state, "written_by": info.written_by,
+            "runs": info.runs, "runs_under_way": info.active,
+            "start": info.def.start, "states": info.def.states,
+        })
+    }
+
+    fn workflows(&self, caller: &Caller) -> ToolResult {
+        let all = caller.store.workflows().map_err(|e| e.to_string())?;
+        let mine: Vec<Value> = all.iter().filter(|w| Self::may_see(caller, &w.def).is_ok()).map(Self::workflow_json).collect();
+        Ok(json!({ "workflows": mine, "note": "To add or change one, use `workflow_propose`; the person switches workflows on and off in the Sprite app." }))
+    }
+
+    fn workflow_propose(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let def: sprite_proto::WorkflowDef = match args.get("workflow") {
+            Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("could not read `workflow`: {e}"))?,
+            None => return Err("`workflow` is required".into()),
+        };
+        def.check()?;
+        Self::may_see(caller, &def)?;
+        let sources = caller.store.sources().map_err(|e| e.to_string())?;
+        let start_kind = def.state(&def.start).and_then(|s| s.waits.as_ref()).map(|i| i.kind.clone()).unwrap_or_default();
+        let connected = self
+            .hub
+            .connectors
+            .list()
+            .iter()
+            .any(|p| p.writes.contains(&start_kind) && sources.iter().any(|s| s.connector == p.id));
+        if !connected {
+            return Err(format!("no source of this person brings in `{start_kind}`, so nothing would ever start this"));
+        }
+        // A note written from an item is a copy of it the agent could read.
+        if def.states.iter().any(|s| s.does.as_ref().is_some_and(|a| a.act == "note")) && !caller.can("note", true) {
+            return Err("this workflow writes notes, and you may not write notes here".into());
+        }
+        let replaces = args.get("replaces").and_then(Value::as_str).unwrap_or("");
+        if !replaces.is_empty() {
+            let all = caller.store.workflows().map_err(|e| e.to_string())?;
+            if !all.iter().any(|w| w.id == replaces && Self::may_see(caller, &w.def).is_ok()) {
+                return Err(format!("no workflow with id {replaces}"));
+            }
+        }
+        let info = self
+            .hub
+            .workflow_propose(&caller.person_id, &caller.store, &def, &caller.info.name, replaces)
+            .map_err(|e| e.to_string())?;
+        let mut out = Self::workflow_json(&info);
+        out["would_have_started"] = json!({
+            "of_the_latest": info.looked_at, "items": info.would_start_count, "such_as": info.would_start,
+            "note": "Items already here never start a run; this only shows what the checks catch.",
+        });
+        out["note"] = json!("Not running yet. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.");
+        Ok(out)
+    }
+
     fn request_status(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
         let id = arg_str(args, "id")?;
         // An agent sees only what it asked for itself.
@@ -578,6 +695,12 @@ fn detail(name: &str, args: &Map<String, Value>) -> String {
         "save" => format!("{} {}", s("type"), s("title")).trim().to_string(),
         "refresh" => s("source"),
         "request_status" => s("id"),
+        "workflow_propose" => args
+            .get("workflow")
+            .and_then(|w| w.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         "send_email" => {
             let to: Vec<&str> = args
                 .get("to")
@@ -622,7 +745,9 @@ impl ServerHandler for SpriteMcp {
                  Read with `search` and `get`; create with `save`; change with `update`, sending small edits \
                  and the version you read. Never resend a whole note. Connected sources, such as mail, show up \
                  in `schema` and `sources` when the person shares them with you. Anything that acts for the \
-                 person outside the box, such as `send_email`, waits for their approval in the Sprite app.",
+                 person outside the box, such as `send_email`, waits for their approval in the Sprite app. \
+                 When the person wants something to happen by itself later, write it as a workflow with \
+                 `workflow_propose`; it runs on the box once they switch it on.",
             )
     }
 
@@ -706,6 +831,8 @@ impl ServerHandler for SpriteMcp {
                 "refresh" => hub.refresh(&caller, &call_args),
                 "send_email" => hub.send_email(&caller, &call_args),
                 "request_status" => hub.request_status(&caller, &call_args),
+                "workflows" => hub.workflows(&caller),
+                "workflow_propose" => hub.workflow_propose(&caller, &call_args),
                 _ => Err("unknown tool".to_string()),
             };
             (caller, result)

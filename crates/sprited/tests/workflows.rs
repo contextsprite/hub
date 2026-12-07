@@ -204,3 +204,136 @@ async fn arriving_somewhere_runs_a_workflow() {
     assert_eq!(phone.send("GET", &one, None).await.0, 404);
     assert_eq!(phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await.len(), 1);
 }
+
+/// An assistant writes the workflow; the person reads it and switches it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, pushes) = push_relay().await;
+    let env = [("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))), ("SPRITE_PUSH_URL", relay)];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    phone
+        .send(
+            "PUT",
+            "/v1/push",
+            Some(json!({ "platform": "apns", "token": "token-1", "environment": "sandbox" })),
+        )
+        .await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let created: AgentCreated = phone
+        .post(
+            "/v1/agents",
+            NewAgent {
+                name: "claude".into(),
+                grants: vec![],
+            },
+        )
+        .await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let source: SourceInfo = phone.post("/v1/sources", json!({ "connector": "location", "name": "", "settings": {} })).await;
+    let items = format!("/v1/sources/{}/items", source.id);
+    phone
+        .send(
+            "POST",
+            &items,
+            Some(fix("fix-1", now() - 90_000, "Arrived at Gym", json!({ "arrived": "Gym" }))),
+        )
+        .await;
+    phone
+        .send("POST", &items, Some(fix("fix-2", now() - 80_000, "Left Gym", json!({ "left": "Gym" }))))
+        .await;
+
+    let gym = |title: &str| {
+        json!({ "name": "At the gym", "start": "arrive", "states": [
+            { "id": "arrive", "waits": { "on": "item", "kind": "location", "checks": [{ "field": "arrived", "op": "is", "value": "gym" }] }, "then": "tell" },
+            { "id": "tell", "does": { "act": "notify", "title": title } },
+        ] })
+    };
+
+    // Positions are not shared with the assistant yet: it can build nothing on them.
+    let said = agent.refused("workflow_propose", json!({ "workflow": gym("At {arrived}") })).await;
+    assert!(said.contains("no `location`"), "{said}");
+    let grants = json!({ "grants": [{ "type": "plugin:location", "access": "read" }, { "type": "note", "access": "read" }] });
+    assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grants)).await.0, 200);
+
+    // What the box cannot run, and what would copy positions into notes, is refused.
+    let said = agent
+        .refused("workflow_propose", json!({ "workflow": { "name": "x", "start": "a", "states": [] } }))
+        .await;
+    assert!(said.contains("1 to 30 states"), "{said}");
+    let copies = json!({ "name": "Log", "start": "a", "states": [
+        { "id": "a", "waits": { "on": "item", "kind": "location" }, "then": "b" },
+        { "id": "b", "does": { "act": "note", "title": "{title}" } },
+    ] });
+    let said = agent.refused("workflow_propose", json!({ "workflow": copies })).await;
+    assert!(said.contains("may not write notes"), "{said}");
+
+    // The assistant proposes; it is told what the checks would have caught.
+    let proposed = agent.call("workflow_propose", json!({ "workflow": gym("At {arrived}") })).await;
+    assert!(proposed["state"].as_str().unwrap().starts_with("waiting"), "{proposed}");
+    assert_eq!(
+        proposed["would_have_started"],
+        json!({ "of_the_latest": 2, "items": 1, "such_as": ["Arrived at Gym"], "note": proposed["would_have_started"]["note"] })
+    );
+    let id = proposed["id"].as_str().unwrap().to_string();
+    let one = format!("/v1/workflows/{id}");
+
+    // The person hears of it, and sees it waiting, off, with the same preview.
+    until("the push", async || pushes.lock().unwrap().len(), |n| *n == 1).await;
+    let notices: Vec<Notice> = phone.get("/v1/notices").await;
+    assert_eq!(notices[0].title, "claude wrote a workflow for you");
+    let waiting: WorkflowInfo = phone.get(&one).await;
+    assert!(waiting.waiting && !waiting.enabled);
+    assert_eq!((waiting.written_by.as_str(), waiting.would_start_count, waiting.looked_at), ("claude", 1, 2));
+
+    // Until they say yes, nothing starts it.
+    phone
+        .send("POST", &items, Some(fix("fix-3", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 0);
+    let on: WorkflowInfo = phone.post(&one, json!({ "enabled": true })).await;
+    assert!(on.enabled && !on.waiting);
+    phone
+        .send("POST", &items, Some(fix("fix-4", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
+        .await;
+    until("the run", async || phone.get::<WorkflowInfo>(&one).await, |w| w.runs == 1 && w.active == 0).await;
+    assert_eq!(phone.get::<Vec<Notice>>("/v1/notices").await[0].title, "At Gym");
+
+    // The assistant sees it running, and changes it: the new one waits, the old one runs on.
+    let listed = agent.call("workflows", json!({})).await;
+    assert_eq!(
+        (listed["workflows"][0]["state"].as_str(), listed["workflows"][0]["runs"].as_u64()),
+        (Some("on"), Some(1))
+    );
+    let said = agent
+        .refused("workflow_propose", json!({ "workflow": gym("x"), "replaces": "wf_nothing" }))
+        .await;
+    assert!(said.contains("no workflow with id"), "{said}");
+    let changed = agent.call("workflow_propose", json!({ "workflow": gym("Gym time"), "replaces": id })).await;
+    let next = format!("/v1/workflows/{}", changed["id"].as_str().unwrap());
+    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    assert_eq!(
+        all.iter().map(|w| (w.enabled, w.waiting, w.replaces.as_str())).collect::<Vec<_>>(),
+        [(true, false, ""), (false, true, id.as_str())]
+    );
+
+    // Yes to the change: it takes the old one's place.
+    let on: WorkflowInfo = phone.post(&next, json!({ "enabled": true })).await;
+    assert!(on.enabled && on.replaces.is_empty());
+    assert_eq!(phone.send("GET", &one, None).await.0, 404);
+    phone
+        .send("POST", &items, Some(fix("fix-5", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
+        .await;
+    until("the changed run", async || phone.get::<WorkflowInfo>(&next).await, |w| w.runs == 1).await;
+    assert_eq!(phone.get::<Vec<Notice>>("/v1/notices").await[0].title, "Gym time");
+
+    // Declining is removing: a proposal the person removes is gone for the assistant too.
+    let third = agent.call("workflow_propose", json!({ "workflow": gym("Third") })).await;
+    assert_eq!(
+        phone.send("DELETE", &format!("/v1/workflows/{}", third["id"].as_str().unwrap()), None).await.0,
+        200
+    );
+    assert_eq!(agent.call("workflows", json!({})).await["workflows"].as_array().unwrap().len(), 1);
+}

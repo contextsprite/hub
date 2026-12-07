@@ -83,6 +83,8 @@ pub struct Hub {
     pub(crate) plugin_index_seen: Mutex<Option<(std::time::Instant, Vec<sprite_proto::PluginEntry>)>>,
     pub(crate) runners: Mutex<crate::sources::Runners>,
     pub(crate) sources_kick: tokio::sync::Notify,
+    /// Notices not yet announced on their person's phones: (person, number).
+    pub(crate) news: Mutex<Vec<(String, u64)>>,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -157,6 +159,7 @@ impl Hub {
             plugin_index_seen: Mutex::new(None),
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
+            news: Mutex::new(Vec::new()),
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),

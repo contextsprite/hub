@@ -863,6 +863,26 @@ pub struct WorkflowInfo {
     /// Its latest runs, newest first. Only when one workflow is asked for.
     #[serde(default)]
     pub recent: Vec<WfRun>,
+    /// The assistant that wrote it; empty when the person did.
+    #[serde(default)]
+    pub written_by: String,
+    /// An assistant wrote it and the person has not said yes yet. It does
+    /// nothing until they switch it on.
+    #[serde(default)]
+    pub waiting: bool,
+    /// While waiting: the workflow this one takes the place of once the
+    /// person says yes; else empty.
+    #[serde(default)]
+    pub replaces: String,
+    /// Only when one workflow is asked for: of the person's latest
+    /// `looked_at` items of the type that starts it, the titles (at most
+    /// five) and the number of those that pass its checks.
+    #[serde(default)]
+    pub would_start: Vec<String>,
+    #[serde(default)]
+    pub would_start_count: u64,
+    #[serde(default)]
+    pub looked_at: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

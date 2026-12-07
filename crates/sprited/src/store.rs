@@ -167,6 +167,14 @@ impl Store {
         if conn.prepare("SELECT title FROM items LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")?;
         }
+        // Stores made before assistants could write workflows.
+        if conn.prepare("SELECT waiting FROM workflows LIMIT 0").is_err() {
+            conn.execute_batch(
+                "ALTER TABLE workflows ADD COLUMN written_by TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE workflows ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE workflows ADD COLUMN replaces TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema_version', ?1)", [SCHEMA_VERSION])?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -725,10 +733,22 @@ impl Store {
         Ok(())
     }
 
+    /// Keep a workflow an assistant wrote. It is off, and waits for the
+    /// person's yes.
+    pub fn workflow_propose(&self, id: &str, def: &WorkflowDef, written_by: &str, replaces: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO workflows (id, def, enabled, created_at, written_by, waiting, replaces) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5)",
+            rusqlite::params![id, serde_json::to_string(def)?, crate::now() as i64, written_by, replaces],
+        )?;
+        self.changed("workflow", id, "put");
+        Ok(())
+    }
+
     pub fn workflow_enable(&self, id: &str, enabled: bool) -> Result<bool> {
-        let n = self
-            .db()
-            .execute("UPDATE workflows SET enabled = ?2 WHERE id = ?1", rusqlite::params![id, enabled as i64])?;
+        let n = self.db().execute(
+            "UPDATE workflows SET enabled = ?2, waiting = 0, replaces = '' WHERE id = ?1",
+            rusqlite::params![id, enabled as i64],
+        )?;
         self.changed("workflow", id, "put");
         Ok(n > 0)
     }
@@ -748,7 +768,8 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT w.id, w.def, w.enabled, w.created_at,
                     (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id),
-                    (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id AND r.ended_at = 0)
+                    (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id AND r.ended_at = 0),
+                    w.written_by, w.waiting, w.replaces
              FROM workflows w ORDER BY w.created_at, w.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -759,11 +780,14 @@ impl Store {
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, def, enabled, created_at, runs, active) = row?;
+            let (id, def, enabled, created_at, runs, active, written_by, waiting, replaces) = row?;
             out.push(WorkflowInfo {
                 id,
                 def: serde_json::from_str(&def)?,
@@ -771,7 +795,10 @@ impl Store {
                 created_at: created_at as u64,
                 runs: runs as u64,
                 active: active as u64,
-                recent: Vec::new(),
+                written_by,
+                waiting: waiting != 0,
+                replaces,
+                ..Default::default()
             });
         }
         Ok(out)
