@@ -54,7 +54,7 @@ CREATE INDEX IF NOT EXISTS items_type ON items (type, deleted, occurred_at);
 CREATE TABLE IF NOT EXISTS sources (
   id TEXT PRIMARY KEY, connector TEXT NOT NULL, name TEXT NOT NULL, settings TEXT NOT NULL,
   paused INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-  last_ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
+  last_ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', room TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS source_state (source_id TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (source_id, k));
 CREATE TABLE IF NOT EXISTS source_log (
@@ -109,6 +109,8 @@ pub struct SourceRow {
     pub last_ok: u64,
     pub error: String,
     pub items: u64,
+    /// JSON of the room the person allowed it; empty for the usual.
+    pub room: String,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +168,10 @@ impl Store {
         // Stores made before items had a title.
         if conn.prepare("SELECT title FROM items LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")?;
+        }
+        // Stores made before a plugin could ask for more room.
+        if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
         }
         // Stores made before assistants could write workflows.
         if conn.prepare("SELECT waiting FROM workflows LIMIT 0").is_err() {
@@ -566,19 +572,24 @@ impl Store {
 
     // ---- sources ----
 
-    pub fn source_add(&self, id: &str, connector: &str, name: &str, settings: &str) -> Result<()> {
+    pub fn source_add(&self, id: &str, connector: &str, name: &str, settings: &str, room: &str) -> Result<()> {
         self.db().execute(
-            "INSERT INTO sources (id, connector, name, settings, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![id, connector, name, settings, crate::now() as i64],
+            "INSERT INTO sources (id, connector, name, settings, created_at, room) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, connector, name, settings, crate::now() as i64, room],
         )?;
         Ok(())
+    }
+
+    /// Set the room the person allows a source.
+    pub fn source_room(&self, id: &str, room: &str) -> Result<bool> {
+        Ok(self.db().execute("UPDATE sources SET room = ?2 WHERE id = ?1", [id, room])? > 0)
     }
 
     pub fn sources(&self) -> Result<Vec<SourceRow>> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT s.id, s.connector, s.name, s.settings, s.paused, s.created_at, s.last_ok, s.error,
-                    (SELECT count(*) FROM items i WHERE i.source = s.id AND i.deleted = 0)
+                    (SELECT count(*) FROM items i WHERE i.source = s.id AND i.deleted = 0), s.room
              FROM sources s ORDER BY s.created_at",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -592,6 +603,7 @@ impl Store {
                 last_ok: r.get::<_, i64>(6)? as u64,
                 error: r.get(7)?,
                 items: r.get::<_, i64>(8)? as u64,
+                room: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -646,6 +658,17 @@ impl Store {
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// The bytes a source keeps, leaving out what it keeps under `key`.
+    pub fn source_state_size(&self, id: &str, but: &str) -> u64 {
+        self.db()
+            .query_row(
+                "SELECT coalesce(sum(length(k) + length(CAST(v AS BLOB))), 0) FROM source_state WHERE source_id = ?1 AND k != ?2",
+                [id, but],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
     }
 
     pub fn source_state_set(&self, id: &str, key: &str, value: &str) {

@@ -40,6 +40,8 @@ pub struct Grants {
     pub writes: Vec<String>,
     /// Memory it may use, in bytes.
     pub memory: usize,
+    /// The most it may take in one answer, in bytes; 0 for the usual.
+    pub download: usize,
     /// For tests against a local stand-in: connect without TLS.
     pub plain: bool,
 }
@@ -227,7 +229,8 @@ impl connection::Host for Ctx {}
 
 // ---- web requests ----
 
-/// The most a connector may take in one response.
+/// The most a connector may take in one response, unless the person
+/// allowed it more.
 const MAX_RESPONSE: usize = 8 << 20;
 
 fn tls_config() -> std::io::Result<tokio_rustls::rustls::ClientConfig> {
@@ -290,6 +293,11 @@ impl<T> http::HostWithStore<T> for SpriteHost {
             ask = ask.body(body);
         }
         ledger.sent.fetch_add(sent as u64, Ordering::Relaxed);
+        let most = grants.download.max(MAX_RESPONSE);
+        // A bigger download is given longer: four more seconds a megabyte.
+        if most > MAX_RESPONSE {
+            ask = ask.timeout(std::time::Duration::from_secs(30 + 4 * ((most - MAX_RESPONSE) >> 20) as u64));
+        }
         let mut answer = match ask.send().await {
             Ok(answer) => answer,
             Err(e) => return Ok(Err(format!("could not reach {name}: {}", e.without_url()))),
@@ -304,8 +312,8 @@ impl<T> http::HostWithStore<T> for SpriteHost {
         loop {
             match answer.chunk().await {
                 Ok(Some(chunk)) => {
-                    if body.len() + chunk.len() > MAX_RESPONSE {
-                        return Ok(Err(format!("{name} sent more than a connector takes in one answer")));
+                    if body.len() + chunk.len() > most {
+                        return Ok(Err(format!("{name} sent more than this plugin may take in one answer ({} MB)", most >> 20)));
                     }
                     body.extend_from_slice(&chunk);
                 }

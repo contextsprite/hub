@@ -547,6 +547,15 @@ impl ConnectorInfo {
     pub fn grant(&self) -> String {
         format!("plugin:{}", self.id)
     }
+
+    /// The room it asks for: the usual, or more where its manifest says so.
+    pub fn asks(&self) -> Room {
+        Room {
+            download_mb: self.room.download_mb.max(Room::USUAL.download_mb),
+            keep_mb: self.room.keep_mb.max(Room::USUAL.keep_mb),
+            memory_mb: self.room.memory_mb.max(self.memory_mb).max(8),
+        }
+    }
 }
 
 /// One setting a connector asks for when it is connected.
@@ -626,6 +635,60 @@ pub struct PluginList {
     pub problem: String,
 }
 
+/// How much room a plugin has on the box. Every plugin gets the usual
+/// amounts. One that needs more says so in its manifest, and gets it only
+/// when the person allows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    /// The most it may take in one download, in megabytes.
+    #[serde(default)]
+    pub download_mb: u64,
+    /// The most it may keep on the box between runs, in megabytes.
+    #[serde(default)]
+    pub keep_mb: u64,
+    /// The most memory it may use while it runs, in megabytes.
+    #[serde(default)]
+    pub memory_mb: u64,
+}
+
+impl Room {
+    /// What every plugin gets without asking.
+    pub const USUAL: Room = Room {
+        download_mb: 8,
+        keep_mb: 1,
+        memory_mb: 64,
+    };
+    /// The most a person can allow.
+    pub const MOST: Room = Room {
+        download_mb: 64,
+        keep_mb: 64,
+        memory_mb: 256,
+    };
+
+    /// True if any part is above the usual.
+    pub fn is_more(&self) -> bool {
+        self.download_mb > Self::USUAL.download_mb || self.keep_mb > Self::USUAL.keep_mb || self.memory_mb > Self::USUAL.memory_mb
+    }
+
+    /// True if this allows everything `asked` asks for above the usual.
+    pub fn covers(&self, asked: &Room) -> bool {
+        asked.download_mb <= self.download_mb.max(Self::USUAL.download_mb)
+            && asked.keep_mb <= self.keep_mb.max(Self::USUAL.keep_mb)
+            && asked.memory_mb <= self.memory_mb.max(Self::USUAL.memory_mb)
+    }
+
+    /// What a plugin that asks for `asked` gets when the person allowed
+    /// `self`: never more than it asked, than was allowed, or than the most.
+    pub fn given(&self, asked: &Room) -> Room {
+        let part = |asked: u64, allowed: u64, usual: u64, most: u64| if asked <= usual { asked } else { asked.min(allowed.max(usual)).min(most) };
+        Room {
+            download_mb: part(asked.download_mb, self.download_mb, Self::USUAL.download_mb, Self::MOST.download_mb),
+            keep_mb: part(asked.keep_mb, self.keep_mb, Self::USUAL.keep_mb, Self::MOST.keep_mb),
+            memory_mb: part(asked.memory_mb, self.memory_mb, Self::USUAL.memory_mb, Self::MOST.memory_mb),
+        }
+    }
+}
+
 /// A connector this box can run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorInfo {
@@ -643,6 +706,9 @@ pub struct ConnectorInfo {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub memory_mb: u64,
+    /// Room it needs above the usual; the person is asked before it gets it.
+    #[serde(default)]
+    pub room: Room,
     /// False for a connector that only answers when asked and brings nothing in.
     #[serde(default = "yes")]
     pub runs: bool,
@@ -696,6 +762,9 @@ pub struct NewSource {
     #[serde(default)]
     pub name: String,
     pub settings: std::collections::BTreeMap<String, String>,
+    /// The room the person allows it, when its plugin asks for more than the usual.
+    #[serde(default)]
+    pub room: Room,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,17 +791,23 @@ pub struct SourceInfo {
     pub error: String,
     /// How many items it has brought in.
     pub items: u64,
+    /// The room the person allowed it above the usual; zeros for none.
+    #[serde(default)]
+    pub room: Room,
     #[serde(default)]
     pub log: Vec<LogLine>,
 }
 
-/// `{"paused": true}`, `{"paused": false}` or `{"refresh": true}`.
+/// `{"paused": true}`, `{"paused": false}`, `{"refresh": true}` or
+/// `{"room": {...}}` to allow it more room.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceChange {
     #[serde(default)]
     pub paused: Option<bool>,
     #[serde(default)]
     pub refresh: bool,
+    #[serde(default)]
+    pub room: Option<Room>,
 }
 
 /// Something an assistant asked to do that waits for the person.
@@ -907,4 +982,51 @@ pub struct Notice {
     pub run: String,
     #[serde(default)]
     pub choices: Vec<String>,
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::Room;
+
+    #[test]
+    fn a_plugin_gets_what_it_asks_as_far_as_it_was_allowed() {
+        let asks = Room {
+            download_mb: 16,
+            keep_mb: 1,
+            memory_mb: 128,
+        };
+        assert!(asks.is_more() && !Room::USUAL.is_more());
+        // Not asked: held to the usual.
+        assert_eq!(
+            Room::default().given(&asks),
+            Room {
+                download_mb: 8,
+                keep_mb: 1,
+                memory_mb: 64
+            }
+        );
+        assert!(!Room::default().covers(&asks));
+        // Allowed more than it asks: it gets what it asks.
+        let wide = Room {
+            download_mb: 64,
+            keep_mb: 64,
+            memory_mb: 256,
+        };
+        assert!(wide.covers(&asks));
+        assert_eq!(wide.given(&asks), asks);
+        // Nobody can allow more than the most.
+        let greedy = Room {
+            download_mb: 900,
+            keep_mb: 900,
+            memory_mb: 9000,
+        };
+        assert_eq!(greedy.given(&greedy), Room::MOST);
+        // A small plugin keeps its small memory.
+        let small = Room {
+            download_mb: 8,
+            keep_mb: 1,
+            memory_mb: 16,
+        };
+        assert_eq!(Room::default().given(&small), small);
+    }
 }

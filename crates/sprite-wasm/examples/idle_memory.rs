@@ -84,6 +84,7 @@ async fn main() {
             hosts: vec![format!("127.0.0.1:{port}")],
             writes: vec!["email".into()],
             memory: 32 << 20,
+            download: 0,
             plain: true,
         };
         let (runtime, connector) = (runtime.clone(), connector.clone());

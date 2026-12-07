@@ -52,6 +52,7 @@ fn grants(server: &MailServer) -> Grants {
         hosts: vec![format!("127.0.0.1:{}", server.imap_port), format!("127.0.0.1:{}", server.smtp_port)],
         writes: vec!["email".into()],
         memory: 48 << 20,
+        download: 0,
         plain: true,
     }
 }

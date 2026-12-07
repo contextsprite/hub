@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use sprite_proto::{ApprovalInfo, ConnectorInfo, LogLine, NewSource, SourceInfo, new_id};
+use sprite_proto::{ApprovalInfo, ConnectorInfo, LogLine, NewSource, Room, SourceInfo, new_id};
 use sprite_wasm::{Backend, Grants, Item, Ledger, Level, Loaded, Runtime};
 
 use crate::hub::Hub;
@@ -122,7 +122,7 @@ fn settings_of(info: &ConnectorInfo, row: &SourceRow) -> HashMap<String, String>
 
 /// What a source may do: the manifest's hosts with this person's settings
 /// filled in, and the types it writes.
-fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, plain: bool) -> Grants {
+fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, room: Room, plain: bool) -> Grants {
     let hosts = info
         .hosts
         .iter()
@@ -150,9 +150,30 @@ fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, plain: bo
     Grants {
         hosts,
         writes: info.writes.clone(),
-        memory: (info.memory_mb.clamp(8, 256) as usize) << 20,
+        memory: (room.memory_mb as usize) << 20,
+        download: (room.download_mb as usize) << 20,
         plain,
     }
+}
+
+/// What is above the usual in the room a plugin asks for, in words.
+pub fn room_words(asks: &Room) -> String {
+    let mut parts = Vec::new();
+    if asks.download_mb > Room::USUAL.download_mb {
+        parts.push(format!("downloads of up to {} MB at a time", asks.download_mb));
+    }
+    if asks.keep_mb > Room::USUAL.keep_mb {
+        parts.push(format!("up to {} MB kept on your box", asks.keep_mb));
+    }
+    if asks.memory_mb > Room::USUAL.memory_mb {
+        parts.push(format!("up to {} MB of memory while it works", asks.memory_mb));
+    }
+    parts.join(", ")
+}
+
+/// The room the person allowed a source; zeros when they were not asked.
+fn allowed(row: &SourceRow) -> Room {
+    serde_json::from_str(&row.room).unwrap_or_default()
 }
 
 /// Where a running connector's items, state and log lines go.
@@ -162,6 +183,8 @@ struct StoreBackend {
     source_id: String,
     account: String,
     settings: HashMap<String, String>,
+    /// The bytes it may keep between runs.
+    keep: u64,
 }
 
 impl Backend for StoreBackend {
@@ -201,6 +224,12 @@ impl Backend for StoreBackend {
     }
 
     fn state_set(&self, key: &str, value: &str) {
+        let size = self.store.source_state_size(&self.source_id, key) + (key.len() + value.len()) as u64;
+        if size > self.keep {
+            let text = format!("could not keep {key}: this plugin may keep {} MB on the box", self.keep >> 20);
+            self.store.source_log(&self.source_id, "warn", &text);
+            return;
+        }
         self.store.source_state_set(&self.source_id, key, value);
     }
 
@@ -229,7 +258,9 @@ pub struct Runners {
 impl Hub {
     fn backend(self: &Arc<Self>, store: &Arc<Store>, info: &ConnectorInfo, row: &SourceRow) -> (Arc<StoreBackend>, Grants) {
         let settings = settings_of(info, row);
-        let grants = grants_of(info, &settings, self.connectors.plain);
+        // What the plugin asks for, as far as the person allowed it.
+        let room = allowed(row).given(&info.asks());
+        let grants = grants_of(info, &settings, room, self.connectors.plain);
         let account = settings.get("user").cloned().unwrap_or_default();
         (
             Arc::new(StoreBackend {
@@ -238,6 +269,7 @@ impl Hub {
                 source_id: row.id.clone(),
                 account,
                 settings,
+                keep: room.keep_mb << 20,
             }),
             grants,
         )
@@ -285,6 +317,7 @@ impl Hub {
             last_ok: row.last_ok,
             error: row.error.clone(),
             items: row.items,
+            room: allowed(row),
             log,
         }
     }
@@ -329,8 +362,23 @@ impl Hub {
             "" => account,
             name => name.to_string(),
         };
+        // A plugin that needs more room than the usual is turned on only
+        // with the person's yes to what it asks for.
+        let asks = info.asks();
+        if asks.is_more() && !new.room.covers(&asks) {
+            bail!(
+                "{} needs more room than plugins usually get: {}. Allow it to turn it on.",
+                info.name,
+                room_words(&asks)
+            );
+        }
+        let room = if asks.is_more() {
+            serde_json::to_string(&new.room.given(&asks))?
+        } else {
+            String::new()
+        };
         let id = new_id("src");
-        store.source_add(&id, &info.id, &name, &serde_json::to_string(&settings)?)?;
+        store.source_add(&id, &info.id, &name, &serde_json::to_string(&settings)?, &room)?;
         self.sources_kick.notify_one();
         self.bump();
         let row = store.source(&id)?.ok_or_else(|| anyhow!("the source was not kept"))?;
