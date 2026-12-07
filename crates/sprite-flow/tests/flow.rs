@@ -155,7 +155,12 @@ fn the_diagram_has_every_state_and_exit() {
         ("wait".into(), "poll".into(), "think".into(), "gate".into(), "action".into(), "end".into())
     );
     assert_eq!(g.nodes.iter().find(|n| n.id == "WATCH").unwrap().live, 1);
-    let exits: usize = leave.states.keys().map(|s| leave.exits(s).len()).sum();
+    // One arrow from a state to each state it can lead to.
+    let exits: usize = leave
+        .states
+        .keys()
+        .map(|s| leave.exits(s).iter().map(|e| e.1).collect::<std::collections::BTreeSet<_>>().len())
+        .sum();
     assert_eq!(g.edges.len(), exits);
     // Each state sits below the states that lead to it, and nothing overlaps.
     let y = |id: &str| g.nodes.iter().find(|n| n.id == id).unwrap().y;
@@ -183,4 +188,74 @@ fn the_diagram_has_every_state_and_exit() {
     let picture = svg::svg(&g);
     assert!(picture.starts_with("<svg") && picture.ends_with("</svg>"));
     assert!(picture.contains("you say yes") && picture.contains("OK to climate on car (home)?") && !picture.contains("<script"));
+}
+
+/// Every label sits beside its own arrow: between the two boxes the arrow
+/// joins, and on no box and no other label.
+fn labels_are_beside_their_arrows(g: &sprite_flow::Graph) {
+    let node = |id: &str| g.nodes.iter().find(|n| n.id == id).unwrap();
+    for (i, e) in g.edges.iter().enumerate() {
+        let (a, b) = (node(&e.from), node(&e.to));
+        let (top, bottom) = (e.ly - e.lh / 2.0, e.ly + e.lh / 2.0);
+        // An arrow straight down to the next row: its label is in the gap.
+        if e.points.len() == 4 && !e.stub && b.y > a.y + a.h && e.points[0].1 == a.y + a.h {
+            assert!(top >= a.y + a.h && bottom <= b.y, "label of {} → {} is not between them", e.from, e.to);
+        }
+        for n in &g.nodes {
+            assert!(
+                e.lx + e.lw / 2.0 <= n.x || n.x + n.w <= e.lx - e.lw / 2.0 || bottom <= n.y || n.y + n.h <= top,
+                "label of {} → {} on {}",
+                e.from,
+                e.to,
+                n.id
+            );
+        }
+        for o in &g.edges[i + 1..] {
+            assert!(
+                (e.lx - o.lx).abs() >= (e.lw + o.lw) / 2.0 || (e.ly - o.ly).abs() >= (e.lh + o.lh) / 2.0,
+                "label of {} → {} on that of {} → {}",
+                e.from,
+                e.to,
+                o.from,
+                o.to
+            );
+        }
+    }
+}
+
+#[test]
+fn a_label_stays_beside_its_arrow() {
+    // Yes, no and no answer all lead to the same state: one arrow says so.
+    let timer = load("timer");
+    let g = graph(&timer, &HashMap::new());
+    let between: Vec<_> = g.edges.iter().filter(|e| e.from == "question_1" && e.to == "wait_1").collect();
+    assert_eq!(between.len(), 1);
+    assert_eq!(between[0].label, ["you say yes", "or", "you say no", "or", "no answer in 5 min"]);
+    assert_eq!(between[0].kind, "reply");
+    labels_are_beside_their_arrows(&g);
+
+    // Yes and no part ways, and no answer goes where no goes.
+    let mut v = serde_json::to_value(&timer).unwrap();
+    v["states"]["question_1"]["ask"]["yes"] = json!("question_3");
+    v["states"]["question_1"]["ask"]["no_answer"] = json!("gave_up");
+    v["states"]["question_1"]["ask"]["no"] = json!("gave_up");
+    let g = graph(&serde_json::from_value(v).unwrap(), &HashMap::new());
+    labels_are_beside_their_arrows(&g);
+
+    // Many long ways from one state to the next row.
+    let mut v = serde_json::to_value(&timer).unwrap();
+    for word in ["alpha", "beta", "gamma", "delta"] {
+        v["events"][word] = json!({ "reply": word });
+        v["states"][word] = json!({ "entry": [{ "tell": word }], "always": [{ "target": "finished" }] });
+        let on = v["states"]["question_3"]["on"].as_array_mut().unwrap();
+        on.push(json!({ "event": word, "do": [{ "set": { "verdict": word } }, { "tell": "A long thing to say on the way" }], "target": word }));
+    }
+    let g = graph(&serde_json::from_value(v).unwrap(), &HashMap::new());
+    labels_are_beside_their_arrows(&g);
+
+    for name in ["bill", "leave"] {
+        let mut w = load(name);
+        w.add_gates(&Anything);
+        labels_are_beside_their_arrows(&graph(&w, &HashMap::new()));
+    }
 }

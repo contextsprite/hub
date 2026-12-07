@@ -865,7 +865,12 @@ impl Store {
 
     /// Write a run as it now is. `context` is what the engine keeps for it.
     pub fn run_save(&self, run: &WfRun, context: &str) -> Result<()> {
-        self.db().execute(
+        let db = self.db();
+        // Once a run waits for no answer, what it asked can no longer be answered.
+        if run.choices.is_empty() {
+            db.execute("UPDATE notices SET choices = '' WHERE run = ?1 AND choices <> ''", [&run.id])?;
+        }
+        db.execute(
             "INSERT INTO workflow_runs (id, workflow_id, started_at, ended_at, wake_at, run, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (id) DO UPDATE SET ended_at = ?4, wake_at = ?5, run = ?6, context = ?7",
             rusqlite::params![
@@ -878,6 +883,7 @@ impl Store {
                 context
             ],
         )?;
+        drop(db);
         self.changed("workflow", &run.workflow_id, "run");
         Ok(())
     }
@@ -948,7 +954,11 @@ impl Store {
     /// The latest notices, newest first.
     pub fn notices(&self, limit: usize) -> Result<Vec<Notice>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT seq, at, title, text, by, run, choices FROM notices ORDER BY seq DESC LIMIT ?1")?;
+        let mut stmt = db.prepare(
+            "SELECT seq, at, title, text, by, run,
+                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END
+             FROM notices ORDER BY seq DESC LIMIT ?1",
+        )?;
         let rows = stmt.query_map([limit as i64], |r| {
             Ok(Notice {
                 seq: r.get::<_, i64>(0)? as u64,

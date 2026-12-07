@@ -183,14 +183,24 @@ fn raw_edges(w: &Workflow) -> Vec<(String, String, &'static str, Vec<String>)> {
             );
         }
     }
-    // One arrow for each pair and kind; their labels joined.
+    // One arrow from a state to another, however many ways lead there:
+    // their labels joined. Arrows side by side between the same two
+    // boxes cannot each keep a label beside its own line.
     let mut merged: Vec<(String, String, &'static str, Vec<String>)> = Vec::new();
     for (a, b, kind, label) in out {
-        match merged.iter_mut().find(|m| m.0 == a && m.1 == b && m.2 == kind) {
+        match merged.iter_mut().find(|m| m.0 == a && m.1 == b) {
             Some(m) => {
+                // Green, red and the dashes each mean one thing; an arrow
+                // that stands for several is drawn as a plain answer.
+                if m.2 != kind {
+                    let answers = |k: &str| matches!(k, "yes" | "no" | "reply");
+                    if answers(m.2) || answers(kind) {
+                        m.2 = "reply";
+                    }
+                }
                 m.3.push("or".into());
                 m.3.extend(label);
-                m.3.truncate(6);
+                m.3.truncate(8);
             }
             None => merged.push((a, b, kind, label)),
         }
@@ -277,7 +287,26 @@ fn node_lines(w: &Workflow, s: &State) -> (String, Vec<(String, String)>) {
 }
 
 /// Lay the workflow out. `live` says how many runs sit in each state.
+///
+/// A label belongs beside its own arrow. Where the labels between two
+/// rows do not all fit there, the rows move apart until they do.
 pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
+    let mut extra: Vec<f64> = Vec::new();
+    for _ in 0..60 {
+        let (graph, tight) = layout(w, live, &extra);
+        let Some(row) = tight else { return graph };
+        if extra.len() <= row {
+            extra.resize(row + 1, 0.0);
+        }
+        extra[row] += 24.0;
+    }
+    layout(w, live, &extra).0
+}
+
+/// One pass: `extra` is more room under each row. Also says the first row
+/// with a label that found no free place beside its arrow.
+fn layout(w: &Workflow, live: &HashMap<String, u32>, extra: &[f64]) -> (Graph, Option<usize>) {
+    let mut tight: Option<usize> = None;
     let edges = raw_edges(w);
     let ids: Vec<&String> = w.states.keys().collect();
     // Rows: the longest way from the first state, not counting arrows
@@ -365,7 +394,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
     let mut nodes: Vec<Node> = Vec::new();
     let mut y = PAD + start_h + 70.0;
     let mut last_gap = ROW_GAP;
-    for row in &rows {
+    for (r, row) in rows.iter().enumerate() {
         let n = row.len() as f64;
         let row_w = n * NODE_W + (n - 1.0) * COL_GAP;
         let mut tallest: f64 = 0.0;
@@ -388,7 +417,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
             });
         }
         let leaving = edges.iter().filter(|e| row.contains(&e.0.as_str())).map(|e| e.3.len()).sum::<usize>() as f64;
-        last_gap = ROW_GAP + (10.0 * (leaving - 3.0)).clamp(0.0, 90.0);
+        last_gap = ROW_GAP + (10.0 * (leaving - 3.0)).clamp(0.0, 90.0) + extra.get(r).copied().unwrap_or(0.0);
         y += tallest + last_gap;
     }
     let height = y - last_gap + PAD;
@@ -434,7 +463,11 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
             let (tx, ty) = (port(&ins[to.as_str()], i, b), b.y);
             let my = (sy + ty) / 2.0;
             points = vec![(sx, sy), (sx, my), (tx, my), (tx, ty)];
-            for t in [0.5, 0.36, 0.64, 0.24, 0.76] {
+            // Along the arrow, the middle first, never so near an end
+            // that the label would sit on a box.
+            let reach = (0.5 - (lh / 2.0 + 10.0) / (ty - sy)).clamp(0.0, 0.4);
+            let steps = (1..=10).flat_map(|k| [-1.0, 1.0].map(|d| 0.5 + d * reach * k as f64 / 10.0));
+            for t in std::iter::once(0.5).chain(steps) {
                 let u = 1.0 - t;
                 let at = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
                 spots.push((at(sx, sx, tx, tx), at(sy, my, my, ty)));
@@ -500,16 +533,19 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
                 .any(|r| (r.0 - x).abs() < (r.2 + lw) / 2.0 + 3.0 && (r.1 - y).abs() < (r.3 + lh) / 2.0 + 3.0)
         };
         let fit = |x: f64| x.clamp(lw / 2.0 + 4.0, width - lw / 2.0 - 4.0);
-        let (lx, mut ly) = spots
-            .iter()
-            .map(|(x, y)| (fit(*x), *y))
-            .find(|(x, y)| clear(*x, *y))
-            .unwrap_or((fit(spots[0].0), spots[0].1));
-        for _ in 0..12 {
-            if clear(lx, ly) {
-                break;
+        let found = spots.iter().map(|(x, y)| (fit(*x), *y)).find(|(x, y)| clear(*x, *y));
+        let (lx, mut ly) = found.unwrap_or((fit(spots[0].0), spots[0].1));
+        if found.is_none() && rb == ra + 1 {
+            // No room beside this arrow: the rows have to move apart.
+            tight = tight.or(Some(ra));
+        } else if found.is_none() {
+            // Down the lane or along the stub it is still beside its line.
+            for _ in 0..12 {
+                if clear(lx, ly) {
+                    break;
+                }
+                ly += 18.0;
             }
-            ly += 18.0;
         }
         if stub {
             for p in points.iter_mut() {
@@ -551,7 +587,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
         e.points.iter_mut().for_each(|p| p.0 += shift);
     }
     let width = hi - lo + 2.0 * PAD;
-    Graph {
+    let graph = Graph {
         name: w.name.clone(),
         width,
         height,
@@ -559,5 +595,6 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
         start_box,
         nodes,
         edges: drawn,
-    }
+    };
+    (graph, tight)
 }

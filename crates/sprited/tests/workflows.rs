@@ -188,6 +188,9 @@ async fn a_run_remembers_waits_and_takes_answers() {
     let notes: NoteList = phone.get("/v1/notes").await;
     assert_eq!(notes.notes.iter().filter(|n| n.title == "Gym visit").count(), 1);
     assert_eq!(phone.send("POST", &reply, Some(json!({ "word": "done" }))).await.0, 400);
+    // What it asked can no longer be answered, so nothing offers the words.
+    let notices: Vec<Notice> = phone.get("/v1/notices").await;
+    assert!(notices.iter().all(|n| n.run != after.id || n.choices.is_empty()), "{notices:?}");
 
     // ---- "later" puts the timer off; a change makes version 2; the run under way keeps version 1 ----
     feed("fix-4", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
