@@ -17,6 +17,12 @@ interface items {
     record item {
         /// Stable within the connector: writing it again replaces the item.
         id: string,
+        /// When it happened, in seconds since 1970; 0 when unknown.
+        at: u64,
+        /// One line to show in a list.
+        title: string,
+        /// What a search should find it by.
+        text: string,
         /// The item's fields as a JSON object.
         json: string,
     }
@@ -52,4 +58,9 @@ world connector {
     /// connection is worth holding open. The box starts it again on its
     /// schedule, or after a pause when it returns an error.
     export run: async func() -> result<_, string>;
+
+    /// Carry out one of the actions the connector's manifest offers, such
+    /// as sending a message. `input` and the result are JSON objects. The
+    /// box calls this only after whatever approval the action needs.
+    export act: async func(name: string, input: string) -> result<string, string>;
 }

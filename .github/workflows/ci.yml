@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: wasm32-wasip2 }
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: ". -> target\nconnectors/imap -> target" }
+        with: { workspaces: ". -> target\nconnectors/mail -> target" }
       # Connectors are WebAssembly components; the host's tests run them.
       - run: scripts/build-connectors.sh
       - run: cargo build --workspace --locked

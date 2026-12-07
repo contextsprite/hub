@@ -3,6 +3,9 @@
 //! this host hands it, and every byte it sends or receives passes through
 //! here, where it is checked against the connector's grants and counted.
 
+#[cfg(feature = "standin")]
+pub mod standin;
+
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -131,9 +134,7 @@ impl Runtime {
         })
     }
 
-    /// Run a connector until it returns. `Ok(Err(text))` is the connector
-    /// saying it could not go on; `Err` is a trap or a broken grant.
-    pub async fn run(&self, connector: &Loaded, grants: Grants, backend: Arc<dyn Backend>, ledger: Arc<Ledger>) -> anyhow::Result<Result<(), String>> {
+    async fn start(&self, connector: &Loaded, grants: Grants, backend: Arc<dyn Backend>, ledger: Arc<Ledger>) -> anyhow::Result<(Store<Ctx>, Connector)> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(grants.memory.max(1 << 20))
             .instances(4)
@@ -153,12 +154,38 @@ impl Runtime {
         let world = Connector::instantiate_async(&mut store, &connector.component, &self.linker)
             .await
             .map_err(trap)?;
-        let result = store
+        Ok((store, world))
+    }
+
+    /// Run a connector until it returns. `Ok(Err(text))` is the connector
+    /// saying it could not go on; `Err` is a trap or a broken grant.
+    pub async fn run(&self, connector: &Loaded, grants: Grants, backend: Arc<dyn Backend>, ledger: Arc<Ledger>) -> anyhow::Result<Result<(), String>> {
+        let (mut store, world) = self.start(connector, grants, backend, ledger).await?;
+        store
             .run_concurrent(async |accessor| world.call_run(accessor).await)
             .await
             .map_err(trap)?
-            .map_err(trap)?;
-        Ok(result)
+            .map_err(trap)
+    }
+
+    /// Have a connector carry out one of its actions, in an instance of
+    /// its own. The caller has already settled whether it may.
+    pub async fn act(
+        &self,
+        connector: &Loaded,
+        grants: Grants,
+        backend: Arc<dyn Backend>,
+        ledger: Arc<Ledger>,
+        name: &str,
+        input: &str,
+    ) -> anyhow::Result<Result<String, String>> {
+        let (mut store, world) = self.start(connector, grants, backend, ledger).await?;
+        let (name, input) = (name.to_string(), input.to_string());
+        store
+            .run_concurrent(async |accessor| world.call_act(accessor, name, input).await)
+            .await
+            .map_err(trap)?
+            .map_err(trap)
     }
 }
 
