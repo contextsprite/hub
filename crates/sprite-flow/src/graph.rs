@@ -415,8 +415,11 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
     };
     let mut placed: Vec<(f64, f64, f64, f64)> = nodes.iter().map(|n| (n.x + n.w / 2.0, n.y + n.h / 2.0, n.w, n.h)).collect();
     let (mut left, mut right) = (0.0, 0.0);
-    let left_edge = nodes.iter().map(|n| n.x).fold(f64::MAX, f64::min);
-    let right_edge = nodes.iter().map(|n| n.x + n.w).fold(0.0, f64::max);
+    // The left and right edges of the boxes in some rows.
+    let span = |from: usize, to: usize| {
+        let inside = nodes.iter().filter(|n| (from..=to).contains(&row_of[n.id.as_str()]));
+        inside.fold((f64::MAX, 0.0_f64), |(lo, hi), n| (lo.min(n.x), hi.max(n.x + n.w)))
+    };
     let mut drawn: Vec<Edge> = Vec::new();
     for (i, (from, to, kind, label)) in edges.iter().enumerate() {
         let (a, b) = (at[from.as_str()], at[to.as_str()]);
@@ -453,13 +456,16 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
             // Past a row or more: down a lane at the side, not through the boxes.
             let (sx, sy) = (port(&outs[from.as_str()], i, a), a.y + a.h);
             let (tx, ty) = (port(&ins[to.as_str()], i, b), b.y);
-            let go_left = (sx + tx) / 2.0 < width / 2.0;
+            // The lane hugs the boxes it passes, on the side nearer the arrow.
+            let (lo, hi) = span(ra + 1, rb - 1);
+            let mid = (sx + tx) / 2.0;
+            let go_left = (mid - lo).abs() < (hi - mid).abs();
             let lane = if go_left {
                 left += 1.0;
-                left_edge - 14.0 - 16.0 * left
+                lo.min(sx).min(tx) - 8.0 - 16.0 * left
             } else {
                 right += 1.0;
-                right_edge + 14.0 + 16.0 * right
+                hi.max(sx).max(tx) + 8.0 + 16.0 * right
             };
             points = vec![
                 (sx, sy),
@@ -479,7 +485,7 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
         } else {
             // Back up, or sideways: round the right-hand side.
             right += 1.0;
-            let lane = right_edge + 14.0 + 16.0 * right;
+            let lane = span(rb, ra).1 + 8.0 + 16.0 * right;
             let (sx, sy) = (a.x + a.w, a.y + a.h / 2.0);
             let (tx, ty) = (b.x + b.w, b.y + b.h / 2.0 + if rb == ra { 0.0 } else { 8.0 });
             points = vec![(sx, sy), (lane, sy), (lane, ty), (tx, ty)];
@@ -524,6 +530,28 @@ pub fn graph(w: &Workflow, live: &HashMap<String, u32>) -> Graph {
             stub,
         });
     }
+    // Trim the picture to what was drawn, with the same margin all round.
+    let mut nodes = nodes;
+    let mut start_box = start_box;
+    let mut lo = start_box.0;
+    let mut hi = start_box.0 + start_box.2;
+    for n in &nodes {
+        lo = lo.min(n.x);
+        hi = hi.max(n.x + n.w);
+    }
+    for e in &drawn {
+        lo = e.points.iter().fold(lo.min(e.lx - e.lw / 2.0), |m, p| m.min(p.0));
+        hi = e.points.iter().fold(hi.max(e.lx + e.lw / 2.0), |m, p| m.max(p.0)) + if e.stub { 24.0 } else { 0.0 };
+        hi = hi.max(e.lx + e.lw / 2.0);
+    }
+    let shift = PAD - lo;
+    start_box.0 += shift;
+    nodes.iter_mut().for_each(|n| n.x += shift);
+    for e in drawn.iter_mut() {
+        e.lx += shift;
+        e.points.iter_mut().for_each(|p| p.0 += shift);
+    }
+    let width = hi - lo + 2.0 * PAD;
     Graph {
         name: w.name.clone(),
         width,

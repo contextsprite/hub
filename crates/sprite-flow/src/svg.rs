@@ -41,7 +41,6 @@ fn icon(kind: &str, x: f64, y: f64) -> String {
 
 const STYLE: &str = r#"
 .wf{--navy:#2C3859;--amber:#FFC23D;--sky:#9DC4F2;--cream:#FFF6DC;--yes:#2e8b57;--no:#c0392b;--bg:var(--cream);--card:#2C38590a;--ink:var(--navy);--muted:#2C385999;--rule:#2C385926;--acts:var(--amber);--waits:var(--navy);font-family:ui-rounded,system-ui,-apple-system,"Segoe UI",sans-serif}
-@media(prefers-color-scheme:dark){.wf{--bg:var(--navy);--card:#FFF6DC12;--ink:var(--cream);--muted:#FFF6DC99;--rule:#FFF6DC26;--acts:var(--amber);--waits:var(--sky);--yes:#6fcf97;--no:#ff8a80}}
 .wf .bg{fill:var(--bg)}
 .wf .ic{fill:none;stroke:var(--k);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .wf .k-wait,.wf .k-poll,.wf .k-gate,.wf .k-think{--k:var(--waits)}.wf .k-action{--k:var(--acts)}.wf .k-end{--k:var(--muted)}
@@ -65,7 +64,7 @@ const STYLE: &str = r#"
 .wf .start text{font-size:12px;fill:var(--ink)}
 "#;
 
-/// The diagram as an SVG that follows the reader's light or dark mode.
+/// The diagram as an SVG, on paper: the logo's cream, in light and dark alike.
 pub fn svg(g: &Graph) -> String {
     let mut o = format!(
         r#"<svg class="wf" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {:.0} {:.0}" role="img" aria-label="Diagram of the workflow {}"><style>{STYLE}</style><rect class="bg" width="100%" height="100%" rx="16"/>"#,
