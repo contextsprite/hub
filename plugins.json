@@ -1,5 +1,14 @@
 [
   {
+    "id": "address-nl",
+    "name": "Dutch addresses",
+    "about": "Finds where a Dutch address or postcode is, and the address at a position, from PDOK. No account needed.",
+    "repo": "contextsprite/plugin-address-nl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "3d93bf4e23f3b684cde192ec5861f43e1b413a4bfe0217fbf3198d106dbb11be",
+    "json_sha256": "1a8eeb2d29efbef04d2f14cd15d4bcfbc0138d3f02a1ca489abf1fcdf4672a57"
+  },
+  {
     "id": "calendar",
     "name": "Calendar",
     "about": "Brings in the events of a calendar from its private link. Read-only.",
@@ -25,6 +34,24 @@
     "tag": "v0.1.0",
     "wasm_sha256": "6ce3850dfa95fca97ec935bbc46a8f5eddd28d983522ccb42d09e0075c9bdd71",
     "json_sha256": "5fc2309e49aa61c151ed37f1c97210bfa101d6631021ae09589e50a1a89f3ab4"
+  },
+  {
+    "id": "rain-nl",
+    "name": "Rain in the Netherlands",
+    "about": "Rain in the next two hours at a place in the Netherlands or Belgium, from Buienradar. No account needed.",
+    "repo": "contextsprite/plugin-rain-nl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "8472999da2c35866064e94ac8b76367ec66833e5ac657effc3ddb745f2ede918",
+    "json_sha256": "879d11886b90d9e29bf50448b887040dec8f179614d6b0b97eb5891980316665"
+  },
+  {
+    "id": "transitous",
+    "name": "Transitous",
+    "about": "Routes by car, bike, foot and public transport, and finding places by name, from Transitous. No account needed.",
+    "repo": "contextsprite/plugin-transitous",
+    "tag": "v0.1.0",
+    "wasm_sha256": "2279223ffa8486280536ea863820f535d39ff43d19b47aa2b0181b24f8ca7502",
+    "json_sha256": "7b5659381538e19ffc169cfcb307f7144e27acff9f6f787118046cad3682b04e"
   },
   {
     "id": "weather",
