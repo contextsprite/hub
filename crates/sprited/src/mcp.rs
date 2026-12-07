@@ -188,11 +188,15 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "workflow_propose",
-            "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me after…\"). Nothing runs from this call: the person reads the workflow in plain words in the Sprite app and switches it on, or declines. Tell them it is waiting there. \
-             A workflow is a list of states. Each state may do one thing on entry (`does`), then wait for one input (`waits`), then go to the state named in `then` (empty or absent: the run ends). The state named by `start` only waits, for an item; every new item that passes its checks starts one run. \
-             `waits` is {on: \"item\", kind, checks?, within_secs?} or {on: \"time\", after_secs}. `kind` is an item type from `schema` that you may read, such as location or email. Each check is {field, op, value}: `field` is title, text or a field of the item as `get` shows it; `op` is is, is_not, contains, has (the field is there), above or below; all checks must hold. Text is compared without regard to case. On a state after the first, `within_secs` gives up waiting after that long and goes to `otherwise` instead of `then`. \
-             `does` is {act: \"notify\", title, text?} to tell the person on their phone, or {act: \"note\", title, text?} to write a note. In title and text, {title}, {text} and {field} stand for the item that started the run. \
-             Before proposing, look at a few real items with `search` and `get` so the checks use fields and values that exist: for example a position has `arrived` and `left` holding the name of a place the person named, and an email has `from` and `subject`. The answer says which recent items would have started the workflow; if that is not what the person meant, propose a corrected one with `replaces`. To change a workflow, propose the whole new one with `replaces` set to the old one's id.",
+            "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me until…\", \"every Monday…\"). Nothing runs from this call: the person reads the workflow in words and as a diagram in the Sprite app and switches it on, or declines. Tell them it is waiting there. \
+             A workflow is a statechart: {name, events, start, capture?, initial, states}. \
+             `events` names the inputs: {item: kind, where?} for an item a source brings in (kind is an item type from `schema` that you may read; `where` is a condition on the item's fields: title, text and the fields `get` shows), {reply: word} for a one-word answer from the person such as done, or {time: condition} for the clock (fields now, weekday, time as HH:MM, hour, date, day, month, year; it happens when the condition becomes true). \
+             `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables. \
+             `capture` sets variables when a run starts: {field} of the starting item, {field, pattern} for what a pattern finds in it (its first group), or {from: variable, add: length} for a moment (`started` is always there; lengths are 30m, 24h, 3d, 2w, 6mo, 1y, with - to go back). Each may have a `default`. \
+             `states` maps a name to a state. A state may have `entry` (actions done on entering) and these exits: `on` [{event, where?, if?, capture?, do?, target?}] (without target the run stays and only `do` happens), `after` [{delay, do?, target?, repeat?}] for timers that fire if the run is still there (delay is a length, a moment, or {before: variable, by: length}; repeat is {every, times?, for?, factor?, max?}), `checks` [{if, do?, target}] taken as soon as a condition on the variables and the clock holds, `stale` {after, target} to give up, or `always` [{if?, target}] to branch at once (the last has no if). A state with `ask` {question, yes, no, no_answer, within?} waits for the person's yes or no. A state with `final`: true ends the run. A state cannot lead to itself; use the snooze action to put its timers off. \
+             Actions: {tell, text?, choices?} tells the person on their phone (choices are reply words of this workflow, shown as buttons), {note, text} writes a note, {set: {name: value}} sets variables, {snooze: length}. In texts and condition values, {name} stands for a variable. \
+             A condition is {field, op, value}, or {all: [...]}, {any: [...]}, {not: ...}; ops are eq, ne, contains, not_contains, starts, ends, matches, gt, gte, lt, lte, between, in, not_in, exists, before, after, within. Text is compared without regard to case; values may be \"{amount} + 2\" or \"{due} - 3d\". \
+             Before proposing, look at a few real items with `search` and `get` so the conditions use fields and values that exist. If the workflow has mistakes the answer lists them all: fix them and propose again. The answer puts the workflow in words and says which recent items would have started it; if that is not what the person meant, propose a corrected one with `replaces`. To change a workflow, propose the whole new one with `replaces` set to the old one's id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -200,23 +204,13 @@ fn tools() -> Vec<Tool> {
                         "type": "object",
                         "properties": {
                             "name": { "type": "string", "description": "A short name the person will recognise it by." },
-                            "start": { "type": "string", "description": "The id of the first state." },
-                            "states": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "does": { "type": "object" },
-                                        "waits": { "type": "object" },
-                                        "then": { "type": "string" },
-                                        "otherwise": { "type": "string" }
-                                    },
-                                    "required": ["id"]
-                                }
-                            }
+                            "events": { "type": "object" },
+                            "start": { "type": "object" },
+                            "capture": { "type": "object" },
+                            "initial": { "type": "string", "description": "The name of the first state." },
+                            "states": { "type": "object" }
                         },
-                        "required": ["name", "start", "states"]
+                        "required": ["name", "start", "initial", "states"]
                     },
                     "replaces": { "type": "string", "description": "The id of a workflow this one should take the place of, from `workflows`." }
                 },
@@ -540,10 +534,15 @@ impl SpriteMcp {
 
     /// An agent sees a workflow when it may read every type the workflow
     /// waits for: the workflow shows what those items hold.
-    fn may_see(caller: &Caller, def: &sprite_proto::WorkflowDef) -> Result<(), String> {
-        for input in def.states.iter().filter_map(|s| s.waits.as_ref()).filter(|i| i.on == "item") {
-            if !caller.can(&input.kind, false) {
-                return Err(format!("there is no `{}` here that you may read; `schema` lists what there is", input.kind));
+    fn may_see(caller: &Caller, def: &Value) -> Result<(), String> {
+        for kind in def["events"]
+            .as_object()
+            .into_iter()
+            .flat_map(|e| e.values())
+            .filter_map(|e| e["item"].as_str())
+        {
+            if !caller.can(kind, false) {
+                return Err(format!("there is no `{kind}` here that you may read; `schema` lists what there is"));
             }
         }
         Ok(())
@@ -557,10 +556,12 @@ impl SpriteMcp {
         } else {
             "off"
         };
+        let in_words = serde_json::from_value::<sprite_flow::Workflow>(info.def.clone())
+            .map(|w| sprite_flow::words::text(&w))
+            .unwrap_or_default();
         json!({
-            "id": info.id, "name": info.def.name, "state": state, "written_by": info.written_by,
-            "runs": info.runs, "runs_under_way": info.active,
-            "start": info.def.start, "states": info.def.states,
+            "id": info.id, "name": info.name, "state": state, "written_by": info.written_by, "version": info.version,
+            "runs": info.runs, "runs_under_way": info.active, "in_words": in_words, "workflow": info.def,
         })
     }
 
@@ -571,25 +572,25 @@ impl SpriteMcp {
     }
 
     fn workflow_propose(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
-        let def: sprite_proto::WorkflowDef = match args.get("workflow") {
-            Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("could not read `workflow`: {e}"))?,
-            None => return Err("`workflow` is required".into()),
+        let Some(def) = args.get("workflow") else {
+            return Err("`workflow` is required".into());
         };
-        def.check()?;
-        Self::may_see(caller, &def)?;
+        Self::may_see(caller, def)?;
+        let w = self.hub.workflow_read(def).map_err(|e| e.to_string())?;
         let sources = caller.store.sources().map_err(|e| e.to_string())?;
-        let start_kind = def.state(&def.start).and_then(|s| s.waits.as_ref()).map(|i| i.kind.clone()).unwrap_or_default();
-        let connected = self
-            .hub
-            .connectors
-            .list()
-            .iter()
-            .any(|p| p.writes.contains(&start_kind) && sources.iter().any(|s| s.connector == p.id));
-        if !connected {
-            return Err(format!("no source of this person brings in `{start_kind}`, so nothing would ever start this"));
+        for kind in w.start.on.iter().filter_map(|n| w.events.get(n)).filter_map(|e| e.item.as_deref()) {
+            let connected = self
+                .hub
+                .connectors
+                .list()
+                .iter()
+                .any(|p| p.writes.iter().any(|k| k == kind) && sources.iter().any(|s| s.connector == p.id));
+            if !connected {
+                return Err(format!("no source of this person brings in `{kind}`, so nothing would ever start this"));
+            }
         }
         // A note written from an item is a copy of it the agent could read.
-        if def.states.iter().any(|s| s.does.as_ref().is_some_and(|a| a.act == "note")) && !caller.can("note", true) {
+        if serde_json::to_string(&w).is_ok_and(|text| text.contains("\"note\":")) && !caller.can("note", true) {
             return Err("this workflow writes notes, and you may not write notes here".into());
         }
         let replaces = args.get("replaces").and_then(Value::as_str).unwrap_or("");
@@ -601,13 +602,18 @@ impl SpriteMcp {
         }
         let info = self
             .hub
-            .workflow_propose(&caller.person_id, &caller.store, &def, &caller.info.name, replaces)
+            .workflow_propose(&caller.person_id, &caller.store, def, &caller.info.name, replaces)
             .map_err(|e| e.to_string())?;
         let mut out = Self::workflow_json(&info);
-        out["would_have_started"] = json!({
-            "of_the_latest": info.looked_at, "items": info.would_start_count, "such_as": info.would_start,
-            "note": "Items already here never start a run; this only shows what the checks catch.",
-        });
+        if info.looked_at > 0 {
+            out["would_have_started"] = json!({
+                "of_the_latest": info.looked_at, "items": info.would_start_count, "such_as": info.would_start,
+                "note": "Items already here never start a run; this only shows what the conditions catch.",
+            });
+        }
+        if !info.needs_model.is_empty() {
+            out["needs_a_model"] = json!({ "for": info.needs_model, "note": "The person cannot switch this on until they give their box a model. Prefer conditions and patterns where they will do." });
+        }
         out["note"] = json!("Not running yet. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.");
         Ok(out)
     }

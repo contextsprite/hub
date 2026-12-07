@@ -748,76 +748,6 @@ pub struct GrantsChange {
 
 // ---- workflows ----
 
-/// One check on an input, such as "arrived is Gym". `field` is `title`,
-/// `text` or a field of the item.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WfCheck {
-    pub field: String,
-    /// `is`, `is_not`, `contains`, `has` (not empty), `above`, `below`.
-    pub op: String,
-    #[serde(default)]
-    pub value: String,
-}
-
-/// The input a state waits for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WfInput {
-    /// `item`: a new item of a type arrives. `time`: an amount of time passes.
-    pub on: String,
-    /// For `item`: the type, such as `location` or `email`.
-    #[serde(default)]
-    pub kind: String,
-    /// For `item`: all must hold.
-    #[serde(default)]
-    pub checks: Vec<WfCheck>,
-    /// For `time`: how long to wait.
-    #[serde(default)]
-    pub after_secs: u64,
-    /// For `item` inside a run: give up after this long and leave by
-    /// `otherwise`. 0 waits for ever. For the first state: ignore items
-    /// dated longer ago than this; 0 means an hour.
-    #[serde(default)]
-    pub within_secs: u64,
-}
-
-/// What entering a state does. Text may hold `{title}`, `{text}` and
-/// `{field}` of the item that started the run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WfAction {
-    /// `notify`: tell the person on their phone. `note`: write a note.
-    pub act: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub text: String,
-}
-
-/// A state does something on entry (or nothing), then waits for one input
-/// (or none) and moves on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WfState {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub does: Option<WfAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waits: Option<WfInput>,
-    /// The state that follows; empty ends the run.
-    #[serde(default)]
-    pub then: String,
-    /// The state that follows when the input did not come in time.
-    #[serde(default)]
-    pub otherwise: String,
-}
-
-/// A workflow as a person or an assistant writes it. Its first state waits
-/// for an item; each item that passes its checks starts one run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowDef {
-    pub name: String,
-    pub start: String,
-    pub states: Vec<WfState>,
-}
-
 /// One step a run took.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WfStep {
@@ -846,13 +776,54 @@ pub struct WfRun {
     pub outcome: String,
     #[serde(default)]
     pub steps: Vec<WfStep>,
+    /// The version of the workflow it runs; a run keeps the one it started under.
+    #[serde(default)]
+    pub version: u32,
+    /// What it remembers.
+    #[serde(default)]
+    pub vars: serde_json::Map<String, serde_json::Value>,
+    /// While it waits for the person: the question, if it asked one, and
+    /// the words they can answer with.
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+/// A line of a workflow put in words. `kind` picks its picture; `depth`
+/// is 0 for a state and 1 for what belongs to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WfLine {
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub depth: u8,
+}
+
+/// The person's answer to a run that waits for one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReply {
+    pub word: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
     pub id: String,
-    #[serde(flatten)]
-    pub def: WorkflowDef,
+    pub name: String,
+    /// The workflow as it was written: a statechart, as `sprite-flow` reads it.
+    pub def: serde_json::Value,
+    /// How many times it has been rewritten, from 1.
+    #[serde(default)]
+    pub version: u32,
+    /// Only when one workflow is asked for: it in words, its diagram laid
+    /// out (boxes, arrows and labels with their places), and what in it
+    /// needs a model on the box.
+    #[serde(default)]
+    pub lines: Vec<WfLine>,
+    #[serde(default)]
+    pub graph: serde_json::Value,
+    #[serde(default)]
+    pub needs_model: Vec<String>,
     pub enabled: bool,
     pub created_at: u64,
     /// How many runs it has had, and how many are under way.
@@ -890,7 +861,7 @@ pub struct WorkflowChange {
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
-    pub def: Option<WorkflowDef>,
+    pub def: Option<serde_json::Value>,
 }
 
 /// Something the box tells its person, such as a workflow's message.
@@ -903,60 +874,10 @@ pub struct Notice {
     /// Who said it, such as `workflow:<id>`.
     #[serde(default)]
     pub by: String,
-}
-
-impl WorkflowDef {
-    pub fn state(&self, id: &str) -> Option<&WfState> {
-        self.states.iter().find(|s| s.id == id)
-    }
-
-    /// Whether the box can run this, or why not.
-    pub fn check(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() || self.name.len() > 120 {
-            return Err("a workflow needs a short name".into());
-        }
-        if self.states.is_empty() || self.states.len() > 30 {
-            return Err("a workflow has 1 to 30 states".into());
-        }
-        for (i, state) in self.states.iter().enumerate() {
-            if state.id.is_empty() || state.id.len() > 40 || self.states[..i].iter().any(|s| s.id == state.id) {
-                return Err(format!("state {} needs a short id of its own", i + 1));
-            }
-            for next in [&state.then, &state.otherwise] {
-                if !next.is_empty() && self.state(next).is_none() {
-                    return Err(format!("state {} leads to {next}, which is not a state", state.id));
-                }
-            }
-            if let Some(input) = &state.waits {
-                match input.on.as_str() {
-                    "item" if input.kind.is_empty() => return Err(format!("state {} waits for an item of no type", state.id)),
-                    "item" => {}
-                    "time" if input.after_secs == 0 => return Err(format!("state {} waits for no time", state.id)),
-                    "time" => {}
-                    other => return Err(format!("state {} waits on {other}; it is item or time", state.id)),
-                }
-                for check in &input.checks {
-                    if check.field.is_empty() || !matches!(check.op.as_str(), "is" | "is_not" | "contains" | "has" | "above" | "below") {
-                        return Err(format!("state {} has a check the box does not know", state.id));
-                    }
-                }
-            }
-            if let Some(action) = &state.does {
-                if !matches!(action.act.as_str(), "notify" | "note") {
-                    return Err(format!("state {} does {}; it is notify or note", state.id, action.act));
-                }
-                if action.title.trim().is_empty() {
-                    return Err(format!("state {} needs a title for what it writes", state.id));
-                }
-            }
-        }
-        match self.state(&self.start).and_then(|s| s.waits.as_ref()) {
-            Some(input) if input.on == "item" => {}
-            _ => return Err("the first state waits for an item".into()),
-        }
-        if self.state(&self.start).is_some_and(|s| s.does.is_some()) {
-            return Err("the first state only waits; what it leads to does things".into());
-        }
-        Ok(())
-    }
+    /// The run that said it, when the person can answer it, and the
+    /// words they can answer with.
+    #[serde(default)]
+    pub run: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
 }

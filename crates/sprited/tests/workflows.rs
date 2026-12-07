@@ -1,8 +1,8 @@
-//! A workflow from end to end: arriving somewhere starts a run, the box
-//! tells the phone through a push that carries no words, the run waits and
-//! then writes a note; a run that waits for a second item takes it or gives
-//! up in time; what is old, or does not pass the checks, starts nothing; a
-//! workflow that is switched off stops.
+//! Workflows from end to end: an item starts a run, the run remembers
+//! things from it, tells the phone, fires a timer, takes the person's
+//! answer, waits for their yes at a gate, and gives up in time; a set
+//! moment starts one; a change makes a new version while runs under way
+//! keep theirs; an assistant writes one and the person says yes.
 //!
 //! Fetch the plugins first: scripts/fetch-plugins.sh
 
@@ -64,145 +64,219 @@ fn fix(id: &str, at: u64, title: &str, fields: Value) -> Value {
     json!({ "kind": "location", "items": [{ "id": id, "at": at, "title": title, "fields": fields }] })
 }
 
+fn gym(left: &str) -> Value {
+    json!({
+        "name": "At the gym",
+        "events": {
+            "ARRIVE": { "item": "location", "where": { "field": "arrived", "value": "gym" } },
+            "LEFT": { "item": "location", "where": { "field": "left", "value": "{place}" } },
+            "DONE": { "reply": "done" },
+            "LATER": { "reply": "later" },
+        },
+        "start": { "on": ["ARRIVE"] },
+        "capture": { "place": { "field": "arrived" }, "word": { "field": "title", "pattern": "at (\\w+)" }, "leave_by": { "from": "started", "add": "2h" } },
+        "initial": "THERE",
+        "states": {
+            "THERE": {
+                "entry": [{ "tell": "You're at {place}", "text": "{event}", "choices": ["done", "later"] }],
+                "on": [
+                    { "event": "LEFT", "target": "GONE" },
+                    { "event": "DONE", "target": "LOG" },
+                    { "event": "LATER", "do": [{ "snooze": "1h" }] },
+                ],
+                "after": [{ "delay": "2s", "do": [{ "tell": "Still at {place}" }] }],
+                "stale": { "after": "1h", "target": "END" },
+            },
+            "GONE": { "entry": [{ "tell": left }], "always": [{ "target": "END" }] },
+            "LOG": { "entry": [{ "note": "Gym visit", "text": "Started by {event} ({word})." }], "always": [{ "target": "END" }] },
+            "END": { "final": true },
+        },
+    })
+}
+
+async fn titles(phone: &Phone) -> Vec<String> {
+    phone.get::<Vec<Notice>>("/v1/notices").await.into_iter().map(|n| n.title).collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn arriving_somewhere_runs_a_workflow() {
+async fn a_run_remembers_waits_and_takes_answers() {
     let dir = tempfile::tempdir().unwrap();
     let (relay, pushes) = push_relay().await;
     let env = [("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))), ("SPRITE_PUSH_URL", relay)];
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
-    let (status, _) = phone
-        .send(
-            "PUT",
-            "/v1/push",
-            Some(json!({ "platform": "apns", "token": "token-1", "environment": "sandbox" })),
-        )
-        .await;
-    assert_eq!(status, 200);
+    let token = json!({ "platform": "apns", "token": "token-1", "environment": "sandbox" });
+    assert_eq!(phone.send("PUT", "/v1/push", Some(token)).await.0, 200);
     let source: SourceInfo = phone.post("/v1/sources", json!({ "connector": "location", "name": "", "settings": {} })).await;
     let items = format!("/v1/sources/{}/items", source.id);
+    let feed = async |id: &str, at: u64, title: &str, fields: Value| assert_eq!(phone.send("POST", &items, Some(fix(id, at, title, fields))).await.0, 200);
 
     // A fix from before there was any workflow: it must never start one.
-    assert_eq!(
-        phone
-            .send("POST", &items, Some(fix("fix-0", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
-            .await
-            .0,
-        200
-    );
+    feed("fix-0", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
 
-    // ---- what the box refuses ----
-    let no_trigger = json!({ "name": "Wrong", "start": "a", "states": [{ "id": "a", "waits": { "on": "time", "after_secs": 5 } }] });
-    let (status, said) = phone.send("POST", "/v1/workflows", Some(no_trigger)).await;
+    // ---- what the box refuses, saying everything that is wrong at once ----
+    let mut wrong = gym("x");
+    wrong["states"]["THERE"]["on"][0]["target"] = json!("NOWHERE");
+    wrong["events"]["ARRIVE"]["item"] = json!("fax");
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(wrong)).await;
+    let said = said["error"].as_str().unwrap().to_string();
     assert_eq!(status, 400);
-    assert!(said["error"].as_str().unwrap().contains("first state waits for an item"), "{said}");
-    let nowhere = json!({ "name": "Wrong", "start": "a", "states": [{ "id": "a", "waits": { "on": "item", "kind": "location" }, "then": "b" }] });
-    assert_eq!(phone.send("POST", "/v1/workflows", Some(nowhere)).await.0, 400);
+    assert!(
+        said.contains("there is no state \"NOWHERE\"") && said.contains("no source on this box brings in \"fax\""),
+        "{said}"
+    );
+    let mut polls = gym("x");
+    polls["states"]["GONE"]["entry"] = json!([{ "call": "home.lights_off" }]);
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(polls)).await;
+    assert!(
+        status == 400 && said["error"].as_str().unwrap().contains("no plugin on this box has the tool"),
+        "{said}"
+    );
+    let mut thinks = gym("x");
+    thinks["events"]["ARRIVE"]["judge"] = json!("Is this really the gym?");
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(thinks)).await;
+    assert!(status == 400 && said["error"].as_str().unwrap().contains("needs a model on the box"), "{said}");
 
-    // ---- arrive, be told, wait, write a note ----
-    let gym = json!({ "name": "At the gym", "start": "arrive", "states": [
-        { "id": "arrive", "waits": { "on": "item", "kind": "location", "checks": [{ "field": "arrived", "op": "is", "value": "Gym" }] }, "then": "tell" },
-        { "id": "tell", "does": { "act": "notify", "title": "You're at {arrived}", "text": "{title}" }, "waits": { "on": "time", "after_secs": 2 }, "then": "log" },
-        { "id": "log", "does": { "act": "note", "title": "Gym visit", "text": "Started by {title}." } },
-    ] });
-    let made: WorkflowInfo = phone.post("/v1/workflows", gym).await;
-    assert!(made.enabled && made.def.states.len() == 3 && made.runs == 0);
+    // ---- arrive, be told, be told again by a timer, answer, write a note ----
+    let made: WorkflowInfo = phone.post("/v1/workflows", gym("You left {place}")).await;
+    assert!(made.enabled && made.runs == 0);
+    assert_eq!(
+        (made.name.as_str(), made.version, made.graph["nodes"].as_array().unwrap().len()),
+        ("At the gym", 1, 4)
+    );
+    assert!(made.lines.iter().any(|l| l.text == "When you answer “done”: → Log"), "{:?}", made.lines);
     let one = format!("/v1/workflows/{}", made.id);
 
     // Neither somewhere else, nor a fix the phone held back for hours, starts it.
-    phone
-        .send("POST", &items, Some(fix("fix-1", now(), "Arrived at Office", json!({ "arrived": "Office" }))))
-        .await;
-    phone
-        .send("POST", &items, Some(fix("fix-2", now() - 7200, "Arrived at Gym", json!({ "arrived": "Gym" }))))
-        .await;
-    phone
-        .send(
-            "POST",
-            &items,
-            Some(fix("fix-3", now(), "Arrived at Gym", json!({ "arrived": "Gym", "lat": 52.01 }))),
-        )
-        .await;
+    feed("fix-1", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    feed("fix-2", now() - 7200, "Arrived at Gym", json!({ "arrived": "Gym" })).await;
+    feed("fix-3", now(), "Arrived at Gym", json!({ "arrived": "Gym", "lat": 52.01 })).await;
 
     let seen: WorkflowInfo = until("the run to start", async || phone.get::<WorkflowInfo>(&one).await, |w| w.runs > 0).await;
     assert_eq!((seen.runs, seen.active), (1, 1));
-    assert_eq!((seen.recent[0].state.as_str(), seen.recent[0].started_by.as_str()), ("tell", "Arrived at Gym"));
-    assert!(seen.recent[0].wake_at > 0);
+    let run = seen.recent[0].clone();
+    assert_eq!((run.state.as_str(), run.started_by.as_str(), run.version), ("THERE", "Arrived at Gym", 1));
+    assert_eq!((run.vars["place"].as_str(), run.vars["word"].as_str()), (Some("Gym"), Some("Gym")));
+    assert!(run.vars["leave_by"].as_str().unwrap() > run.vars["started"].as_str().unwrap());
+    assert_eq!(run.choices, ["done", "later"]);
+    assert!(run.wake_at > 0);
+    assert_eq!(seen.graph["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "THERE").unwrap()["live"], 1);
     let notices: Vec<Notice> = phone.get("/v1/notices").await;
     assert_eq!(notices.len(), 1);
     assert_eq!((notices[0].title.as_str(), notices[0].text.as_str()), ("You're at Gym", "Arrived at Gym"));
+    assert_eq!(
+        (notices[0].run.as_str(), notices[0].choices.clone()),
+        (run.id.as_str(), vec!["done".to_string(), "later".to_string()])
+    );
 
     // The push names the notice by number and carries none of its words.
     until("the push", async || pushes.lock().unwrap().len(), |n| *n > 0).await;
     let push = pushes.lock().unwrap()[0].clone();
     assert_eq!((push.kind.as_str(), push.token.as_str(), push.r#ref), ("news", "token-1", Some(notices[0].seq)));
     assert!(!serde_json::to_string(&push).unwrap().contains("Gym"));
-    let fetched: Notice = phone.get(&format!("/v1/notices/{}", notices[0].seq)).await;
-    assert_eq!(fetched, notices[0]);
 
-    // Two seconds on, the run writes its note and is done.
-    let done: WorkflowInfo = until("the run to end", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 0).await;
-    let run = &done.recent[0];
-    assert_eq!((run.outcome.as_str(), run.state.as_str()), ("done", ""));
-    assert!(run.ended_at >= run.started_at + 2, "the run waited");
-    assert!(run.steps.iter().any(|s| s.text == "Wrote the note \"Gym visit\"."), "{:?}", run.steps);
+    // Two seconds on the timer speaks, once; the run stays where it is.
+    until("the timer", async || titles(&phone).await, |t| t[0] == "Still at Gym").await;
+    let reply = format!("/v1/runs/{}/reply", run.id);
+    let (status, said) = phone.send("POST", &reply, Some(json!({ "word": "maybe" }))).await;
+    assert!(status == 400 && said["error"].as_str().unwrap().contains("not waiting for “maybe”"), "{said}");
+
+    // The person answers done: the note is written and the run ends.
+    let after: WfRun = phone.post(&reply, json!({ "word": "done" })).await;
+    assert_eq!((after.outcome.as_str(), after.state.as_str()), ("done", ""));
+    assert!(after.steps.iter().any(|s| s.text == "Wrote the note “Gym visit”."), "{:?}", after.steps);
     let notes: NoteList = phone.get("/v1/notes").await;
     assert_eq!(notes.notes.iter().filter(|n| n.title == "Gym visit").count(), 1);
+    assert_eq!(phone.send("POST", &reply, Some(json!({ "word": "done" }))).await.0, 400);
 
-    // ---- a run that waits for a second item, with a time limit ----
-    let office = json!({ "name": "Office", "start": "in", "states": [
-        { "id": "in", "waits": { "on": "item", "kind": "location", "checks": [{ "field": "arrived", "op": "is", "value": "Office" }] }, "then": "out" },
-        { "id": "out", "waits": { "on": "item", "kind": "location", "checks": [{ "field": "left", "op": "is", "value": "Office" }], "within_secs": 2 }, "then": "left", "otherwise": "still" },
-        { "id": "left", "does": { "act": "notify", "title": "You left the office" } },
-        { "id": "still", "does": { "act": "notify", "title": "Still at the office" } },
-    ] });
+    // ---- "later" puts the timer off; a change makes version 2; the run under way keeps version 1 ----
+    feed("fix-4", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
+    let second: WorkflowInfo = until("the second run", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 1).await;
+    let reply = format!("/v1/runs/{}/reply", second.recent[0].id);
+    let later: WfRun = phone.post(&reply, json!({ "word": "later" })).await;
+    assert_eq!(later.state, "THERE");
+    assert!(later.wake_at >= now() + 3500, "the timer was put off an hour");
+    let changed: WorkflowInfo = phone.post(&one, json!({ "def": gym("Bye {place}") })).await;
+    assert_eq!((changed.version, changed.active), (2, 1));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        titles(&phone).await.iter().filter(|t| *t == "Still at Gym").count(),
+        1,
+        "the snoozed timer kept quiet"
+    );
+    // Leaving the place the run remembers moves it on, by the old version's words.
+    feed("fix-5", now(), "Left Office", json!({ "left": "Office" })).await;
+    feed("fix-6", now(), "Left Gym", json!({ "left": "Gym" })).await;
+    until("the second run to end", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 0).await;
+    assert_eq!(titles(&phone).await[0], "You left Gym");
+    // A new run follows version 2.
+    feed("fix-7", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
+    until("the third run", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 1).await;
+    feed("fix-8", now(), "Left Gym", json!({ "left": "Gym" })).await;
+    let third: WorkflowInfo = until("the third run to end", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 0).await;
+    assert_eq!((third.recent[0].version, titles(&phone).await[0].as_str()), (2, "Bye Gym"));
+
+    // ---- a gate: the person's yes or no is an input like any other ----
+    let office = json!({
+        "name": "Office",
+        "events": { "IN": { "item": "location", "where": { "field": "arrived", "value": "Office" } } },
+        "start": { "on": ["IN"], "mode": "single" },
+        "initial": "ASK",
+        "states": {
+            "ASK": { "ask": { "question": "Log the office?", "yes": "COUNT", "no": "END", "within": "2s", "no_answer": "MISSED" } },
+            "COUNT": { "entry": [{ "set": { "n": 3 } }], "checks": [{ "if": { "field": "n", "op": "gt", "value": 2 }, "target": "BIG" }], "stale": { "after": "1h", "target": "END" } },
+            "BIG": { "entry": [{ "tell": "Logged {n}" }], "always": [{ "target": "END" }] },
+            "MISSED": { "entry": [{ "tell": "No answer" }], "always": [{ "target": "END" }] },
+            "END": { "final": true },
+        },
+    });
     let office: WorkflowInfo = phone.post("/v1/workflows", office).await;
     let two = format!("/v1/workflows/{}", office.id);
-    phone
-        .send("POST", &items, Some(fix("fix-4", now(), "Arrived at Office", json!({ "arrived": "Office" }))))
-        .await;
-    until("the office run", async || phone.get::<WorkflowInfo>(&two).await, |w| w.active == 1).await;
-    phone
-        .send("POST", &items, Some(fix("fix-5", now(), "Left Office", json!({ "left": "Office" }))))
-        .await;
-    until(
-        "the office run to end",
-        async || phone.get::<WorkflowInfo>(&two).await,
-        |w| w.runs == 1 && w.active == 0,
-    )
-    .await;
-    // And once more, with nothing coming in time.
-    phone
-        .send("POST", &items, Some(fix("fix-6", now(), "Arrived at Office", json!({ "arrived": "Office" }))))
-        .await;
-    until(
-        "the second office run to end",
-        async || phone.get::<WorkflowInfo>(&two).await,
-        |w| w.runs == 2 && w.active == 0,
-    )
-    .await;
-    let titles: Vec<String> = phone.get::<Vec<Notice>>("/v1/notices").await.into_iter().map(|n| n.title).collect();
-    assert_eq!(titles, ["Still at the office", "You left the office", "You're at Gym"]);
+    feed("fix-9", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    let asked: WorkflowInfo = until("the question", async || phone.get::<WorkflowInfo>(&two).await, |w| w.active == 1).await;
+    assert_eq!(
+        (asked.recent[0].question.as_str(), asked.recent[0].choices.clone()),
+        ("Log the office?", vec!["yes".to_string(), "no".to_string()])
+    );
+    assert_eq!(titles(&phone).await[0], "Log the office?");
+    // One at a time: arriving again while it waits starts nothing.
+    feed("fix-10", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    let reply = format!("/v1/runs/{}/reply", asked.recent[0].id);
+    assert_eq!(phone.send("POST", &reply, Some(json!({ "word": "done" }))).await.0, 400);
+    let yes: WfRun = phone.post(&reply, json!({ "word": "Yes" })).await;
+    assert_eq!(yes.outcome, "done");
+    assert_eq!(titles(&phone).await[0], "Logged 3");
+    assert_eq!(phone.get::<WorkflowInfo>(&two).await.runs, 1);
+    // And with no answer in time, the run takes the third way out.
+    feed("fix-11", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    until("no answer", async || titles(&phone).await, |t| t[0] == "No answer").await;
+
+    // ---- a set moment starts a run ----
+    let at = (chrono::Local::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    let once = json!({ "name": "Once", "start": { "at": at }, "initial": "SAY",
+        "states": { "SAY": { "entry": [{ "tell": "It is time" }], "always": [{ "target": "END" }] }, "END": { "final": true } } });
+    let once: WorkflowInfo = phone.post("/v1/workflows", once).await;
+    until("the set time", async || titles(&phone).await, |t| t[0] == "It is time").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", once.id)).await.runs,
+        1,
+        "once means once"
+    );
 
     // ---- switched off, a workflow starts nothing and its runs stop ----
-    phone
-        .send("POST", &items, Some(fix("fix-7", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
-        .await;
-    until("the second gym run", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 1).await;
+    feed("fix-12", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
+    until("a gym run", async || phone.get::<WorkflowInfo>(&one).await, |w| w.active == 1).await;
     let off: WorkflowInfo = phone.post(&one, json!({ "enabled": false })).await;
     assert_eq!((off.enabled, off.active, off.recent[0].outcome.as_str()), (false, 0, "stopped"));
-    phone
-        .send("POST", &items, Some(fix("fix-8", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
-        .await;
+    feed("fix-13", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let still: WorkflowInfo = phone.get(&one).await;
-    assert_eq!(still.runs, 2);
-    assert_eq!(phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await.len(), 2);
+    assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 4);
 
     // ---- removed ----
     assert_eq!(phone.send("DELETE", &one, None).await.0, 200);
     assert_eq!(phone.send("GET", &one, None).await.0, 404);
-    assert_eq!(phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await.len(), 1);
+    assert_eq!(phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await.len(), 2);
 }
 
 /// An assistant writes the workflow; the person reads it and switches it on.
@@ -245,10 +319,14 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
         .await;
 
     let gym = |title: &str| {
-        json!({ "name": "At the gym", "start": "arrive", "states": [
-            { "id": "arrive", "waits": { "on": "item", "kind": "location", "checks": [{ "field": "arrived", "op": "is", "value": "gym" }] }, "then": "tell" },
-            { "id": "tell", "does": { "act": "notify", "title": title } },
-        ] })
+        json!({
+            "name": "At the gym",
+            "events": { "ARRIVE": { "item": "location", "where": { "field": "arrived", "value": "gym" } } },
+            "start": { "on": ["ARRIVE"] },
+            "capture": { "arrived": { "field": "arrived" } },
+            "initial": "TELL",
+            "states": { "TELL": { "entry": [{ "tell": title }], "always": [{ "target": "END" }] }, "END": { "final": true } },
+        })
     };
 
     // Positions are not shared with the assistant yet: it can build nothing on them.
@@ -258,20 +336,29 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
     assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grants)).await.0, 200);
 
     // What the box cannot run, and what would copy positions into notes, is refused.
-    let said = agent
-        .refused("workflow_propose", json!({ "workflow": { "name": "x", "start": "a", "states": [] } }))
-        .await;
-    assert!(said.contains("1 to 30 states"), "{said}");
-    let copies = json!({ "name": "Log", "start": "a", "states": [
-        { "id": "a", "waits": { "on": "item", "kind": "location" }, "then": "b" },
-        { "id": "b", "does": { "act": "note", "title": "{title}" } },
-    ] });
+    let mut wrong = gym("x");
+    wrong["states"]["TELL"]["always"][0]["target"] = json!("NOWHERE");
+    wrong["start"]["mode"] = json!("twice");
+    let said = agent.refused("workflow_propose", json!({ "workflow": wrong })).await;
+    assert!(
+        said.contains("there is no state \"NOWHERE\"") && said.contains("start mode: each or single"),
+        "{said}"
+    );
+    let mut copies = gym("x");
+    copies["states"]["TELL"]["entry"] = json!([{ "note": "{event}", "text": "{arrived}" }]);
     let said = agent.refused("workflow_propose", json!({ "workflow": copies })).await;
     assert!(said.contains("may not write notes"), "{said}");
 
     // The assistant proposes; it is told what the checks would have caught.
     let proposed = agent.call("workflow_propose", json!({ "workflow": gym("At {arrived}") })).await;
     assert!(proposed["state"].as_str().unwrap().starts_with("waiting"), "{proposed}");
+    assert!(
+        proposed["in_words"]
+            .as_str()
+            .unwrap()
+            .contains("Starts when a location item where arrived is gym comes in"),
+        "{proposed}"
+    );
     assert_eq!(
         proposed["would_have_started"],
         json!({ "of_the_latest": 2, "items": 1, "such_as": ["Arrived at Gym"], "note": proposed["would_have_started"]["note"] })

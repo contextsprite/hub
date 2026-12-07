@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 sprite-notes = { path = "crates/sprite-notes" }
 sprite-proto = { path = "crates/sprite-proto" }
+sprite-flow = { path = "crates/sprite-flow" }
 loro = "1.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

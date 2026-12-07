@@ -1,354 +1,98 @@
-//! Workflows: small state machines a person sets up over what their
-//! sources bring in.
+//! Workflows: statecharts a person's assistant writes over what their
+//! sources bring in, run here on the box.
 //!
-//! Every state waits for one input, or none: a new item that passes the
-//! state's checks, or an amount of time. Entering a state is the only
-//! moment anything is done. The first state waits for an item, and each
-//! item that passes starts one run. Runs are kept in the person's database
-//! with absolute times, so they carry on across a restart once the data is
-//! unlocked again; while it is locked nothing runs.
+//! What a workflow is, is in `sprite-flow`. This is what runs one: a run
+//! is started by an item, a time or a schedule, sits in one state, and
+//! leaves it on an item, the person's answer, a timer, a check on what it
+//! remembers, or by going stale. Runs are kept in the person's database
+//! with absolute times, so they carry on across a restart once the data
+//! is unlocked again; while it is locked nothing runs. A run keeps the
+//! version of the workflow it started under.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Map, Value};
-use sprite_proto::{WfAction, WfCheck, WfInput, WfRun, WfStep, WorkflowChange, WorkflowDef, WorkflowInfo, new_id};
+use chrono::{FixedOffset, TimeZone};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sprite_flow::cond::{Fields, fill, show, time_fields};
+use sprite_flow::time::{Moment, add, iso, parse_moment, seconds};
+use sprite_flow::{ASK_WITHIN, Action, Catalog, Event, Workflow, words};
+use sprite_proto::{WfLine, WfRun, WfStep, WorkflowChange, WorkflowInfo, new_id};
 
 use crate::hub::Hub;
 use crate::now;
 use crate::store::Store;
 
-/// The first state takes no item dated longer ago than this, unless it says
-/// otherwise: mail from last week, or a position the phone held back while
-/// out of reach, starts nothing.
+/// An item dated longer ago than this starts nothing: mail from last
+/// week, or a position the phone held back while out of reach.
 const FRESH_SECS: u64 = 3600;
 /// A run that passes through this many states without waiting has a loop in it.
 const MAX_STEPS: usize = 40;
 const MAX_WORKFLOWS: usize = 100;
 
-/// An item as checks and text see it: `title`, `text`, `kind` and its fields.
-type Context = Map<String, Value>;
+/// What the engine keeps for a run beside what the person sees of it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Data {
+    /// When the run entered its state.
+    entered: u64,
+    timers: Vec<Timer>,
+    stale_at: u64,
+    ask_until: u64,
+    /// Whether each time event of the state held when last looked at.
+    truth: HashMap<String, bool>,
+    /// The item that started the run: it cannot also move it.
+    item_id: String,
+}
 
-fn word(context: &Context, field: &str) -> String {
-    match context.get(field) {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
+/// An `after` of the run's state.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Timer {
+    index: usize,
+    /// When it fires next; 0 while that is not known or it is done.
+    at: u64,
+    first: u64,
+    fired: u32,
+    done: bool,
+}
+
+/// What the box has, for checking a workflow against it.
+struct BoxCatalog<'a>(&'a Hub);
+
+impl Catalog for BoxCatalog<'_> {
+    fn fields(&self, kind: &str) -> Option<Vec<String>> {
+        // Any field may be named: sources do not declare theirs yet.
+        self.0.connectors.list().iter().any(|p| p.writes.iter().any(|k| k == kind)).then(Vec::new)
+    }
+    fn tool(&self, _: &str) -> Option<bool> {
+        None
     }
 }
 
-fn holds(check: &WfCheck, context: &Context) -> bool {
-    let have = word(context, &check.field);
-    let (a, b) = (have.trim().to_lowercase(), check.value.trim().to_lowercase());
-    let numbers = || Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?));
-    match check.op.as_str() {
-        "is" => a == b,
-        "is_not" => a != b,
-        "contains" => a.contains(&b),
-        "has" => !a.is_empty(),
-        "above" => numbers().is_some_and(|(a, b)| a > b),
-        "below" => numbers().is_some_and(|(a, b)| a < b),
-        _ => false,
-    }
+/// The person's zone: what "every day at 09:00" means.
+fn zone(store: &Store) -> FixedOffset {
+    let minutes = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i32>().ok());
+    minutes
+        .and_then(|m| FixedOffset::east_opt(m * 60))
+        .unwrap_or_else(|| *chrono::Local::now().offset())
 }
 
-fn passes(input: &WfInput, context: &Context) -> bool {
-    input.on == "item" && word(context, "kind") == input.kind && input.checks.iter().all(|c| holds(c, context))
+fn moment(secs: u64, zone: &FixedOffset) -> Moment {
+    zone.timestamp_opt(secs as i64, 0).single().unwrap_or_default()
 }
 
-/// Put an item's words where the text says `{title}`, `{text}` or `{field}`.
-fn fill(text: &str, context: &Context) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        match rest[open..].find('}') {
-            Some(close) => {
-                out.push_str(&word(context, &rest[open + 1..open + close]));
-                rest = &rest[open + close + 1..];
-            }
-            None => {
-                out.push_str(&rest[open..]);
-                rest = "";
-            }
-        }
+/// An item as conditions see it: `title`, `text`, `kind`, `at` and its fields.
+fn item_fields(kind: &str, title: &str, at: u64, payload: &str, zone: &FixedOffset) -> Fields {
+    let mut fields: Fields = serde_json::from_str(payload).unwrap_or_default();
+    fields.insert("title".into(), title.into());
+    fields.insert("kind".into(), kind.into());
+    fields.entry("text").or_insert(Value::String(String::new()));
+    if at > 0 {
+        fields.entry("at").or_insert(iso(&moment(at, zone)).into());
     }
-    out.push_str(rest);
-    out.trim().to_string()
-}
-
-/// What one pass over a person's workflows did.
-#[derive(Default)]
-struct Pass {
-    /// Notices to announce on the person's phones.
-    notices: Vec<u64>,
-    changed: bool,
-}
-
-impl Hub {
-    pub fn workflow_info(&self, store: &Store, id: &str) -> Result<Option<WorkflowInfo>> {
-        let Some(mut info) = store.workflows()?.into_iter().find(|w| w.id == id) else {
-            return Ok(None);
-        };
-        info.recent = store.runs_of(id, 20)?;
-        // What lately would have started it: the person's check on a
-        // workflow someone else wrote, before they switch it on.
-        if let Some(input) = info.def.state(&info.def.start).and_then(|s| s.waits.as_ref()) {
-            for hit in store.items_search("", std::slice::from_ref(&input.kind), 0, 0, 200)? {
-                let Some((kind, title, _, _, payload)) = store.item(&hit.id)? else { continue };
-                info.looked_at += 1;
-                if passes(input, &context_of(&kind, &title, &payload)) {
-                    info.would_start_count += 1;
-                    if info.would_start.len() < 5 {
-                        info.would_start.push(title);
-                    }
-                }
-            }
-        }
-        Ok(Some(info))
-    }
-
-    /// Tell a person something: keep it as a notice and announce it on
-    /// their phones.
-    pub fn tell(&self, person_id: &str, store: &Store, title: &str, text: &str, by: &str) -> Result<u64> {
-        let seq = store.notice_add(title, text, by)?;
-        self.news.lock().unwrap().push((person_id.to_string(), seq));
-        self.bump();
-        Ok(seq)
-    }
-
-    /// An assistant wrote a workflow. It is kept switched off until the
-    /// person reads it in the app and says yes; with `replaces`, it then
-    /// takes that workflow's place.
-    pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &WorkflowDef, by: &str, replaces: &str) -> Result<WorkflowInfo> {
-        def.check().map_err(|e| anyhow!(e))?;
-        let all = store.workflows()?;
-        if all.len() >= MAX_WORKFLOWS || all.iter().filter(|w| w.waiting).count() >= 10 {
-            bail!("too many workflows are waiting for the person already; ask them to look at those first");
-        }
-        if !replaces.is_empty() && !all.iter().any(|w| w.id == replaces && !w.waiting) {
-            bail!("there is no workflow {replaces} to replace");
-        }
-        if store.meta("workflow_seq")?.is_none() {
-            store.set_meta("workflow_seq", &store.last_seq()?.to_string())?;
-        }
-        let id = new_id("wf");
-        store.workflow_propose(&id, def, by, replaces)?;
-        let what = if replaces.is_empty() {
-            "wrote a workflow for you"
-        } else {
-            "wants to change a workflow"
-        };
-        self.tell(
-            person_id,
-            store,
-            &format!("{by} {what}"),
-            &format!("\"{}\" does nothing until you read it and switch it on, under Workflows.", def.name),
-            &format!("agent:{by}"),
-        )?;
-        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
-    }
-
-    pub fn workflow_add(&self, store: &Store, def: &WorkflowDef) -> Result<WorkflowInfo> {
-        def.check().map_err(|e| anyhow!(e))?;
-        if store.workflows()?.len() >= MAX_WORKFLOWS {
-            bail!("that is the most workflows a person can have");
-        }
-        // Nothing that came in before now starts a run.
-        if store.meta("workflow_seq")?.is_none() {
-            store.set_meta("workflow_seq", &store.last_seq()?.to_string())?;
-        }
-        let id = new_id("wf");
-        store.workflow_put(&id, def)?;
-        self.bump();
-        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
-    }
-
-    /// Switch a workflow on or off, or rewrite it. Either way the runs it
-    /// has under way stop: they were started under the old terms.
-    pub fn workflow_change(&self, store: &Store, id: &str, change: &WorkflowChange) -> Result<Option<WorkflowInfo>> {
-        let Some(before) = store.workflows()?.into_iter().find(|w| w.id == id) else {
-            return Ok(None);
-        };
-        // Saying yes to a workflow written to take another's place.
-        if before.waiting && change.enabled == Some(true) && !before.replaces.is_empty() {
-            store.workflow_remove(&before.replaces)?;
-        }
-        if let Some(def) = &change.def {
-            def.check().map_err(|e| anyhow!(e))?;
-            store.workflow_put(id, def)?;
-        }
-        if let Some(enabled) = change.enabled {
-            store.workflow_enable(id, enabled)?;
-        }
-        if change.def.is_some() || change.enabled == Some(false) {
-            for (mut run, context) in store.runs_active()?.into_iter().filter(|(r, _)| r.workflow_id == id) {
-                let why = if change.def.is_some() {
-                    "The workflow was changed."
-                } else {
-                    "The workflow was switched off."
-                };
-                end(&mut run, "stopped", why);
-                store.run_save(&run, &context)?;
-            }
-        }
-        self.bump();
-        self.workflow_info(store, id)
-    }
-
-    pub fn workflow_remove(&self, store: &Store, id: &str) -> Result<bool> {
-        let removed = store.workflow_remove(id)?;
-        self.bump();
-        Ok(removed)
-    }
-
-    /// Do what entering `next` and every state after it asks, until a state
-    /// waits or the run ends.
-    fn advance(&self, store: &Store, def: &WorkflowDef, run: &mut WfRun, context: &Context, mut next: String, pass: &mut Pass) {
-        for _ in 0..MAX_STEPS {
-            let Some(state) = def.state(&next) else {
-                let why = if next.is_empty() { "Done." } else { "It led to a state that is not there." };
-                end(run, if next.is_empty() { "done" } else { "failed" }, why);
-                return;
-            };
-            run.state = state.id.clone();
-            run.wake_at = 0;
-            if let Some(action) = &state.does {
-                match self.act(store, &run.workflow_id, action, context, pass) {
-                    Ok(text) => step(run, &text),
-                    Err(e) => {
-                        end(run, "failed", &format!("Could not {}: {e}", action.act));
-                        return;
-                    }
-                }
-            }
-            match &state.waits {
-                None => next = state.then.clone(),
-                Some(input) if input.on == "time" => {
-                    run.wake_at = now() + input.after_secs;
-                    step(run, &format!("Waiting {}.", span(input.after_secs)));
-                    return;
-                }
-                Some(input) => {
-                    if input.within_secs > 0 {
-                        run.wake_at = now() + input.within_secs;
-                    }
-                    step(run, &format!("Waiting for a new {} item.", input.kind));
-                    return;
-                }
-            }
-        }
-        end(run, "failed", "It went round in a circle without waiting for anything.");
-    }
-
-    fn act(&self, store: &Store, workflow_id: &str, action: &WfAction, context: &Context, pass: &mut Pass) -> Result<String> {
-        let (title, text) = (fill(&action.title, context), fill(&action.text, context));
-        if title.is_empty() {
-            bail!("its title came out empty");
-        }
-        let by = format!("workflow:{workflow_id}");
-        match action.act.as_str() {
-            "notify" => {
-                pass.notices.push(store.notice_add(&title, &text, &by)?);
-                Ok(format!("Told you: {title}"))
-            }
-            "note" => {
-                store.note_create("note", &title, &text, &[], &by)?;
-                Ok(format!("Wrote the note \"{title}\"."))
-            }
-            other => bail!("the box does not know how to {other}"),
-        }
-    }
-
-    /// Take in what arrived since the last pass and what time has brought.
-    /// Returns when the earliest waiting run wants waking.
-    fn workflows_pass(&self, store: &Store, pass: &mut Pass) -> Result<Option<u64>> {
-        let Some(mut seq) = store.meta("workflow_seq")?.and_then(|s| s.parse::<u64>().ok()) else {
-            return Ok(None);
-        };
-        let workflows: Vec<WorkflowInfo> = store.workflows()?.into_iter().filter(|w| w.enabled).collect();
-        let def_of = |id: &str| workflows.iter().find(|w| w.id == id).map(|w| &w.def);
-
-        // New items: first to the runs that wait for one, then to first states.
-        loop {
-            let (changes, upto) = store.changes_since(seq)?;
-            for change in changes.iter().filter(|c| c.op == "create" && c.by.starts_with("source:")) {
-                let Some((kind, title, at, _, payload)) = store.item(&change.id)? else {
-                    continue;
-                };
-                let context = context_of(&kind, &title, &payload);
-
-                for (mut run, started_by) in store.runs_active()? {
-                    let Some(def) = def_of(&run.workflow_id) else { continue };
-                    let Some(state) = def.state(&run.state) else { continue };
-                    if state.waits.as_ref().is_some_and(|input| passes(input, &context)) {
-                        step(&mut run, &format!("Arrived: {title}"));
-                        let first: Context = serde_json::from_str(&started_by).unwrap_or_default();
-                        self.advance(store, def, &mut run, &first, state.then.clone(), pass);
-                        store.run_save(&run, &started_by)?;
-                        pass.changed = true;
-                    }
-                }
-                for workflow in &workflows {
-                    let Some(state) = workflow.def.state(&workflow.def.start) else { continue };
-                    let Some(input) = &state.waits else { continue };
-                    let fresh = if input.within_secs > 0 { input.within_secs } else { FRESH_SECS };
-                    if !passes(input, &context) || (at > 0 && at + fresh < now()) {
-                        continue;
-                    }
-                    let mut run = WfRun {
-                        id: new_id("run"),
-                        workflow_id: workflow.id.clone(),
-                        started_by: title.clone(),
-                        started_at: now(),
-                        ..Default::default()
-                    };
-                    step(&mut run, &format!("Started by: {title}"));
-                    self.advance(store, &workflow.def, &mut run, &context, state.then.clone(), pass);
-                    store.run_save(&run, &serde_json::to_string(&context)?)?;
-                    store.runs_trim(&workflow.id);
-                    pass.changed = true;
-                }
-            }
-            let done = changes.is_empty();
-            seq = upto;
-            store.set_meta("workflow_seq", &seq.to_string())?;
-            if done {
-                break;
-            }
-        }
-
-        // Time: a wait that is over, or an item that did not come in time.
-        let mut earliest = None;
-        for (mut run, started_by) in store.runs_active()? {
-            let Some(def) = def_of(&run.workflow_id) else { continue };
-            if run.wake_at > 0 && run.wake_at <= now() {
-                let state = def.state(&run.state);
-                let timed = state.and_then(|s| s.waits.as_ref()).is_some_and(|i| i.on == "time");
-                let next = state.map(|s| if timed { s.then.clone() } else { s.otherwise.clone() }).unwrap_or_default();
-                if !timed {
-                    step(&mut run, "Nothing came in time.");
-                }
-                let first: Context = serde_json::from_str(&started_by).unwrap_or_default();
-                self.advance(store, def, &mut run, &first, next, pass);
-                store.run_save(&run, &started_by)?;
-                pass.changed = true;
-            }
-            if run.ended_at == 0 && run.wake_at > 0 {
-                earliest = Some(earliest.map_or(run.wake_at, |e: u64| e.min(run.wake_at)));
-            }
-        }
-        Ok(earliest)
-    }
-}
-
-fn context_of(kind: &str, title: &str, payload: &str) -> Context {
-    let mut context: Context = serde_json::from_str(payload).unwrap_or_default();
-    context.insert("title".into(), title.into());
-    context.insert("kind".into(), kind.into());
-    context.entry("text").or_insert(Value::String(String::new()));
-    context
+    fields
 }
 
 fn step(run: &mut WfRun, text: &str) {
@@ -368,36 +112,774 @@ fn end(run: &mut WfRun, outcome: &str, text: &str) {
     run.wake_at = 0;
     run.ended_at = now();
     run.outcome = outcome.to_string();
+    run.question.clear();
+    run.choices.clear();
 }
 
-fn span(secs: u64) -> String {
-    match secs {
-        s if s < 120 => format!("{s} seconds"),
-        s if s < 7200 => format!("{} minutes", s / 60),
-        s if s < 172_800 => format!("{} hours", s / 3600),
-        s => format!("{} days", s / 86_400),
+fn parse(def: &Value) -> Result<Workflow> {
+    serde_json::from_value(def.clone()).map_err(|e| anyhow!("could not read the workflow: {e}"))
+}
+
+/// One pass over a person's workflows, or one answer of theirs.
+struct Engine<'a> {
+    store: &'a Store,
+    zone: FixedOffset,
+    now: u64,
+    /// Notices to announce on the person's phones.
+    notices: Vec<u64>,
+    changed: bool,
+    /// When the clock next starts something; 0 if nothing is set to.
+    wake: u64,
+    defs: HashMap<(String, u32), Option<Arc<Workflow>>>,
+}
+
+impl<'a> Engine<'a> {
+    fn new(store: &'a Store) -> Self {
+        Engine {
+            wake: 0,
+            store,
+            zone: zone(store),
+            now: now(),
+            notices: Vec::new(),
+            changed: false,
+            defs: HashMap::new(),
+        }
+    }
+
+    fn moment(&self) -> Moment {
+        moment(self.now, &self.zone)
+    }
+
+    /// Note a time the clock starts something, to be awake for it.
+    fn soon(&mut self, at: u64) {
+        if at > self.now && (self.wake == 0 || at < self.wake) {
+            self.wake = at;
+        }
+    }
+
+    /// The workflow a run follows: the version it started under.
+    fn def(&mut self, id: &str, version: u32) -> Option<Arc<Workflow>> {
+        let store = self.store;
+        self.defs
+            .entry((id.to_string(), version))
+            .or_insert_with(|| {
+                let text = store.workflow_version(id, version).ok().flatten()?;
+                serde_json::from_str::<Workflow>(&text).ok().map(Arc::new)
+            })
+            .clone()
+    }
+
+    /// What a run remembers, with the clock, for a condition to look at.
+    fn seen(&self, run: &WfRun) -> Fields {
+        let mut fields = time_fields(&self.moment());
+        fields.extend(run.vars.clone());
+        fields
+    }
+
+    fn save(&mut self, run: &WfRun, data: &Data) -> Result<()> {
+        self.changed = true;
+        self.store.run_save(run, &serde_json::to_string(data)?)
+    }
+
+    /// When the run next wants looking at, for the person to see.
+    fn wake(&self, run: &mut WfRun, data: &Data) {
+        let times = data.timers.iter().filter(|t| !t.done).map(|t| t.at).chain([data.stale_at, data.ask_until]);
+        run.wake_at = times.filter(|t| *t > 0).min().unwrap_or(0);
+    }
+
+    /// Work out when the state's timers fire. Called on entering, and
+    /// again when what the run remembers changes: "10 minutes before
+    /// {leave}" moves with it.
+    fn arm(&self, w: &Workflow, run: &WfRun, data: &mut Data, fresh: bool) {
+        let Some(state) = w.states.get(&run.state) else { return };
+        let entered = moment(data.entered, &self.zone);
+        if fresh {
+            data.timers = (0..state.after.len()).map(|index| Timer { index, ..Default::default() }).collect();
+            data.stale_at = state
+                .stale
+                .as_ref()
+                .and_then(|s| add(entered, &s.after, 1).ok())
+                .map_or(0, |t| t.timestamp() as u64);
+            data.truth.clear();
+            let clock = time_fields(&self.moment());
+            for t in &state.on {
+                if let Some(Event { time: Some(cond), .. }) = w.events.get(&t.event) {
+                    data.truth.insert(t.event.clone(), cond.holds(&clock, &run.vars, &self.moment()));
+                }
+            }
+        }
+        for timer in data.timers.iter_mut().filter(|t| t.fired == 0 && !t.done) {
+            // Only a timer that hangs on a variable moves after the state was entered.
+            if !fresh && !matches!(state.after[timer.index].delay, sprite_flow::Delay::Before { .. }) {
+                continue;
+            }
+            let at = state.after[timer.index].delay.at(&entered, &run.vars);
+            timer.at = at.map_or(0, |t| t.timestamp().max(1) as u64);
+        }
+    }
+
+    /// Do a list of actions for a run.
+    fn act(&mut self, run: &mut WfRun, data: &mut Data, actions: &[Action]) {
+        for a in actions {
+            let by = format!("workflow:{}", run.workflow_id);
+            let result: Result<String> = (|| {
+                if let Some(tell) = &a.tell {
+                    let title = fill(tell, &run.vars, "?");
+                    let text = a.text.as_deref().map(|t| fill(t, &run.vars, "?")).unwrap_or_default();
+                    self.notices.push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices)?);
+                    run.choices = a.choices.clone();
+                    return Ok(format!("Told you: {title}"));
+                }
+                if let Some(note) = &a.note {
+                    let title = fill(note, &run.vars, "?");
+                    self.store
+                        .note_create("note", &title, &fill(a.text.as_deref().unwrap_or(""), &run.vars, "?"), &[], &by)?;
+                    return Ok(format!("Wrote the note “{title}”."));
+                }
+                if let Some(set) = &a.set {
+                    for (name, value) in set {
+                        let value = match (value.get("from").and_then(Value::as_str), value.get("add").and_then(Value::as_str)) {
+                            (Some(from), Some(by)) => {
+                                let base = run.vars.get(from).and_then(|v| parse_moment(&show(v), &self.moment())).unwrap_or(self.moment());
+                                let (sign, span) = by.strip_prefix('-').map_or((1, by), |s| (-1, s));
+                                Value::String(iso(&add(base, span, sign).map_err(|e| anyhow!(e))?))
+                            }
+                            _ => match value {
+                                Value::String(s) => Value::String(fill(s, &run.vars, "")),
+                                other => other.clone(),
+                            },
+                        };
+                        run.vars.insert(name.clone(), value);
+                    }
+                    return Ok(format!("Set {}.", set.keys().cloned().collect::<Vec<_>>().join(", ")));
+                }
+                if let Some(snooze) = &a.snooze {
+                    let by = seconds(snooze).map_err(|e| anyhow!(e))?;
+                    for timer in data.timers.iter_mut().filter(|t| !t.done && t.at > 0) {
+                        timer.at = timer.at.max(self.now) + by;
+                    }
+                    return Ok(format!("Put the reminders off by {}.", sprite_flow::time::span_words(snooze)));
+                }
+                bail!("the box cannot call tools of plugins from a workflow yet")
+            })();
+            match result {
+                Ok(text) => step(run, &text),
+                Err(e) => step(run, &format!("Could not {}: {e}", words::action_short(a).unwrap_or_else(|| "do a step".into()))),
+            }
+        }
+    }
+
+    /// Enter `target` and every state after it, until one waits or the
+    /// run ends.
+    fn enter(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, target: &str) {
+        let mut next = Some(target.to_string());
+        for _ in 0..MAX_STEPS {
+            let Some(name) = next.take() else { return };
+            let Some(state) = w.states.get(&name) else {
+                end(run, "failed", "It led to a state that is not there.");
+                return;
+            };
+            run.state = name;
+            run.question.clear();
+            run.choices.clear();
+            *data = Data {
+                entered: self.now,
+                item_id: std::mem::take(&mut data.item_id),
+                ..Default::default()
+            };
+            self.act(run, data, &state.entry);
+            if state.final_ {
+                end(run, "done", "Done.");
+                return;
+            }
+            if let Some(branch) = state
+                .always
+                .iter()
+                .find(|b| b.if_.as_ref().is_none_or(|c| c.holds(&self.seen(run), &run.vars, &self.moment())))
+            {
+                if let Some(c) = &branch.if_ {
+                    step(run, &format!("{}.", words::cap(&c.words())));
+                }
+                next = Some(branch.target.clone());
+                continue;
+            }
+            if let Some(think) = &state.think {
+                step(run, "There is no model on this box to ask.");
+                next = Some(think.unclear.clone());
+                continue;
+            }
+            if let Some(ask) = &state.ask {
+                let question = fill(&ask.question, &run.vars, "?");
+                let choices = vec!["yes".to_string(), "no".to_string()];
+                let by = format!("workflow:{}", run.workflow_id);
+                match self.store.notice_ask(&question, "", &by, &run.id, &choices) {
+                    Ok(seq) => self.notices.push(seq),
+                    Err(e) => step(run, &format!("Could not ask you: {e}")),
+                }
+                let within = seconds(ask.within.as_deref().unwrap_or(ASK_WITHIN)).unwrap_or(1800);
+                data.ask_until = self.now + within;
+                run.question = question.clone();
+                run.choices = choices;
+                step(run, &format!("Asked you: {question}"));
+                self.wake(run, data);
+                return;
+            }
+            self.arm(w, run, data, true);
+            if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
+                step(run, &format!("{}.", words::cap(&check.if_.words())));
+                self.act(run, data, &check.do_);
+                next = Some(check.target.clone());
+                continue;
+            }
+            self.wake(run, data);
+            return;
+        }
+        end(run, "failed", "It went round in a circle without waiting for anything.");
+    }
+
+    /// Take an exit: say why, do what is done on the way, and go where
+    /// it leads, or stay.
+    fn go(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, why: &str, actions: &[Action], target: Option<&str>) {
+        step(run, why);
+        self.act(run, data, actions);
+        match target {
+            Some(target) => self.enter(w, run, data, target),
+            None => self.settle(w, run, data),
+        }
+    }
+
+    /// After what the run remembers may have changed: move the timers
+    /// that hang on it, and take the first check that now holds.
+    fn settle(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data) {
+        if run.ended_at > 0 {
+            return;
+        }
+        self.arm(w, run, data, false);
+        let hit = w
+            .states
+            .get(&run.state)
+            .and_then(|s| s.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())));
+        if let Some(check) = hit {
+            self.go(w, run, data, &format!("{}.", words::cap(&check.if_.words())), &check.do_, Some(&check.target));
+        } else {
+            self.wake(run, data);
+        }
+    }
+
+    /// Whether an item is the event, as far as the box can tell without a model.
+    fn is_event(&self, event: &Event, kind: &str, fields: &Fields, vars: &Fields) -> bool {
+        event.item.as_deref() == Some(kind) && event.judge.is_none() && event.where_.as_ref().is_none_or(|c| c.holds(fields, vars, &self.moment()))
+    }
+
+    /// Offer a new item to a run. True if the run took it.
+    #[allow(clippy::too_many_arguments)]
+    fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, id: &str, kind: &str, title: &str, fields: &Fields) -> bool {
+        if data.item_id == id {
+            return false;
+        }
+        let Some(state) = w.states.get(&run.state) else { return false };
+        let seen = self.seen(run);
+        let hit = state.on.iter().find(|t| {
+            w.events.get(&t.event).is_some_and(|e| self.is_event(e, kind, fields, &run.vars))
+                && t.where_.as_ref().is_none_or(|c| c.holds(fields, &run.vars, &self.moment()))
+                && t.if_.as_ref().is_none_or(|c| c.holds(&seen, &run.vars, &self.moment()))
+        });
+        let Some(t) = hit else { return false };
+        for (name, field) in &t.capture {
+            if let Some(value) = fields.get(field) {
+                run.vars.insert(name.clone(), value.clone());
+            }
+        }
+        self.go(w, run, data, &format!("Came in: {title}"), &t.do_, t.target.as_deref());
+        true
+    }
+
+    /// What time has brought a run: an answer that did not come, a
+    /// timer, the clock, a check, or going stale. True if anything happened.
+    fn on_time(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data) -> bool {
+        let Some(state) = w.states.get(&run.state) else {
+            end(run, "failed", "Its state is not in the workflow any more.");
+            return true;
+        };
+        if let Some(ask) = &state.ask {
+            if data.ask_until > 0 && data.ask_until <= self.now {
+                self.go(w, run, data, "You did not answer in time.", &[], Some(&ask.no_answer));
+                return true;
+            }
+            return false;
+        }
+        let mut happened = false;
+        // Timers, earliest first; one that leaves the state ends the round.
+        loop {
+            let due = data
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.done && t.at > 0 && t.at <= self.now)
+                .min_by_key(|(_, t)| t.at)
+                .map(|(i, _)| i);
+            let Some(i) = due else { break };
+            happened = true;
+            let after = &state.after[data.timers[i].index];
+            let timer = &mut data.timers[i];
+            timer.fired += 1;
+            if timer.first == 0 {
+                timer.first = timer.at;
+            }
+            match &after.repeat {
+                Some(r) => {
+                    let every = seconds(&r.every).unwrap_or(86_400) as f64;
+                    let mut gap = every * r.factor.unwrap_or(1.0).powi(timer.fired as i32 - 1);
+                    if let Some(max) = r.max.as_deref().and_then(|m| seconds(m).ok()) {
+                        gap = gap.min(max as f64);
+                    }
+                    timer.at = self.now + gap as u64;
+                    let over =
+                        r.times.is_some_and(|n| timer.fired > n) || r.for_.as_deref().and_then(|f| seconds(f).ok()).is_some_and(|f| timer.at > timer.first + f);
+                    timer.done = over;
+                }
+                None => timer.done = true,
+            }
+            let why = format!("Still here {}.", words::delay_words(&after.delay));
+            self.go(w, run, data, &why, &after.do_, after.target.as_deref());
+            if after.target.is_some() || run.ended_at > 0 {
+                return true;
+            }
+        }
+        // The clock: a time event happens when its condition becomes true.
+        let clock = time_fields(&self.moment());
+        for t in &state.on {
+            let Some(Event { time: Some(cond), .. }) = w.events.get(&t.event) else {
+                continue;
+            };
+            let holds = cond.holds(&clock, &run.vars, &self.moment());
+            let before = data.truth.insert(t.event.clone(), holds).unwrap_or(false);
+            if holds && !before && t.if_.as_ref().is_none_or(|c| c.holds(&self.seen(run), &run.vars, &self.moment())) {
+                self.go(w, run, data, &format!("{}.", words::cap(&cond.words())), &t.do_, t.target.as_deref());
+                if t.target.is_some() || run.ended_at > 0 {
+                    return true;
+                }
+                happened = true;
+            }
+        }
+        if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
+            self.go(w, run, data, &format!("{}.", words::cap(&check.if_.words())), &check.do_, Some(&check.target));
+            return true;
+        }
+        if let (Some(stale), true) = (&state.stale, data.stale_at > 0 && data.stale_at <= self.now) {
+            self.go(w, run, data, "Nothing happened for too long; giving up here.", &[], Some(&stale.target));
+            return true;
+        }
+        if happened {
+            self.wake(run, data);
+        }
+        happened
+    }
+
+    /// The person's answer to a run.
+    fn reply(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, word: &str) -> Result<()> {
+        let state = w.states.get(&run.state).ok_or_else(|| anyhow!("this run is not waiting for an answer"))?;
+        if let Some(ask) = &state.ask {
+            let target = match word {
+                "yes" => &ask.yes,
+                "no" => &ask.no,
+                _ => bail!("answer yes or no"),
+            };
+            self.go(w, run, data, &format!("You said {word}."), &[], Some(target));
+            return Ok(());
+        }
+        let seen = self.seen(run);
+        let hit = state.on.iter().find(|t| {
+            w.events.get(&t.event).is_some_and(|e| e.reply.as_deref() == Some(word)) && t.if_.as_ref().is_none_or(|c| c.holds(&seen, &run.vars, &self.moment()))
+        });
+        let Some(t) = hit else { bail!("this run is not waiting for “{word}”") };
+        self.go(w, run, data, &format!("You answered “{word}”."), &t.do_, t.target.as_deref());
+        Ok(())
+    }
+
+    /// What a run remembers from the start: `event`, `started` and what
+    /// the workflow captures. None if its `require` does not hold.
+    fn capture(&self, w: &Workflow, title: &str, item: &Fields) -> Option<Fields> {
+        let mut vars = Fields::new();
+        vars.insert("event".into(), title.into());
+        vars.insert("started".into(), iso(&self.moment()).into());
+        for (name, c) in &w.capture {
+            let found = if let (Some(from), Some(by)) = (&c.from, &c.add) {
+                let (sign, span) = by.strip_prefix('-').map_or((1, by.as_str()), |s| (-1, s));
+                vars.get(from)
+                    .and_then(|v| parse_moment(&show(v), &self.moment()))
+                    .and_then(|t| add(t, span, sign).ok())
+                    .map(|t| Value::String(iso(&t)))
+            } else if let (Some(field), Some(pattern)) = (&c.field, &c.pattern) {
+                let text = item.get(field).map(show).unwrap_or_default();
+                regex::Regex::new(pattern).ok().and_then(|re| {
+                    let found = re.captures(&text)?;
+                    Some(Value::String(found.get(1).or(found.get(0))?.as_str().to_string()))
+                })
+            } else if let Some(field) = &c.field {
+                item.get(field).filter(|v| !v.is_null()).cloned()
+            } else {
+                None
+            };
+            if let Some(value) = found.or_else(|| c.default.clone()) {
+                vars.insert(name.clone(), value);
+            }
+        }
+        let mut seen = time_fields(&self.moment());
+        seen.extend(vars.clone());
+        w.start.require.as_ref().is_none_or(|c| c.holds(&seen, &vars, &self.moment())).then_some(vars)
+    }
+
+    /// Start a run of a workflow.
+    fn start(&mut self, info: &WorkflowInfo, w: &Workflow, title: &str, item_id: &str, item: &Fields) -> Result<()> {
+        if w.start.mode.as_deref() == Some("single") && self.store.runs_active()?.iter().any(|(r, _)| r.workflow_id == info.id) {
+            return Ok(());
+        }
+        let Some(vars) = self.capture(w, title, item) else { return Ok(()) };
+        let mut run = WfRun {
+            id: new_id("run"),
+            workflow_id: info.id.clone(),
+            started_by: title.to_string(),
+            started_at: self.now,
+            version: info.version,
+            vars,
+            ..Default::default()
+        };
+        let mut data = Data {
+            item_id: item_id.to_string(),
+            ..Default::default()
+        };
+        step(&mut run, &format!("Started: {title}"));
+        self.enter(w, &mut run, &mut data, &w.initial);
+        self.save(&run, &data)?;
+        self.store.runs_trim(&info.id);
+        Ok(())
+    }
+
+    /// Take in what arrived since the last pass and what time has brought.
+    fn pass(&mut self) -> Result<()> {
+        let Some(mut seq) = self.store.meta("workflow_seq")?.and_then(|s| s.parse::<u64>().ok()) else {
+            return Ok(());
+        };
+        let on: Vec<(WorkflowInfo, Workflow)> = self
+            .store
+            .workflows()?
+            .into_iter()
+            .filter(|w| w.enabled)
+            .filter_map(|info| parse(&info.def).ok().map(|w| (info, w)))
+            .collect();
+        let live = |id: &str| on.iter().any(|(info, _)| info.id == id);
+
+        // New items: first to the runs under way, then to what they may start.
+        loop {
+            let (changes, upto) = self.store.changes_since(seq)?;
+            for change in changes.iter().filter(|c| c.op == "create" && c.by.starts_with("source:")) {
+                let Some((kind, title, at, _, payload)) = self.store.item(&change.id)? else {
+                    continue;
+                };
+                let fields = item_fields(&kind, &title, at, &payload, &self.zone);
+                for (mut run, data) in self.store.runs_active()? {
+                    let (true, Some(w)) = (live(&run.workflow_id), self.def(&run.workflow_id, run.version)) else {
+                        continue;
+                    };
+                    let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+                    if self.on_item(&w, &mut run, &mut data, &change.id, &kind, &title, &fields) {
+                        self.save(&run, &data)?;
+                    }
+                }
+                if at > 0 && at + FRESH_SECS < self.now {
+                    continue;
+                }
+                for (info, w) in &on {
+                    let starts = w
+                        .start
+                        .on
+                        .iter()
+                        .filter_map(|name| w.events.get(name))
+                        .any(|e| self.is_event(e, &kind, &fields, &Fields::new()));
+                    if starts {
+                        self.start(info, w, &title, &change.id, &fields)?;
+                    }
+                }
+            }
+            let done = changes.is_empty();
+            seq = upto;
+            self.store.set_meta("workflow_seq", &seq.to_string())?;
+            if done {
+                break;
+            }
+        }
+
+        // Starts the clock brings: a schedule, a moment, a time event.
+        for (info, w) in &on {
+            let key = |what: &str| format!("wf_{what}:{}", info.id);
+            if let Some(every) = &w.start.every {
+                let next = self.store.meta(&key("next"))?.and_then(|t| t.parse::<u64>().ok());
+                match next {
+                    Some(next) if next <= self.now => {
+                        // One run for the time that came, however many were missed while locked.
+                        let after = every.after_run(&moment(next, &self.zone)).max(every.next(&self.moment()));
+                        self.store.set_meta(&key("next"), &after.timestamp().to_string())?;
+                        self.start(info, w, &words::cap(&words::every_words(every)), "", &Fields::new())?;
+                    }
+                    Some(next) => self.soon(next),
+                    None => self.store.set_meta(&key("next"), &every.next(&self.moment()).timestamp().to_string())?,
+                }
+            }
+            if let Some(at) = w.start.at.as_deref().and_then(|t| parse_moment(t, &self.moment())) {
+                self.soon(at.timestamp() as u64);
+                if at.timestamp() as u64 <= self.now && self.store.meta(&key("at"))?.as_deref() != Some(&info.version.to_string()) {
+                    self.store.set_meta(&key("at"), &info.version.to_string())?;
+                    self.start(info, w, "The set time came", "", &Fields::new())?;
+                }
+            }
+            if w.start.now && self.store.meta(&key("now"))?.as_deref() != Some(&info.version.to_string()) {
+                self.store.set_meta(&key("now"), &info.version.to_string())?;
+                self.start(info, w, "You switched it on", "", &Fields::new())?;
+            }
+            let clock = time_fields(&self.moment());
+            for name in &w.start.on {
+                let Some(Event { time: Some(cond), .. }) = w.events.get(name) else { continue };
+                let holds = cond.holds(&clock, &Fields::new(), &self.moment());
+                let key = format!("wf_truth:{}:{name}", info.id);
+                let before = self.store.meta(&key)?;
+                if before.as_deref() != Some(if holds { "1" } else { "0" }) {
+                    self.store.set_meta(&key, if holds { "1" } else { "0" })?;
+                    // The first look only notes how things stand.
+                    if holds && before.is_some() {
+                        self.start(info, w, &words::cap(&cond.words()), "", &Fields::new())?;
+                    }
+                }
+            }
+        }
+
+        // What time has brought the runs under way.
+        for (mut run, data) in self.store.runs_active()? {
+            let (true, Some(w)) = (live(&run.workflow_id), self.def(&run.workflow_id, run.version)) else {
+                continue;
+            };
+            let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+            if self.on_time(&w, &mut run, &mut data) {
+                self.save(&run, &data)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Hub {
+    /// A workflow with everything a person needs to judge it: in words,
+    /// as a diagram, its latest runs, and what lately would have started it.
+    pub fn workflow_info(&self, store: &Store, id: &str) -> Result<Option<WorkflowInfo>> {
+        let Some(mut info) = store.workflows()?.into_iter().find(|w| w.id == id) else {
+            return Ok(None);
+        };
+        info.recent = store.runs_of(id, 20)?;
+        let Ok(w) = parse(&info.def) else { return Ok(Some(info)) };
+        let mut live: HashMap<String, u32> = HashMap::new();
+        for run in info.recent.iter().filter(|r| r.ended_at == 0) {
+            *live.entry(run.state.clone()).or_default() += 1;
+        }
+        info.lines = words::lines(&w)
+            .into_iter()
+            .map(|l| WfLine {
+                kind: l.kind,
+                text: l.text,
+                depth: l.depth,
+            })
+            .collect();
+        info.graph = serde_json::to_value(sprite_flow::graph(&w, &live))?;
+        info.needs_model = w.needs_model();
+        // What lately would have started it: the person's check on a
+        // workflow someone else wrote, before they switch it on.
+        let engine = Engine::new(store);
+        let events: Vec<&Event> = w.start.on.iter().filter_map(|n| w.events.get(n)).filter(|e| e.item.is_some()).collect();
+        let kinds: Vec<String> = events.iter().filter_map(|e| e.item.clone()).collect();
+        if !kinds.is_empty() {
+            for hit in store.items_search("", &kinds, 0, 0, 200)? {
+                let Some((kind, title, at, _, payload)) = store.item(&hit.id)? else {
+                    continue;
+                };
+                let fields = item_fields(&kind, &title, at, &payload, &engine.zone);
+                info.looked_at += 1;
+                if events.iter().any(|e| engine.is_event(e, &kind, &fields, &Fields::new())) && engine.capture(&w, &title, &fields).is_some() {
+                    info.would_start_count += 1;
+                    if info.would_start.len() < 5 {
+                        info.would_start.push(title);
+                    }
+                }
+            }
+        }
+        Ok(Some(info))
+    }
+
+    /// Tell a person something: keep it as a notice and announce it on
+    /// their phones.
+    pub fn tell(&self, person_id: &str, store: &Store, title: &str, text: &str, by: &str) -> Result<u64> {
+        let seq = store.notice_add(title, text, by)?;
+        self.news.lock().unwrap().push((person_id.to_string(), seq));
+        self.bump();
+        Ok(seq)
+    }
+
+    /// Read a workflow as it was written, put approval gates where it
+    /// changes things, and check it against what this box has.
+    pub fn workflow_read(&self, def: &Value) -> Result<Workflow> {
+        let mut w = parse(def)?;
+        let catalog = BoxCatalog(self);
+        w.add_gates(&catalog);
+        let problems = w.problems(&catalog);
+        if !problems.is_empty() {
+            bail!("the workflow needs changes:\n- {}", problems.join("\n- "));
+        }
+        Ok(w)
+    }
+
+    fn workflow_keep(&self, store: &Store, all: &[WorkflowInfo]) -> Result<()> {
+        if all.len() >= MAX_WORKFLOWS {
+            bail!("that is the most workflows a person can have");
+        }
+        // Nothing that came in before now starts a run.
+        if store.meta("workflow_seq")?.is_none() {
+            store.set_meta("workflow_seq", &store.last_seq()?.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// An assistant wrote a workflow. It is kept switched off until the
+    /// person reads it in the app and says yes; with `replaces`, it then
+    /// takes that workflow's place.
+    pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &Value, by: &str, replaces: &str) -> Result<WorkflowInfo> {
+        let w = self.workflow_read(def)?;
+        let all = store.workflows()?;
+        if all.iter().filter(|w| w.waiting).count() >= 10 {
+            bail!("too many workflows are waiting for the person already; ask them to look at those first");
+        }
+        if !replaces.is_empty() && !all.iter().any(|w| w.id == replaces && !w.waiting) {
+            bail!("there is no workflow {replaces} to replace");
+        }
+        self.workflow_keep(store, &all)?;
+        let id = new_id("wf");
+        store.workflow_propose(&id, &serde_json::to_string(&w)?, by, replaces)?;
+        let what = if replaces.is_empty() {
+            "wrote a workflow for you"
+        } else {
+            "wants to change a workflow"
+        };
+        self.tell(
+            person_id,
+            store,
+            &format!("{by} {what}"),
+            &format!("“{}” does nothing until you read it and switch it on, under Workflows.", w.name),
+            &format!("agent:{by}"),
+        )?;
+        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
+    }
+
+    /// The person adds a workflow themselves: it is on at once.
+    pub fn workflow_add(&self, store: &Store, def: &Value) -> Result<WorkflowInfo> {
+        let w = self.workflow_read(def)?;
+        Self::runs_here(&w)?;
+        self.workflow_keep(store, &store.workflows()?)?;
+        let id = new_id("wf");
+        store.workflow_put(&id, &serde_json::to_string(&w)?)?;
+        self.bump();
+        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
+    }
+
+    /// Whether this box can run all of the workflow.
+    fn runs_here(w: &Workflow) -> Result<()> {
+        let needs = w.needs_model();
+        if !needs.is_empty() {
+            bail!("this workflow needs a model on the box, and there is none: {}", needs.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Switch a workflow on or off, or rewrite it. Runs under way carry
+    /// on under the version they started with; switching it off stops them.
+    pub fn workflow_change(&self, store: &Store, id: &str, change: &WorkflowChange) -> Result<Option<WorkflowInfo>> {
+        let Some(before) = store.workflows()?.into_iter().find(|w| w.id == id) else {
+            return Ok(None);
+        };
+        if let Some(def) = &change.def {
+            let w = self.workflow_read(def)?;
+            Self::runs_here(&w)?;
+            store.workflow_put(id, &serde_json::to_string(&w)?)?;
+        }
+        if let Some(enabled) = change.enabled {
+            if enabled {
+                Self::runs_here(&parse(&before.def)?)?;
+                // A schedule counts from now, not from when it was last on.
+                let _ = store.set_meta(&format!("wf_next:{id}"), "");
+            }
+            // Saying yes to a workflow written to take another's place.
+            if before.waiting && enabled && !before.replaces.is_empty() {
+                store.workflow_remove(&before.replaces)?;
+            }
+            store.workflow_enable(id, enabled)?;
+        }
+        if change.enabled == Some(false) {
+            for (mut run, data) in store.runs_active()?.into_iter().filter(|(r, _)| r.workflow_id == id) {
+                end(&mut run, "stopped", "The workflow was switched off.");
+                store.run_save(&run, &data)?;
+            }
+        }
+        self.bump();
+        self.workflow_info(store, id)
+    }
+
+    pub fn workflow_remove(&self, store: &Store, id: &str) -> Result<bool> {
+        let removed = store.workflow_remove(id)?;
+        self.bump();
+        Ok(removed)
+    }
+
+    /// The person answers a run: yes or no to a question, or one of the
+    /// words a message offered.
+    pub fn workflow_reply(&self, person_id: &str, store: &Store, run_id: &str, word: &str) -> Result<WfRun> {
+        let Some((mut run, data)) = store.run(run_id)? else { bail!("no such run") };
+        if run.ended_at > 0 {
+            bail!("this run has ended");
+        }
+        let mut engine = Engine::new(store);
+        let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
+        let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+        engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str())?;
+        engine.save(&run, &data)?;
+        let mut news = self.news.lock().unwrap();
+        news.extend(engine.notices.iter().map(|seq| (person_id.to_string(), *seq)));
+        drop(news);
+        self.bump();
+        Ok(run)
     }
 }
 
 /// Run everyone's workflows for as long as the box is up: whenever
-/// something is written, and when a waiting run's time comes.
+/// something is written, and every little while for what the clock brings.
 pub fn spawn(hub: Arc<Hub>) {
     tokio::spawn(async move {
         let mut feed = hub.feed.subscribe();
         loop {
             feed.borrow_and_update();
-            let mut wake = now() + 30;
+            let mut wake = now() + 20;
             for (person_id, store) in hub.open_people() {
-                let mut pass = Pass::default();
-                match hub.workflows_pass(&store, &mut pass) {
-                    Ok(Some(at)) => wake = wake.min(at),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("sprited: a pass over workflows failed: {e:#}"),
+                let mut engine = Engine::new(&store);
+                if let Err(e) = engine.pass() {
+                    eprintln!("sprited: a pass over workflows failed: {e:#}");
                 }
-                if pass.changed {
+                let (notices, changed) = (std::mem::take(&mut engine.notices), engine.changed);
+                if engine.wake > 0 {
+                    wake = wake.min(engine.wake);
+                }
+                drop(engine);
+                if let Ok(active) = store.runs_active() {
+                    wake = active.iter().map(|(r, _)| r.wake_at).filter(|t| *t > 0).fold(wake, u64::min);
+                }
+                if changed {
                     hub.bump();
                 }
-                for notice in pass.notices {
+                for notice in notices {
                     crate::push::news(&hub, &person_id, notice).await;
                 }
             }
@@ -405,45 +887,11 @@ pub fn spawn(hub: Arc<Hub>) {
             for (person_id, notice) in waiting {
                 crate::push::news(&hub, &person_id, notice).await;
             }
-            let pause = Duration::from_secs(wake.saturating_sub(now()).clamp(1, 30));
+            let pause = Duration::from_secs(wake.saturating_sub(now()).clamp(1, 20));
             tokio::select! {
                 _ = feed.changed() => {}
                 _ = tokio::time::sleep(pause) => {}
             }
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn context(json: Value) -> Context {
-        json.as_object().unwrap().clone()
-    }
-
-    #[test]
-    fn checks_and_text() {
-        let item = context(serde_json::json!({ "kind": "location", "title": "Arrived at Gym", "arrived": "Gym", "speed_kmh": 4.5 }));
-        let check = |field: &str, op: &str, value: &str| {
-            holds(
-                &WfCheck {
-                    field: field.into(),
-                    op: op.into(),
-                    value: value.into(),
-                },
-                &item,
-            )
-        };
-        assert!(check("arrived", "is", "gym "));
-        assert!(!check("arrived", "is", "Home"));
-        assert!(check("left", "is_not", "Gym"));
-        assert!(check("title", "contains", "gym"));
-        assert!(check("arrived", "has", ""));
-        assert!(!check("left", "has", ""));
-        assert!(check("speed_kmh", "below", "5"));
-        assert!(!check("speed_kmh", "above", "5"));
-        assert!(!check("arrived", "above", "5"));
-        assert_eq!(fill("At {arrived}: {title} {nothing}{", &item), "At Gym: Arrived at Gym {");
-    }
 }

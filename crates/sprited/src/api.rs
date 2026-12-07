@@ -72,6 +72,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/approvals/{id}", post(approval_answer))
         .route("/v1/workflows", get(workflows).post(workflow_add))
         .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
+        .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/notices", get(notices))
         .route("/v1/notices/{seq}", get(notice))
         .route("/v1/access_log", get(access_log))
@@ -559,8 +560,8 @@ async fn workflows(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
 async fn workflow_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WorkflowInfo> {
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
-    let def: WorkflowDef = parse(&body)?;
-    Ok(Json(hub.workflow_add(&store, &def)?))
+    let def: serde_json::Value = parse(&body)?;
+    Ok(Json(hub.workflow_add(&store, &def).map_err(|e| ApiErr::bad(e.to_string()))?))
 }
 
 fn no_workflow() -> ApiErr {
@@ -578,7 +579,10 @@ async fn workflow_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let change: WorkflowChange = parse(&body)?;
-    hub.workflow_change(&store, &id, &change)?.map(Json).ok_or_else(no_workflow)
+    hub.workflow_change(&store, &id, &change)
+        .map_err(|e| ApiErr::bad(e.to_string()))?
+        .map(Json)
+        .ok_or_else(no_workflow)
 }
 
 async fn workflow_remove(
@@ -595,6 +599,18 @@ async fn workflow_remove(
         return Err(no_workflow());
     }
     Ok(Json(serde_json::json!({ "removed": true })))
+}
+
+/// The person's answer to a run that waits for one: yes or no to its
+/// question, or one of the words its message offered.
+async fn run_reply(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WfRun> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let reply: RunReply = parse(&body)?;
+    Ok(Json(
+        hub.workflow_reply(&device.person_id, &store, &id, &reply.word)
+            .map_err(|e| ApiErr::bad(e.to_string()))?,
+    ))
 }
 
 /// The latest things the box told this person, newest first.

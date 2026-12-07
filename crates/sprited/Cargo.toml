@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sprite-notes.workspace = true
 sprite-proto.workspace = true
+sprite-flow.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,9 +29,10 @@ http = "1"
 qrcode = { version = "0.15", default-features = false }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+regex = "1"
 
 [dev-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sprite-testkit = { path = "../sprite-testkit" }
 sprite-wasm = { path = "../sprite-wasm", features = ["standin"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }

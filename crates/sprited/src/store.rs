@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use sprite_notes::{Edit, Note};
-use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, WfRun, WorkflowDef, WorkflowInfo, b64, new_id, unb64};
+use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, WfRun, WorkflowInfo, b64, new_id, unb64};
 
 use crate::now;
 
@@ -173,6 +173,18 @@ impl Store {
                 "ALTER TABLE workflows ADD COLUMN written_by TEXT NOT NULL DEFAULT '';
                  ALTER TABLE workflows ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE workflows ADD COLUMN replaces TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        // Stores made before workflows were statecharts: those workflows
+        // cannot be read any more, and their runs go with them.
+        if conn.prepare("SELECT version FROM workflows LIMIT 0").is_err() {
+            conn.execute_batch(
+                "DELETE FROM workflow_runs; DELETE FROM workflows;
+                 ALTER TABLE workflows ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE notices ADD COLUMN run TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE notices ADD COLUMN choices TEXT NOT NULL DEFAULT '';
+                 CREATE TABLE IF NOT EXISTS workflow_versions (
+                   id TEXT NOT NULL, version INTEGER NOT NULL, def TEXT NOT NULL, PRIMARY KEY (id, version));",
             )?;
         }
         conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema_version', ?1)", [SCHEMA_VERSION])?;
@@ -724,24 +736,58 @@ impl Store {
         );
     }
 
-    pub fn workflow_put(&self, id: &str, def: &WorkflowDef) -> Result<()> {
-        self.db().execute(
-            "INSERT INTO workflows (id, def, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET def = ?2",
-            rusqlite::params![id, serde_json::to_string(def)?, crate::now() as i64],
+    /// Keep a workflow, or a new version of it. Returns its version.
+    pub fn workflow_put(&self, id: &str, def: &str) -> Result<u32> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO workflows (id, def, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET def = ?2, version = version + 1",
+            rusqlite::params![id, def, crate::now() as i64],
         )?;
+        let version: u32 = db.query_row("SELECT version FROM workflows WHERE id = ?1", [id], |r| r.get(0))?;
+        db.execute(
+            "INSERT OR REPLACE INTO workflow_versions (id, version, def) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, version, def],
+        )?;
+        // The last 20 versions, and any a run still follows.
+        db.execute(
+            "DELETE FROM workflow_versions WHERE id = ?1 AND version <= ?2
+               AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.workflow_id = ?1 AND r.ended_at = 0)",
+            rusqlite::params![id, version as i64 - 20],
+        )?;
+        drop(db);
         self.changed("workflow", id, "put");
-        Ok(())
+        Ok(version)
     }
 
     /// Keep a workflow an assistant wrote. It is off, and waits for the
     /// person's yes.
-    pub fn workflow_propose(&self, id: &str, def: &WorkflowDef, written_by: &str, replaces: &str) -> Result<()> {
-        self.db().execute(
+    pub fn workflow_propose(&self, id: &str, def: &str, written_by: &str, replaces: &str) -> Result<()> {
+        let db = self.db();
+        db.execute(
             "INSERT INTO workflows (id, def, enabled, created_at, written_by, waiting, replaces) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5)",
-            rusqlite::params![id, serde_json::to_string(def)?, crate::now() as i64, written_by, replaces],
+            rusqlite::params![id, def, crate::now() as i64, written_by, replaces],
         )?;
+        db.execute(
+            "INSERT INTO workflow_versions (id, version, def) VALUES (?1, 1, ?2)",
+            rusqlite::params![id, def],
+        )?;
+        drop(db);
         self.changed("workflow", id, "put");
         Ok(())
+    }
+
+    /// A workflow as it was at a version.
+    pub fn workflow_version(&self, id: &str, version: u32) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT def FROM workflow_versions WHERE id = ?1 AND version = ?2",
+                rusqlite::params![id, version],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn workflow_enable(&self, id: &str, enabled: bool) -> Result<bool> {
@@ -756,6 +802,7 @@ impl Store {
     pub fn workflow_remove(&self, id: &str) -> Result<bool> {
         let db = self.db();
         db.execute("DELETE FROM workflow_runs WHERE workflow_id = ?1", [id])?;
+        db.execute("DELETE FROM workflow_versions WHERE id = ?1", [id])?;
         let n = db.execute("DELETE FROM workflows WHERE id = ?1", [id])?;
         drop(db);
         self.changed("workflow", id, "delete");
@@ -769,7 +816,7 @@ impl Store {
             "SELECT w.id, w.def, w.enabled, w.created_at,
                     (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id),
                     (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id AND r.ended_at = 0),
-                    w.written_by, w.waiting, w.replaces
+                    w.written_by, w.waiting, w.replaces, w.version
              FROM workflows w ORDER BY w.created_at, w.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -783,14 +830,18 @@ impl Store {
                 r.get::<_, String>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, u32>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, def, enabled, created_at, runs, active, written_by, waiting, replaces) = row?;
+            let (id, def, enabled, created_at, runs, active, written_by, waiting, replaces, version) = row?;
+            let def: serde_json::Value = serde_json::from_str(&def)?;
             out.push(WorkflowInfo {
                 id,
-                def: serde_json::from_str(&def)?,
+                name: def["name"].as_str().unwrap_or_default().to_string(),
+                def,
+                version,
                 enabled: enabled != 0,
                 created_at: created_at as u64,
                 runs: runs as u64,
@@ -804,11 +855,11 @@ impl Store {
         Ok(out)
     }
 
-    /// Write a run as it now is. `context` is the item that started it.
+    /// Write a run as it now is. `context` is what the engine keeps for it.
     pub fn run_save(&self, run: &WfRun, context: &str) -> Result<()> {
         self.db().execute(
             "INSERT INTO workflow_runs (id, workflow_id, started_at, ended_at, wake_at, run, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (id) DO UPDATE SET ended_at = ?4, wake_at = ?5, run = ?6",
+             ON CONFLICT (id) DO UPDATE SET ended_at = ?4, wake_at = ?5, run = ?6, context = ?7",
             rusqlite::params![
                 run.id,
                 run.workflow_id,
@@ -837,7 +888,12 @@ impl Store {
         Ok(out)
     }
 
-    /// Runs that have not ended, each with the item that started it.
+    /// One run, with what the engine keeps for it.
+    pub fn run(&self, id: &str) -> Result<Option<(WfRun, String)>> {
+        Ok(self.runs_where("id = ?1", id, 1)?.pop())
+    }
+
+    /// Runs that have not ended, each with what the engine keeps for it.
     pub fn runs_active(&self) -> Result<Vec<(WfRun, String)>> {
         self.runs_where("ended_at = 0 AND ?1 = ''", "", 10_000)
     }
@@ -863,10 +919,15 @@ impl Store {
     // ---- notices ----
 
     pub fn notice_add(&self, title: &str, text: &str, by: &str) -> Result<u64> {
+        self.notice_ask(title, text, by, "", &[])
+    }
+
+    /// A notice the person can answer: it names the run and the words.
+    pub fn notice_ask(&self, title: &str, text: &str, by: &str, run: &str, choices: &[String]) -> Result<u64> {
         let db = self.db();
         db.execute(
-            "INSERT INTO notices (at, title, text, by) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![crate::now() as i64, title, text, by],
+            "INSERT INTO notices (at, title, text, by, run, choices) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![crate::now() as i64, title, text, by, run, choices.join(" ")],
         )?;
         let seq = db.last_insert_rowid() as u64;
         // Keep the last 500.
@@ -879,7 +940,7 @@ impl Store {
     /// The latest notices, newest first.
     pub fn notices(&self, limit: usize) -> Result<Vec<Notice>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT seq, at, title, text, by FROM notices ORDER BY seq DESC LIMIT ?1")?;
+        let mut stmt = db.prepare("SELECT seq, at, title, text, by, run, choices FROM notices ORDER BY seq DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit as i64], |r| {
             Ok(Notice {
                 seq: r.get::<_, i64>(0)? as u64,
@@ -887,6 +948,8 @@ impl Store {
                 title: r.get(2)?,
                 text: r.get(3)?,
                 by: r.get(4)?,
+                run: r.get(5)?,
+                choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
