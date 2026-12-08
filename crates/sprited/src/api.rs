@@ -412,20 +412,7 @@ async fn source_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, heade
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let new: NewSource = parse(&body)?;
-    let added = hub.source_add(&store, &new).map_err(|e| ApiErr::bad(e.to_string()))?;
-    // A plugin that can try what the person filled in does so now: a
-    // wrong key is told here, not the first time something needs it.
-    let info = hub.connectors.info(&added.connector).filter(|info| !info.check.is_empty());
-    if let (Some(info), Some(row)) = (info, store.source(&added.id)?)
-        && let Err(said) = hub.source_act(&store, &info, &row, &info.check, "{}").await
-    {
-        store.source_pause(&added.id, true)?;
-        hub.source_restart(&device.person_id, &added.id);
-        store.source_remove(&added.id)?;
-        hub.bump();
-        return Err(ApiErr::bad(said));
-    }
-    Ok(Json(added))
+    hub.source_connect(&store, &device.person_id, &new).await.map(Json).map_err(ApiErr::bad)
 }
 
 async fn source_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<SourceInfo> {

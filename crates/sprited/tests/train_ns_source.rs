@@ -214,3 +214,40 @@ async fn the_real_ns_answers() {
     let near = agent.call("train-ns_disruptions", json!({ "station": "Amsterdam Centraal" })).await;
     println!("near Amsterdam Centraal: {near}");
 }
+
+/// Whoever runs the box can hand it a source as a file, to move a key
+/// from another program on the machine: it is tried like any other,
+/// connected for the person who has unlocked, and the file is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_is_taken_from_a_file_in_the_data_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = service(Arc::new(Mutex::new(Vec::new()))).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+    ];
+    let data = dir.path().join("data");
+    let sprite = BoxProc::start_with(SPRITED, &data, &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+
+    let import = data.join("import");
+    std::fs::create_dir_all(&import).unwrap();
+    let with =
+        |key: &str| json!({ "connector": "train-ns", "settings": { "key": key, "host": addr.to_string(), "base_url": format!("http://{addr}") } }).to_string();
+    std::fs::write(import.join("wrong.json"), with("wrong-key")).unwrap();
+    std::fs::write(import.join("ns.json"), with("good-key")).unwrap();
+    std::fs::write(import.join("notes.txt"), "left alone").unwrap();
+
+    let mut sources: Vec<SourceInfo> = Vec::new();
+    for _ in 0..300 {
+        sources = phone.get("/v1/sources").await;
+        if !sources.is_empty() && !import.join("wrong.json").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(sources.len(), 1, "{sources:?}");
+    assert_eq!(sources[0].connector, "train-ns");
+    assert!(!import.join("ns.json").exists() && !import.join("wrong.json").exists());
+    assert!(import.join("notes.txt").exists());
+}

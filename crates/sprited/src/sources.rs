@@ -385,6 +385,62 @@ impl Hub {
         Ok(self.source_info(store, &row, false))
     }
 
+    /// Connect a source for a person. A plugin that can try what was
+    /// filled in does so now: a wrong key is told here, not the first
+    /// time something needs it, and nothing is kept.
+    pub async fn source_connect(self: &Arc<Self>, store: &Arc<Store>, person_id: &str, new: &NewSource) -> std::result::Result<SourceInfo, String> {
+        let added = self.source_add(store, new).map_err(|e| e.to_string())?;
+        let info = self.connectors.info(&added.connector).filter(|info| !info.check.is_empty());
+        if let (Some(info), Ok(Some(row))) = (info, store.source(&added.id))
+            && let Err(said) = self.source_act(store, &info, &row, &info.check, "{}").await
+        {
+            let _ = store.source_pause(&added.id, true);
+            self.source_restart(person_id, &added.id);
+            let _ = store.source_remove(&added.id);
+            self.bump();
+            return Err(said);
+        }
+        Ok(added)
+    }
+
+    /// Whoever runs the box can hand it a source to connect, as a file in
+    /// `import/` under its data folder: what the app would send, as JSON
+    /// (`connector`, `settings`, and `name` and `room` if wanted). It is
+    /// for moving a key from another program on the same machine without
+    /// typing it into a phone. The file is taken once a person has
+    /// unlocked (the only one, or the one whose id it names as `person`),
+    /// and is removed whatever comes of it, since it holds a secret. What
+    /// came of it is printed, without the settings.
+    async fn imports(self: &Arc<Self>) {
+        let Ok(files) = std::fs::read_dir(self.dir.join("import")) else { return };
+        let open = self.open_people();
+        for file in files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let asked: Value = serde_json::from_str(&text).unwrap_or_default();
+            let person = match asked["person"].as_str() {
+                Some(id) => open.iter().find(|(person, _)| person == id),
+                None if open.len() == 1 => open.first(),
+                None => None,
+            };
+            // Nobody to give it to yet: it waits.
+            let Some((person_id, store)) = person else { continue };
+            let _ = std::fs::remove_file(&file);
+            let outcome = async {
+                let new: NewSource = serde_json::from_value(asked.clone()).map_err(|e| format!("it is not a source: {e}"))?;
+                if self.connectors.info(&new.connector).is_none() {
+                    self.plugin_install(&new.connector).await.map_err(|e| e.to_string())?;
+                }
+                self.source_connect(store, person_id, &new).await
+            }
+            .await;
+            match outcome {
+                Ok(source) => println!("sprited: import/{name}: connected {} ({})", source.name, source.connector),
+                Err(said) => println!("sprited: import/{name}: not connected: {said}"),
+            }
+        }
+    }
+
     /// Stop a source's connector; the supervisor starts it again if it should run.
     pub fn source_restart(&self, person_id: &str, source_id: &str) {
         if let Some(handle) = self.runners.lock().unwrap().running.remove(&(person_id.to_string(), source_id.to_string())) {
@@ -608,6 +664,7 @@ impl Hub {
 pub fn spawn(hub: Arc<Hub>) {
     tokio::spawn(async move {
         loop {
+            hub.imports().await;
             hub.reconcile();
             tokio::select! {
                 _ = hub.sources_kick.notified() => {}
