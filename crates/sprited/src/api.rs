@@ -75,6 +75,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/zone", put(zone))
         .route("/v1/model", get(model).put(model_set).delete(model_clear))
+        .route("/v1/records", get(records))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice))
@@ -633,6 +634,41 @@ async fn zone(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: He
     }
     store_for(&hub, &device)?.set_meta("utc_offset_min", &zone.utc_offset_min.to_string())?;
     Ok(Json(zone))
+}
+
+/// The kinds of record this person's workflows keep, or would once
+/// switched on: what there is to share with an assistant.
+async fn records(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<RecordKind>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let mut kinds: Vec<RecordKind> = store
+        .record_counts()?
+        .into_iter()
+        .map(|(kind, count)| RecordKind {
+            kind,
+            count,
+            kept_by: Vec::new(),
+        })
+        .collect();
+    for info in store.workflows()? {
+        let Ok(w) = serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()) else {
+            continue;
+        };
+        for kind in w.records() {
+            let at = kinds.iter().position(|k| k.kind == kind).unwrap_or_else(|| {
+                kinds.push(RecordKind {
+                    kind: kind.clone(),
+                    ..Default::default()
+                });
+                kinds.len() - 1
+            });
+            if !kinds[at].kept_by.contains(&w.name) {
+                kinds[at].kept_by.push(w.name.clone());
+            }
+        }
+    }
+    kinds.sort_by(|a, b| a.kind.cmp(&b.kind));
+    Ok(Json(kinds))
 }
 
 /// Whether this person's box has a model to ask.

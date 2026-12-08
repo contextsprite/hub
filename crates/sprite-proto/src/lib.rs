@@ -926,6 +926,17 @@ pub struct Zone {
     pub utc_offset_min: i32,
 }
 
+/// A kind of record the person's workflows keep, such as `bill`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordKind {
+    pub kind: String,
+    /// How many are kept now.
+    pub count: u64,
+    /// The workflows that keep them, by name.
+    #[serde(default)]
+    pub kept_by: Vec<String>,
+}
+
 /// The model this person's box may ask, with a key of their own. With one,
 /// workflows can read things out of what comes in and decide what a plain
 /// check cannot.

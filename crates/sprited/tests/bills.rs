@@ -178,6 +178,12 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     let outcomes: Vec<&str> = reading.recent.iter().map(|r| r.outcome.as_str()).collect();
     assert!(outcomes.contains(&"skipped") && outcomes.contains(&"done"), "{outcomes:?}");
 
+    // The app is told what kinds of record there are to share.
+    let kinds: Vec<RecordKind> = phone.get("/v1/records").await;
+    assert_eq!(kinds.len(), 1);
+    assert_eq!((kinds[0].kind.as_str(), kinds[0].count), ("bill", 1));
+    assert_eq!(kinds[0].kept_by, ["Bills from mail", "Bill reminders"]);
+
     // An assistant the bills are shared with finds it.
     let box_info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
     let grants = vec![Grant {
