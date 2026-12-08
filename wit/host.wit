@@ -65,6 +65,15 @@ interface state {
     set: func(key: string, value: string);
 }
 
+/// The other plugins this one's manifest says it uses. The box carries
+/// out the call with the person's own set-up of that plugin, and only for
+/// actions that need no approval.
+interface plugins {
+    /// Have another plugin carry out one of its actions. `input` and the
+    /// result are JSON objects.
+    call: async func(plugin: string, action: string, input: string) -> result<string, string>;
+}
+
 /// The connector's log, shown in the app.
 interface log {
     enum level { debug, info, warn }
@@ -78,6 +87,7 @@ world connector {
     import secrets;
     import state;
     import log;
+    import plugins;
 
     /// Run until there is nothing more to do, or for as long as a
     /// connection is worth holding open. The box starts it again on its

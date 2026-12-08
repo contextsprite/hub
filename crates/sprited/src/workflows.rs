@@ -406,7 +406,10 @@ impl<'a> Engine<'a> {
             Then::Go(None) => self.settle(w, run, data),
             Then::Poll => {
                 let every = w.states.get(&run.state).and_then(|s| s.poll.as_ref()).and_then(|p| p.every.as_deref());
-                data.poll_at = self.now + seconds(every.unwrap_or("15m")).unwrap_or(900).max(300);
+                // No oftener than every five minutes. Tests do not wait that long.
+                let fast = std::env::var("SPRITE_TEST_FAST_POLLS").is_ok_and(|v| v == "1");
+                let gap = seconds(every.unwrap_or("15m")).unwrap_or(900).max(300);
+                data.poll_at = self.now + if fast { 1 } else { gap };
                 self.settle(w, run, data);
             }
             // Questions to the model carry on in `thought`.

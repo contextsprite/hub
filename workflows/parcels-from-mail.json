@@ -1,0 +1,70 @@
+{
+  "name": "Parcels from mail",
+  "events": {
+    "shipment": {
+      "item": "email",
+      "where": {
+        "any": [
+          { "field": "subject", "op": "matches", "value": "(?i)verzonden|onderweg|bezorg|pakket|pakje|zending|track|shipped|shipment|dispatched|delivery|delivered|parcel|package|order|bestelling|afgeleverd" },
+          { "field": "text", "op": "matches", "value": "(?i)track ?(&|and|en) ?trace|trackingnummer|tracking number|volg je pakket|volg uw zending|track your (order|parcel|package)" }
+        ]
+      },
+      "judge": "a message about a parcel that is, or soon will be, on its way to this person, or that has just been delivered to them. Not an advertisement, an order confirmation with nothing sent yet, a return, or a parcel this person sent to someone else."
+    }
+  },
+  "start": { "on": ["shipment"] },
+  "capture": {
+    "shop": { "extract": "who it was bought from, as a short name", "default": "A parcel" },
+    "item": { "extract": "what is in it, in a few words", "default": "" },
+    "carrier": { "extract": "who delivers it", "type": "choice", "choices": ["DHL", "PostNL", "DPD", "UPS", "GLS", "other"], "default": "other" },
+    "code": { "extract": "the tracking code: the letters and digits the carrier knows the parcel by, without spaces" },
+    "expected": { "extract": "the day it is expected to be delivered, if the message says", "type": "date" },
+    "delivered": { "extract": "yes if the message says it has been delivered or is ready to collect", "type": "choice", "choices": ["yes", "no"], "default": "no" },
+    "status": { "extract": "where the parcel is now, in a few words", "default": "" }
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {
+      "always": [
+        { "if": { "field": "code", "op": "exists", "value": false }, "target": "NO_CODE" },
+        { "if": { "field": "delivered", "op": "eq", "value": "yes" }, "target": "DELIVERED" },
+        { "target": "KEEP" }
+      ]
+    },
+    "KEEP": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{code}",
+          "title": "{shop}: {item}",
+          "at": "{expected}",
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "mail": "{event}" }
+        }
+      ],
+      "final": true
+    },
+    "DELIVERED": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{code}",
+          "title": "{shop}: {item}",
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "delivered": "yes" }
+        }
+      ],
+      "final": true
+    },
+    "NO_CODE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{shop} {item}",
+          "title": "{shop}: {item}",
+          "at": "{expected}",
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "status": "{status}", "delivered": "{delivered}", "mail": "{event}" }
+        }
+      ],
+      "final": true
+    }
+  }
+}

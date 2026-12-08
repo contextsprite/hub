@@ -29,7 +29,7 @@ wasmtime::component::bindgen!({
 
 pub use sprite::host::items::Item;
 pub use sprite::host::log::Level;
-use sprite::host::{connection, http, items, log, secrets, state};
+use sprite::host::{connection, http, items, log, plugins, secrets, state};
 
 /// What a connector may do, from its manifest and the person's approval.
 #[derive(Clone, Debug, Default)]
@@ -55,6 +55,11 @@ pub trait Backend: Send + Sync + 'static {
     fn state_get(&self, key: &str) -> Option<String>;
     fn state_set(&self, key: &str, value: &str);
     fn log(&self, level: Level, text: &str);
+    /// Have another plugin carry out an action, if this one may use it.
+    fn call(&self, plugin: &str, _action: &str, _input: &str) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+        let said = format!("this plugin is not set to use {plugin}");
+        Box::pin(async move { Err(said) })
+    }
 }
 
 /// Bytes that left the box and came back, per connector run.
@@ -126,6 +131,7 @@ impl Runtime {
         secrets::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         state::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         log::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
+        plugins::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         Ok(Runtime {
             engine,
             linker: Arc::new(linker),
@@ -244,6 +250,68 @@ fn tls_config() -> std::io::Result<tokio_rustls::rustls::ClientConfig> {
         .with_no_client_auth())
 }
 
+/// The grant of a plugin that may reach any public website.
+pub const ANYWHERE: &str = "*:443";
+
+/// Whether an address is out on the internet: not this machine, a home or
+/// office network, a link-local or carrier-shared range, or a multicast or
+/// reserved one.
+pub fn is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (18..20).contains(&o[1])))
+        }
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public(std::net::IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80
+                    || first == 0x2001 && v6.segments()[1] == 0xdb8)
+            }
+        },
+    }
+}
+
+/// Where a website is, if every address it has is a public one.
+async fn public_address(host: &str) -> Result<std::net::SocketAddr, String> {
+    let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 443))
+        .await
+        .map_err(|_| format!("there is no website called {host}"))?
+        .collect();
+    match found.first() {
+        Some(first) if found.iter().all(|a| is_public(a.ip())) => Ok(*first),
+        Some(_) => Err(format!("{host} is not a public website; this plugin reaches only those")),
+        None => Err(format!("there is no website called {host}")),
+    }
+}
+
+fn web_client_for(host: &str, address: std::net::SocketAddr) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config().map_err(|e| e.to_string())?)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("sprite-connector")
+        .resolve(host, address)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 fn web_client() -> Result<reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     CLIENT
@@ -274,13 +342,28 @@ impl<T> http::HostWithStore<T> for SpriteHost {
             return Ok(Err("connectors make https requests only".into()));
         }
         let name = format!("{}:{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(443));
-        if !grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
-            return Ok(Err(format!("this connector is not allowed to reach {name}")));
+        let named = grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(&name));
+        // A plugin granted the web at large reaches public https sites
+        // only: never this machine, or the network it is on.
+        let mut pinned = None;
+        if !named {
+            if !(secure && grants.hosts.iter().any(|h| h == ANYWHERE) && name.ends_with(":443")) {
+                return Ok(Err(format!("this connector is not allowed to reach {name}")));
+            }
+            match public_address(url.host_str().unwrap_or("")).await {
+                Ok(address) => pinned = Some(address),
+                Err(said) => return Ok(Err(said)),
+            }
         }
         let Ok(method) = reqwest::Method::from_bytes(req.method.to_ascii_uppercase().as_bytes()) else {
             return Ok(Err(format!("{} is not a request method", req.method)));
         };
-        let client = match web_client() {
+        let client = match pinned {
+            // The address that was checked is the one connected to.
+            Some(address) => web_client_for(url.host_str().unwrap_or(""), address),
+            None => web_client(),
+        };
+        let client = match client {
             Ok(client) => client,
             Err(e) => return Ok(Err(format!("the box cannot make web requests: {e}"))),
         };
@@ -467,6 +550,15 @@ impl<T> items::HostWithStore<T> for SpriteHost {
 }
 
 impl items::Host for Ctx {}
+
+impl<T> plugins::HostWithStore<T> for SpriteHost {
+    async fn call(accessor: &Accessor<T, Self>, plugin: String, action: String, input: String) -> wasmtime::Result<Result<String, String>> {
+        let backend = accessor.with(|mut access| access.get().backend.clone());
+        Ok(backend.call(&plugin, &action, &input).await)
+    }
+}
+
+impl plugins::Host for Ctx {}
 
 impl secrets::Host for Ctx {
     fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {

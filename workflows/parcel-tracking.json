@@ -1,0 +1,339 @@
+{
+  "name": "Parcel tracking",
+  "events": {
+    "parcel": {
+      "item": "parcel",
+      "where": {
+        "field": "delivered",
+        "op": "exists",
+        "value": false
+      }
+    }
+  },
+  "start": {
+    "on": [
+      "parcel"
+    ]
+  },
+  "capture": {
+    "key": {
+      "field": "key"
+    },
+    "what": {
+      "field": "title"
+    },
+    "carrier": {
+      "field": "carrier",
+      "default": "other"
+    },
+    "code": {
+      "field": "code",
+      "default": ""
+    }
+  },
+  "connections": {
+    "coming": {
+      "items": "parcel",
+      "where": {
+        "field": "delivered",
+        "op": "exists",
+        "value": false
+      },
+      "limit": 20
+    }
+  },
+  "templates": {
+    "list": "{#coming}- {title} ({carrier}) {window}\n{/coming}{^coming}Nothing on the way.\n{/coming}"
+  },
+  "initial": "NEW",
+  "states": {
+    "NEW": {
+      "entry": [
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "all": [
+              {
+                "field": "carrier",
+                "op": "eq",
+                "value": "DHL"
+              },
+              {
+                "field": "code",
+                "op": "ne",
+                "value": ""
+              }
+            ]
+          },
+          "target": "DHL"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "field": "carrier",
+                "op": "eq",
+                "value": "PostNL"
+              },
+              {
+                "field": "code",
+                "op": "ne",
+                "value": ""
+              }
+            ]
+          },
+          "target": "POSTNL"
+        },
+        {
+          "target": "BY_MAIL"
+        }
+      ]
+    },
+    "DHL": {
+      "poll": {
+        "tool": "parcel-dhl-nl.track",
+        "args": {
+          "code": "{code}"
+        },
+        "every": "30m",
+        "save": "live"
+      },
+      "checks": [
+        {
+          "if": {
+            "field": "live.delivered",
+            "op": "eq",
+            "value": true
+          },
+          "target": "DELIVERED"
+        },
+        {
+          "if": {
+            "field": "live.window.day",
+            "op": "exists"
+          },
+          "do": [
+            {
+              "set": {
+                "when": {
+                  "from": "live.window.from",
+                  "add": "0m"
+                }
+              }
+            },
+            {
+              "record": "parcel",
+              "key": "{key}",
+              "title": "{what}",
+              "at": "{live.window.from}",
+              "fields": {
+                "status": "{live.status}",
+                "window": "{when.day}, {live.window.from_time} to {live.window.to_time}"
+              }
+            },
+            {
+              "tell": "{what} comes {when.day}",
+              "text": "Between {live.window.from_time} and {live.window.to_time}, with {carrier}."
+            },
+            {
+              "read": [
+                "coming"
+              ]
+            },
+            {
+              "show": "Parcels",
+              "headline": "{coming.count} on the way",
+              "template": "list"
+            }
+          ],
+          "target": "DHL_KNOWN"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "GONE"
+      }
+    },
+    "DHL_KNOWN": {
+      "poll": {
+        "tool": "parcel-dhl-nl.track",
+        "args": {
+          "code": "{code}"
+        },
+        "every": "30m",
+        "save": "live"
+      },
+      "checks": [
+        {
+          "if": {
+            "field": "live.delivered",
+            "op": "eq",
+            "value": true
+          },
+          "target": "DELIVERED"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "GONE"
+      }
+    },
+    "POSTNL": {
+      "poll": {
+        "tool": "parcel-postnl.track",
+        "args": {
+          "code": "{code}"
+        },
+        "every": "30m",
+        "save": "live"
+      },
+      "checks": [
+        {
+          "if": {
+            "field": "live.delivered",
+            "op": "eq",
+            "value": true
+          },
+          "target": "DELIVERED"
+        },
+        {
+          "if": {
+            "field": "live.window.day",
+            "op": "exists"
+          },
+          "do": [
+            {
+              "set": {
+                "when": {
+                  "from": "live.window.from",
+                  "add": "0m"
+                }
+              }
+            },
+            {
+              "record": "parcel",
+              "key": "{key}",
+              "title": "{what}",
+              "at": "{live.window.from}",
+              "fields": {
+                "status": "{live.status}",
+                "window": "{when.day}, {live.window.from_time} to {live.window.to_time}"
+              }
+            },
+            {
+              "tell": "{what} comes {when.day}",
+              "text": "Between {live.window.from_time} and {live.window.to_time}, with {carrier}."
+            },
+            {
+              "read": [
+                "coming"
+              ]
+            },
+            {
+              "show": "Parcels",
+              "headline": "{coming.count} on the way",
+              "template": "list"
+            }
+          ],
+          "target": "POSTNL_KNOWN"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "GONE"
+      }
+    },
+    "POSTNL_KNOWN": {
+      "poll": {
+        "tool": "parcel-postnl.track",
+        "args": {
+          "code": "{code}"
+        },
+        "every": "30m",
+        "save": "live"
+      },
+      "checks": [
+        {
+          "if": {
+            "field": "live.delivered",
+            "op": "eq",
+            "value": true
+          },
+          "target": "DELIVERED"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "GONE"
+      }
+    },
+    "BY_MAIL": {
+      "stale": {
+        "after": "14d",
+        "target": "GONE"
+      }
+    },
+    "DELIVERED": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "title": "{what}",
+          "fields": {
+            "delivered": "yes",
+            "status": "{live.status}"
+          }
+        },
+        {
+          "tell": "Delivered: {what}",
+          "text": "{carrier} says: {live.status}."
+        },
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
+        }
+      ],
+      "final": true
+    },
+    "GONE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "title": "{what}",
+          "fields": {
+            "delivered": "unknown"
+          }
+        },
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
+        }
+      ],
+      "final": true
+    }
+  }
+}

@@ -608,6 +608,9 @@ pub struct PluginEntry {
     /// release of `repo` at `tag`.
     #[serde(default)]
     pub from: String,
+    /// The other plugins it uses, by id: they are installed with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
     pub wasm_sha256: String,
     pub json_sha256: String,
 }
@@ -734,6 +737,11 @@ pub struct ConnectorInfo {
     /// are told why. Empty: nothing is tried.
     #[serde(default)]
     pub check: String,
+    /// The other plugins it uses, by id. It can have them carry out
+    /// actions that need no approval, with the person's own set-up of
+    /// them; connecting it connects them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
     #[serde(default)]
     pub actions: Vec<ActionInfo>,
 }

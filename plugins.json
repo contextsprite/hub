@@ -9,6 +9,15 @@
     "json_sha256": "1a8eeb2d29efbef04d2f14cd15d4bcfbc0138d3f02a1ca489abf1fcdf4672a57"
   },
   {
+    "id": "browser",
+    "name": "Browser",
+    "about": "Opens a public web page as a browser asks for it and reads what it says. It does not run a page's scripts. Other plugins use it for sites with no service of their own.",
+    "repo": "contextsprite/plugin-browser",
+    "tag": "v0.1.0",
+    "wasm_sha256": "b461924b0cccf67c1579441b170497c93529108c25239717c6a76c5825b6750a",
+    "json_sha256": "5df4615d93d5c1e70b103ca76d62e18611c04b9ae46af22b5e944030a293827a"
+  },
+  {
     "id": "calendar",
     "name": "Calendar",
     "about": "Brings in the events of a calendar from its private link. Read-only.",
@@ -43,6 +52,18 @@
     "tag": "v0.1.0",
     "wasm_sha256": "6455865aa9b2e057b5b7e1046152a195c479ffa93c66ae996956d658febdf5c5",
     "json_sha256": "489818101d384bf376f6b4e30190885b7cb8a36ee2cb2cae16ba624f0921a9b4"
+  },
+  {
+    "id": "parcel-postnl",
+    "name": "PostNL parcels",
+    "about": "Where a PostNL parcel is and when it will come, by its tracking code and postcode. No account needed.",
+    "repo": "contextsprite/plugin-parcel-postnl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "2452c17cab009033134feaa49eacb45f589ad254c1f6c93f60c591071e68d991",
+    "json_sha256": "35fad9b042ac13d25d2d81204baa632192bc6d1dff8f75feb83cc43e83d82315",
+    "uses": [
+      "browser"
+    ]
   },
   {
     "id": "rain-nl",

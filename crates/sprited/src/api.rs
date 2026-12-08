@@ -534,6 +534,12 @@ async fn source_remove(
 ) -> Res<serde_json::Value> {
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
+    if let Some(row) = store.source(&id)? {
+        let leaning = hub.source_used_by(&store, &row.connector);
+        if !leaning.is_empty() {
+            return Err(ApiErr::bad(format!("{} uses it. Remove that first.", leaning.join(" and "))));
+        }
+    }
     // Stop it first, so nothing lands after its items are gone.
     store.source_pause(&id, true)?;
     hub.source_restart(&device.person_id, &id);

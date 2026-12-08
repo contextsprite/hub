@@ -185,6 +185,9 @@ struct StoreBackend {
     settings: HashMap<String, String>,
     /// The bytes it may keep between runs.
     keep: u64,
+    /// The plugins it may have carry out actions; none for a plugin that
+    /// is itself being used by another.
+    uses: Vec<String>,
 }
 
 impl Backend for StoreBackend {
@@ -233,6 +236,29 @@ impl Backend for StoreBackend {
         self.store.source_state_set(&self.source_id, key, value);
     }
 
+    fn call(&self, plugin: &str, action: &str, input: &str) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
+        let (hub, store) = (self.hub.clone(), self.store.clone());
+        let allowed = self.uses.iter().any(|u| u == plugin);
+        let (plugin, action, input) = (plugin.to_string(), action.to_string(), input.to_string());
+        Box::pin(async move {
+            if !allowed {
+                return Err(format!("this plugin is not set to use {plugin}"));
+            }
+            let info = hub.connectors.info(&plugin).ok_or_else(|| format!("the plugin {plugin} is not on this box"))?;
+            let known = info
+                .actions
+                .iter()
+                .find(|a| a.name == action)
+                .ok_or_else(|| format!("{} has no action called {action}", info.name))?;
+            if known.approval != "never" {
+                return Err(format!("{} asks the person before it does that; a plugin cannot ask for it", info.name));
+            }
+            let source = store.sources().unwrap_or_default().into_iter().find(|s| s.connector == plugin && !s.paused);
+            let source = source.ok_or_else(|| format!("{} is not set up, or is paused", info.name))?;
+            hub.source_act_as(&store, &info, &source, &action, &input, true).await
+        })
+    }
+
     fn log(&self, level: Level, text: &str) {
         let level = match level {
             Level::Debug => "debug",
@@ -256,7 +282,7 @@ pub struct Runners {
 }
 
 impl Hub {
-    fn backend(self: &Arc<Self>, store: &Arc<Store>, info: &ConnectorInfo, row: &SourceRow) -> (Arc<StoreBackend>, Grants) {
+    fn backend(self: &Arc<Self>, store: &Arc<Store>, info: &ConnectorInfo, row: &SourceRow, used: bool) -> (Arc<StoreBackend>, Grants) {
         let settings = settings_of(info, row);
         // What the plugin asks for, as far as the person allowed it.
         let room = allowed(row).given(&info.asks());
@@ -270,6 +296,7 @@ impl Hub {
                 account,
                 settings,
                 keep: room.keep_mb << 20,
+                uses: if used { Vec::new() } else { info.uses.clone() },
             }),
             grants,
         )
@@ -389,6 +416,7 @@ impl Hub {
     /// filled in does so now: a wrong key is told here, not the first
     /// time something needs it, and nothing is kept.
     pub async fn source_connect(self: &Arc<Self>, store: &Arc<Store>, person_id: &str, new: &NewSource) -> std::result::Result<SourceInfo, String> {
+        self.source_needs(store, &new.connector).await?;
         let added = self.source_add(store, new).map_err(|e| e.to_string())?;
         let info = self.connectors.info(&added.connector).filter(|info| !info.check.is_empty());
         if let (Some(info), Ok(Some(row))) = (info, store.source(&added.id))
@@ -401,6 +429,52 @@ impl Hub {
             return Err(said);
         }
         Ok(added)
+    }
+
+    /// Before a plugin is connected, the plugins it uses are: installed if
+    /// they are not, and set up for this person if that takes nothing
+    /// from them. One that needs something filled in is named, for the
+    /// person to add first.
+    async fn source_needs(self: &Arc<Self>, store: &Arc<Store>, connector: &str) -> std::result::Result<(), String> {
+        let Some(info) = self.connectors.info(connector) else { return Ok(()) };
+        for id in &info.uses {
+            let used = match self.connectors.info(id) {
+                Some(used) => used,
+                None => self
+                    .plugin_install(id)
+                    .await
+                    .map_err(|e| format!("{} uses the plugin {id}, which could not be installed: {e}", info.name))?,
+            };
+            if store.sources().unwrap_or_default().iter().any(|s| s.connector == *id) {
+                continue;
+            }
+            if used.settings.iter().any(|f| f.default.is_none()) {
+                return Err(format!(
+                    "{} uses {}, which needs setting up first: add {} under Sources, then this",
+                    info.name, used.name, used.name
+                ));
+            }
+            let new = NewSource {
+                connector: id.clone(),
+                name: String::new(),
+                settings: BTreeMap::new(),
+                room: Room::default(),
+            };
+            self.source_add(store, &new)
+                .map_err(|e| format!("{} uses {}, which could not be set up: {e}", info.name, used.name))?;
+        }
+        Ok(())
+    }
+
+    /// The person's other sources whose plugin uses this one's, by name.
+    pub fn source_used_by(&self, store: &Store, connector: &str) -> Vec<String> {
+        let sources = store.sources().unwrap_or_default();
+        // The last source of a plugin is the one others lean on.
+        if sources.iter().filter(|s| s.connector == connector).count() != 1 {
+            return Vec::new();
+        }
+        let leans = |s: &&SourceRow| self.connectors.info(&s.connector).is_some_and(|i| i.uses.iter().any(|u| u == connector));
+        sources.iter().filter(leans).map(|s| s.name.clone()).collect()
     }
 
     /// Whoever runs the box can hand it a source to connect, as a file in
@@ -484,7 +558,21 @@ impl Hub {
         action: &str,
         input: &str,
     ) -> std::result::Result<String, String> {
-        let (backend, grants) = self.backend(store, info, source);
+        self.source_act_as(store, info, source, action, input, false).await
+    }
+
+    /// As [`Hub::source_act`]; `used` when another plugin asked for it,
+    /// in which case this one cannot ask others in turn.
+    async fn source_act_as(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        info: &ConnectorInfo,
+        source: &SourceRow,
+        action: &str,
+        input: &str,
+        used: bool,
+    ) -> std::result::Result<String, String> {
+        let (backend, grants) = self.backend(store, info, source, used);
         let (hub, connector) = (self.clone(), source.connector.clone());
         let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
             .await
@@ -612,7 +700,7 @@ impl Hub {
                 if !info.runs {
                     return Ok(());
                 }
-                let (backend, grants) = self.backend(&store, &info, &row);
+                let (backend, grants) = self.backend(&store, &info, &row, false);
                 let (hub, connector) = (self.clone(), row.connector.clone());
                 let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
                     .await
