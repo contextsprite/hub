@@ -45,6 +45,15 @@
     "json_sha256": "879d11886b90d9e29bf50448b887040dec8f179614d6b0b97eb5891980316665"
   },
   {
+    "id": "traffic-nl",
+    "name": "Traffic in the Netherlands",
+    "about": "The delay right now along a car route in the Netherlands, and the accidents and closures on it, from NDW. No account needed.",
+    "repo": "contextsprite/plugin-traffic-nl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "643e059168c96260060db7b9030193e80de6544ff74555de83a1e958bae55bde",
+    "json_sha256": "d62d8560ada7452251fbfec51089434e6962664d6d111186ff84a585f1f864e0"
+  },
+  {
     "id": "transitous",
     "name": "Transitous",
     "about": "Routes by car, bike, foot and public transport, and finding places by name, from Transitous. No account needed.",
