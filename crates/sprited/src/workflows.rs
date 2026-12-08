@@ -1553,8 +1553,6 @@ impl Hub {
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.called(&w, &mut run, &mut data, result);
         engine.save(&run, &data)?;
-        // Answered: what the run said before is done with.
-        store.notices_done_for(&run.id, false, &engine.notices)?;
         let mut news = self.news.lock().unwrap();
         news.extend(engine.notices.iter().map(|seq| (person_id.to_string(), *seq)));
         drop(news);
@@ -1574,6 +1572,8 @@ impl Hub {
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str())?;
         engine.save(&run, &data)?;
+        // Answered: what the run said before is done with.
+        store.notices_done_for(&run.id, false, &engine.notices)?;
         let mut news = self.news.lock().unwrap();
         news.extend(engine.notices.iter().map(|seq| (person_id.to_string(), *seq)));
         drop(news);

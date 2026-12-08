@@ -1110,9 +1110,13 @@ impl Store {
     pub fn notices_done_for(&self, run: &str, only_asking: bool, keep: &[u64]) -> Result<()> {
         let seqs: Vec<i64> = {
             let db = self.db();
-            let mut stmt = db.prepare("SELECT seq FROM notices WHERE run = ?1 AND done = 0 AND (?2 = 0 OR choices != '')")?;
-            let rows = stmt.query_map(rusqlite::params![run, only_asking as i64], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut stmt = db.prepare("SELECT seq, choices FROM notices WHERE run = ?1 AND done = 0")?;
+            let rows = stmt.query_map([run], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let all: Vec<(i64, String)> = rows.collect::<rusqlite::Result<_>>()?;
+            all.into_iter()
+                .filter(|(_, choices)| !only_asking || !choices.is_empty())
+                .map(|(seq, _)| seq)
+                .collect()
         };
         for seq in seqs.into_iter().filter(|s| !keep.contains(&(*s as u64))) {
             self.notice_done(seq as u64)?;

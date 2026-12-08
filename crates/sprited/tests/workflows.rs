@@ -207,8 +207,8 @@ async fn a_run_remembers_waits_and_takes_answers() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(
         titles(&phone).await.iter().filter(|t| *t == "Still at Gym").count(),
-        1,
-        "the snoozed timer kept quiet"
+        0,
+        "answered, so it is done with, and the snoozed timer kept quiet"
     );
     // Leaving the place the run remembers moves it on, by the old version's words.
     feed("fix-5", now(), "Left Office", json!({ "left": "Office" })).await;
