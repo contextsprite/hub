@@ -570,7 +570,14 @@ async fn approval_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
 
 async fn workflows(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<WorkflowInfo>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    Ok(Json(store_for(&hub, &device)?.workflows()?))
+    let mut all = store_for(&hub, &device)?.workflows()?;
+    // In a list too, a workflow says whether it needs a model.
+    for info in &mut all {
+        if let Ok(w) = serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()) {
+            info.needs_model = w.needs_model();
+        }
+    }
+    Ok(Json(all))
 }
 
 async fn workflow_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WorkflowInfo> {
