@@ -115,7 +115,17 @@ fn label(first: String, acts: &[Action]) -> Vec<String> {
     let mut out = wrap(&first, 30, 3);
     let done: Vec<String> = acts
         .iter()
-        .map(|a| action_short(a).unwrap_or_else(|| if a.tell.is_some() { "tell you".into() } else { "keep a note".into() }))
+        .map(|a| {
+            action_short(a).unwrap_or_else(|| {
+                if a.tell.is_some() {
+                    "tell you".into()
+                } else if a.record.is_some() {
+                    "keep a record".into()
+                } else {
+                    "keep a note".into()
+                }
+            })
+        })
         .collect();
     if !done.is_empty() {
         out.push(format!("⚡ {}", short(&done.join(", "), 30)));
@@ -221,7 +231,7 @@ fn node_lines(w: &Workflow, s: &State) -> (String, Vec<(String, String)>) {
     for a in &s.entry {
         let kind = if a.tell.is_some() || a.show.is_some() || a.hide {
             "tell"
-        } else if a.note.is_some() {
+        } else if a.note.is_some() || a.record.is_some() {
             "note"
         } else if a.call.is_some() || a.read.is_some() {
             "call"

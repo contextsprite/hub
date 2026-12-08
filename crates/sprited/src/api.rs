@@ -74,6 +74,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
         .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/zone", put(zone))
+        .route("/v1/model", get(model).put(model_set).delete(model_clear))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice))
@@ -619,6 +620,29 @@ async fn zone(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: He
     }
     store_for(&hub, &device)?.set_meta("utc_offset_min", &zone.utc_offset_min.to_string())?;
     Ok(Json(zone))
+}
+
+/// Whether this person's box has a model to ask.
+async fn model(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ModelInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    Ok(Json(hub.model_info(&*store_for(&hub, &device)?)))
+}
+
+/// Give the box a model key, tried first, or choose the model.
+async fn model_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ModelInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let set: ModelSet = parse(&body)?;
+    hub.model_set(&store, &set).await.map_err(ApiErr::bad)?;
+    Ok(Json(hub.model_info(&store)))
+}
+
+/// Take the model key away. Workflows that need it are switched off.
+async fn model_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ModelInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    hub.model_clear(&store)?;
+    Ok(Json(hub.model_info(&store)))
 }
 
 /// The person's answer to a run that waits for one: yes or no to its

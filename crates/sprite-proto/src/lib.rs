@@ -914,6 +914,36 @@ pub struct Zone {
     pub utc_offset_min: i32,
 }
 
+/// The model this person's box may ask, with a key of their own. With one,
+/// workflows can read things out of what comes in and decide what a plain
+/// check cannot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Whether a key is kept. The key itself is never sent back.
+    pub set: bool,
+    /// The model asked.
+    pub model: String,
+    /// The models that can be chosen.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Where a key is made.
+    #[serde(default)]
+    pub link: String,
+    /// What was last sent could not be asked, and why; empty when all is well.
+    #[serde(default)]
+    pub trouble: String,
+}
+
+/// Give the box a model key, or choose the model. A key is tried before
+/// it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 /// The person's answer to a run that waits for one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReply {

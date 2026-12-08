@@ -194,7 +194,7 @@ fn tools() -> Vec<Tool> {
              `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables. \
              `capture` sets variables when a run starts: {field} of the starting item, {field, pattern} for what a pattern finds in it (its first group), or {from: variable, add: length} for a moment (`started` is always there; lengths are 30m, 24h, 3d, 2w, 6mo, 1y, with - to go back). Each may have a `default`. \
              `states` maps a name to a state. A state may have `entry` (actions done on entering) and these exits: `on` [{event, where?, if?, capture?, do?, target?}] (without target the run stays and only `do` happens), `after` [{delay, do?, target?, repeat?}] for timers that fire if the run is still there (delay is a length, a moment, or {before: variable, by: length}; repeat is {every, times?, for?, factor?, max?}), `checks` [{if, do?, target}] taken as soon as a condition on the variables and the clock holds, `stale` {after, target} to give up, or `always` [{if?, target}] to branch at once (the last has no if). A state with `ask` {question, yes, no, no_answer, within?} waits for the person's yes or no. A state with `final`: true ends the run. A state cannot lead to itself; use the snooze action to put its timers off. \
-             Actions: {tell, text?, choices?, map?} tells the person on their phone (choices are reply words of this workflow, shown as buttons; map is as for show below and puts a picture of the route in the notification), {note, text} writes a note, {set: {name: value}} sets variables (a value {from: variable, add: length} is a moment shifted, and the length may hold variables: \"-{route.minutes}m\"; name.time and name.day then hold it as 08:40 and Monday 5 January for texts), {snooze: length}, {call: tool, args?, save?} uses a tool of one of the person's plugins. In texts and condition values, {name} stands for a variable. \
+             Actions: {tell, text?, choices?, map?} tells the person on their phone (choices are reply words of this workflow, shown as buttons; map is as for show below and puts a picture of the route in the notification), {note, text} writes a note, {record: kind, key, title, fields?, at?} keeps a record on the box, such as a bill or a parcel: an item of its own kind that connections read ({items: kind}) and whose arrival can start another workflow ({item: kind}; its fields are the record's, with key, title and at). The key makes it that record: recording the same key again replaces the fields given and leaves the rest, so a workflow a record started adds to it with {record, key: \"{key}\", title, fields}. at is the moment it is about, such as when a bill is due, {set: {name: value}} sets variables (a value {from: variable, add: length} is a moment shifted, and the length may hold variables: \"-{route.minutes}m\"; name.time and name.day then hold it as 08:40 and Monday 5 January for texts), {snooze: length}, {call: tool, args?, save?} uses a tool of one of the person's plugins. In texts and condition values, {name} stands for a variable. \
              Tools: `schema` lists them under tools_from_sources; a tool listed as plugin_name is written plugin.name here. `args` is what the tool takes, and its texts may hold {name}. With `save`: w, the answer is kept as variables w.field, w.field.field and w.list.0.field (w.error if it failed); call the tool yourself first to see its fields. A tool that changes something, such as sending mail, goes in the `entry` of a state of its own, and the box asks the person's yes before each time. A state with `poll` {tool, args?, every?, save} asks a tool that only reads again and again (no more often than every 5m; default 15m) while the run is there: give it `checks` on what it saves and a `stale`. \
              `connections` names what the workflow reads: {items: kind, where?, from?, until?, limit?} for items already on the box (from and until are now, today or tomorrow, with + 3d or - 12h if wanted, or a moment; today is the start of the day; with a from they come oldest first, without one newest first) or {tool, args?} for a tool that only reads. The action {read: [names]} reads them: items are kept as name.count and name.0.title, name.0.time, name.0.day and name.0.field for each field, a tool's answer as with save. `templates` names texts that lay that out: {name} is a variable, {#list}…{/list} is written once for each thing a connection read, with {title}, {time} and its other fields inside, and {^list}…{/list} is written when it read none. {tell, template} and {note, template} use one as their text. The action {show: name, headline?, text? or template?, choices?, map?, until?, urgent?} puts a card on the person's dashboard and {hide: true} takes it off; a workflow has one card, and showing again replaces it, so a workflow that keeps something current (the weather, when to leave) shows a card each time it looks instead of telling. `headline` is the card's main line; `until` is when it goes away by itself (a length from now, or a moment); `urgent` is for what needs the person now; `map` is {line?, precision?, from?, to?, marks?} where line is a route's encoded line such as {route.line} and marks lists variables that hold places (name.lat and name.lon, or a list name.0.lat and so on). A daily summary is a workflow that starts with `every`, reads its connections, and tells or notes a template. \
              A condition is {field, op, value}, or {all: [...]}, {any: [...]}, {not: ...}; ops are eq, ne, contains, not_contains, starts, ends, matches, gt, gte, lt, lte, between, in, not_in, exists, before, after, within. Text is compared without regard to case; values may be \"{amount} + 2\" or \"{due} - 3d\". \
@@ -285,9 +285,18 @@ impl Caller {
         OWN_TYPES.iter().filter(|t| self.can(t, false)).map(|t| t.to_string()).collect()
     }
 
-    /// The types sources bring in that this agent may read.
+    /// The types sources bring in, and workflows keep, that this agent may read.
     fn readable_items(&self, _hub: &Hub) -> Vec<String> {
         let mut kinds: Vec<String> = self.plugins.iter().flat_map(|c| c.writes.clone()).filter(|k| self.can(k, false)).collect();
+        // And the records workflows keep, of the kinds shared with it.
+        kinds.extend(
+            self.store
+                .record_counts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .filter(|k| self.can(k, false)),
+        );
         kinds.sort();
         kinds.dedup();
         kinds
@@ -351,6 +360,12 @@ impl SpriteMcp {
                     "count": item_counts.iter().find(|(k, _)| k == kind).map(|(_, n)| *n).unwrap_or(0),
                     "source": mine.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                 }));
+            }
+        }
+        for (kind, count) in caller.store.record_counts().map_err(|e| e.to_string())? {
+            if caller.can(&kind, false) {
+                connected.push(kind.clone());
+                types.push(json!({ "type": kind, "access": "read", "count": count, "source": "records the person's workflows keep" }));
             }
         }
         let note = if connected.is_empty() {
@@ -589,7 +604,7 @@ impl SpriteMcp {
             return Err("`workflow` is required".into());
         };
         Self::may_see(caller, def)?;
-        let w = self.hub.workflow_read(def).map_err(|e| e.to_string())?;
+        let w = self.hub.workflow_read(&caller.store, def).map_err(|e| e.to_string())?;
         let sources = caller.store.sources().map_err(|e| e.to_string())?;
         for kind in w.start.on.iter().filter_map(|n| w.events.get(n)).filter_map(|e| e.item.as_deref()) {
             let connected = self
@@ -637,7 +652,11 @@ impl SpriteMcp {
             });
         }
         if !info.needs_model.is_empty() {
-            out["needs_a_model"] = json!({ "for": info.needs_model, "note": "The person cannot switch this on until they give their box a model. Prefer conditions and patterns where they will do." });
+            out["needs_a_model"] = json!({ "for": info.needs_model, "note": if crate::model::has(&caller.store) {
+                "The person's box has a model key, so this can run. Each use is paid for by them and sends what it reads to the model: prefer conditions and patterns where they will do."
+            } else {
+                "The person cannot switch this on until they give their box a model key, under Settings, Model, in the Sprite app. Tell them so. Prefer conditions and patterns where they will do."
+            } });
         }
         out["note"] = json!("Not running yet. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.");
         Ok(out)

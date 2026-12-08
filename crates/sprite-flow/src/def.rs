@@ -196,7 +196,7 @@ pub struct MapSpec {
     pub marks: Vec<String>,
 }
 
-/// One thing done. Exactly one of `tell`, `note`, `show`, `hide`, `set`, `snooze`, `call`, `read`.
+/// One thing done. Exactly one of `tell`, `note`, `show`, `hide`, `set`, `snooze`, `call`, `read`, `record`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -253,6 +253,25 @@ pub struct Action {
     /// Take this workflow's card off the dashboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide: bool,
+    /// Keep a record of this kind on the box, such as `bill`. Records
+    /// are items: connections read them, and a new one can start a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// With `record`: what makes it this record and not another, such as
+    /// "{reference}". Recording the same key again adds to that record:
+    /// fields given are replaced, the others stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// With `record`: its one line in a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// With `record`: its fields. One that comes out empty is left as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Fields>,
+    /// With `record`: the moment it is about, such as when a bill is due;
+    /// a connection's `from` and `until` go by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -414,6 +433,10 @@ pub trait Catalog {
     /// Whether the tool exists, and if so whether it changes anything
     /// outside the box (`Some(true)`) or only reads (`Some(false)`).
     fn tool(&self, name: &str) -> Option<bool>;
+    /// Whether a workflow on the box keeps records of this kind.
+    fn records(&self, _kind: &str) -> bool {
+        false
+    }
 }
 
 /// A catalog that knows nothing: any kind and any tool passes, and every
@@ -574,6 +597,30 @@ impl Workflow {
         }
     }
 
+    /// The kinds of record the workflow keeps, each once.
+    pub fn records(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in self.states.values() {
+            let lists = [&s.entry]
+                .into_iter()
+                .chain(s.on.iter().map(|t| &t.do_))
+                .chain(s.after.iter().map(|t| &t.do_))
+                .chain(s.checks.iter().map(|c| &c.do_));
+            for kind in lists.flat_map(|l| l.iter()).filter_map(|a| a.record.clone()) {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the box has items of this kind: a source brings them in,
+    /// or a workflow keeps them as records.
+    fn known(&self, kind: &str, catalog: &dyn Catalog) -> bool {
+        catalog.fields(kind).is_some() || catalog.records(kind) || self.records().iter().any(|k| k == kind)
+    }
+
     /// Everything wrong with the workflow; empty when it can run.
     pub fn problems(&self, catalog: &dyn Catalog) -> Vec<String> {
         let mut out = Vec::new();
@@ -584,8 +631,10 @@ impl Workflow {
             }
             match (&c.items, &c.tool) {
                 (Some(kind), None) => {
-                    if catalog.fields(kind).is_none() {
-                        out.push(format!("{at}: no source on this box brings in \"{kind}\""));
+                    if !self.known(kind, catalog) {
+                        out.push(format!(
+                            "{at}: no source on this box brings in \"{kind}\", and no workflow keeps it as a record"
+                        ));
                     }
                     if c.args.is_some() {
                         out.push(format!("{at}: args go with a tool"));
@@ -642,7 +691,7 @@ impl Workflow {
                 out.push(format!("{at}: an event's name is letters, digits and _"));
             }
             match (&e.item, &e.reply, &e.time) {
-                (Some(kind), None, None) => match catalog.fields(kind) {
+                (Some(kind), None, None) => match catalog.fields(kind).or_else(|| self.known(kind, catalog).then(Vec::new)) {
                     None => out.push(format!("{at}: no source on this box brings in \"{kind}\"")),
                     Some(fields) => {
                         let mut allowed: Vec<&str> = fields.iter().map(String::as_str).collect();
@@ -960,13 +1009,26 @@ impl Workflow {
             a.read.is_some(),
             a.show.is_some(),
             a.hide,
+            a.record.is_some(),
         ]
         .iter()
         .filter(|x| **x)
         .count();
         if ways != 1 {
-            out.push(format!("{at}: an action is exactly one of tell, note, show, hide, set, snooze, call and read"));
+            out.push(format!(
+                "{at}: an action is exactly one of tell, note, show, hide, set, snooze, call, read and record"
+            ));
             return;
+        }
+        if let Some(kind) = &a.record {
+            if !word(kind) || kind == "note" || catalog.fields(kind).is_some() {
+                out.push(format!("{at}: \"{kind}\" cannot be a kind of record: give a word no source on this box uses"));
+            }
+            if a.key.as_deref().is_none_or(str::is_empty) || a.title.as_deref().is_none_or(str::is_empty) {
+                out.push(format!("{at}: a record needs a key, which makes it this record and not another, and a title"));
+            }
+        } else if a.key.is_some() || a.title.is_some() || a.fields.is_some() || a.at.is_some() {
+            out.push(format!("{at}: key, title, fields and at go with record"));
         }
         if a.show.is_none() && (a.headline.is_some() || a.until.is_some() || a.urgent) {
             out.push(format!("{at}: headline, until and urgent go with show"));

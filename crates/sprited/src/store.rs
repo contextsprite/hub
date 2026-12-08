@@ -148,6 +148,9 @@ pub struct SearchHit {
     pub updated_at: u64,
 }
 
+/// The source that records kept by workflows are filed under.
+pub const RECORDS: &str = "records";
+
 impl Store {
     /// Open (or create) an encrypted database with a 32-byte key. Fails when
     /// the key is wrong.
@@ -553,6 +556,55 @@ impl Store {
                 updated_at: r.get::<_, i64>(4)? as u64,
             })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep a record a workflow writes: an item of its own kind, known by
+    /// its key. Writing the same key again adds to it: fields given
+    /// replace what was there, the others stay. `at` and `title` are kept
+    /// as they were when not given. True if the record is new; with
+    /// `only_add`, a record that is not there yet is not made.
+    pub fn record_put(
+        &self,
+        kind: &str,
+        key: &str,
+        at: Option<u64>,
+        title: &str,
+        fields: &serde_json::Map<String, serde_json::Value>,
+        only_add: bool,
+    ) -> Result<bool> {
+        use sha2::Digest;
+        let id = format!("{kind}_{}", &hex::encode(sha2::Sha256::digest(format!("{RECORDS}\n{key}")))[..20]);
+        let old = self.item(&id)?;
+        if only_add && old.is_none() {
+            bail!("there is no such record to add to");
+        }
+        let (mut all, old_title, old_at) = match &old {
+            Some((_, title, at, _, payload)) => (serde_json::from_str(payload).unwrap_or_default(), title.clone(), *at),
+            None => (serde_json::Map::new(), String::new(), 0),
+        };
+        all.extend(fields.clone());
+        all.insert("key".into(), key.into());
+        let title = if title.is_empty() { old_title } else { title.to_string() };
+        let text = all.values().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
+        self.item_put(
+            RECORDS,
+            "",
+            kind,
+            key,
+            at.unwrap_or(old_at),
+            &title,
+            &text,
+            &serde_json::Value::Object(all).to_string(),
+        )?;
+        Ok(old.is_none())
+    }
+
+    /// The kinds of record kept, with how many of each.
+    pub fn record_counts(&self) -> Result<Vec<(String, u64)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT type, COUNT(*) FROM items WHERE source = ?1 AND deleted = 0 GROUP BY type ORDER BY type")?;
+        let rows = stmt.query_map([RECORDS], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

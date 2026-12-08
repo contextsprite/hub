@@ -135,7 +135,10 @@ async fn a_run_remembers_waits_and_takes_answers() {
     let mut thinks = gym("x");
     thinks["events"]["ARRIVE"]["judge"] = json!("Is this really the gym?");
     let (status, said) = phone.send("POST", "/v1/workflows", Some(thinks)).await;
-    assert!(status == 400 && said["error"].as_str().unwrap().contains("needs a model on the box"), "{said}");
+    assert!(
+        status == 400 && said["error"].as_str().unwrap().contains("this box has no model key yet"),
+        "{said}"
+    );
 
     // ---- arrive, be told, be told again by a timer, answer, write a note ----
     let made: WorkflowInfo = phone.post("/v1/workflows", gym("You left {place}")).await;

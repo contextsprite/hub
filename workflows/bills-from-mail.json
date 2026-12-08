@@ -1,0 +1,52 @@
+{
+  "name": "Bills from mail",
+  "events": {
+    "bill": {
+      "item": "email",
+      "where": {
+        "any": [
+          { "field": "subject", "op": "matches", "value": "(?i)factuur|invoice|rekening|nota|betaal|payment|incasso|aanmaning|herinnering|reminder|bill|amount due|te betalen" },
+          { "field": "text", "op": "matches", "value": "(?i)factuurnummer|invoice number|te betalen|amount due|betaalverzoek|vervaldatum|due date|binnen \\d+ dagen|within \\d+ days" }
+        ]
+      },
+      "judge": "a bill, invoice or payment request that asks this person to pay an amount, now or by automatic collection. Not an advertisement, a newsletter, a receipt for something already paid, or a message about someone else's bill."
+    }
+  },
+  "start": { "on": ["bill"] },
+  "capture": {
+    "payee": { "extract": "who is to be paid, as a short name such as the company's" },
+    "amount": { "extract": "the amount to pay, as a number", "type": "number" },
+    "currency": { "extract": "the currency as a three-letter code such as EUR", "default": "EUR" },
+    "due": { "extract": "the day it must be paid by, or will be collected. If it says within so many days, count from the mail's date.", "type": "date" },
+    "reference": { "extract": "the invoice number or payment reference", "default": "" },
+    "link": { "extract": "the link to pay it, if the mail has one" },
+    "collected": { "extract": "yes if it will be collected automatically (direct debit, automatische incasso), no if the person has to pay it themselves", "type": "choice", "choices": ["yes", "no"], "default": "no" }
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {
+      "always": [
+        { "if": { "any": [{ "field": "payee", "op": "exists", "value": false }, { "field": "amount", "op": "exists", "value": false }] }, "target": "NOT_CLEAR" },
+        { "if": { "field": "due", "op": "exists", "value": false }, "target": "NO_DAY" },
+        { "target": "KEEP" }
+      ]
+    },
+    "NO_DAY": {
+      "entry": [{ "set": { "due": { "from": "started", "add": "14d" } } }],
+      "always": [{ "target": "KEEP" }]
+    },
+    "KEEP": {
+      "entry": [
+        {
+          "record": "bill",
+          "key": "{payee} {reference} {amount}",
+          "title": "{payee}: {amount} {currency}",
+          "at": "{due}",
+          "fields": { "payee": "{payee}", "amount": "{amount}", "currency": "{currency}", "reference": "{reference}", "link": "{link}", "collected": "{collected}", "mail": "{event}" }
+        }
+      ],
+      "final": true
+    },
+    "NOT_CLEAR": { "final": true }
+  }
+}

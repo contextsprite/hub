@@ -1,0 +1,218 @@
+//! Bills, from the mail to a reminder: with a model key, the box reads a
+//! bill out of a mail and keeps it as a record; the record starts its
+//! reminders and shows on the dashboard; "paid" closes it. Without a key
+//! none of it can be switched on. The model and the mail server are
+//! stand-ins.
+//!
+//! Fetch the plugins first: scripts/fetch-plugins.sh
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{Json, Router, extract::State, http::HeaderMap, http::StatusCode, routing::get, routing::post};
+use serde_json::{Value, json};
+use sprite_proto::*;
+use sprite_testkit::*;
+use sprite_wasm::standin::MailServer;
+
+const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
+const FROM_MAIL: &str = include_str!("../../../workflows/bills-from-mail.json");
+const REMINDERS: &str = include_str!("../../../workflows/bill-reminders.json");
+const USER: &str = "noor@example.org";
+const PASSWORD: &str = "app-password-for-tests";
+
+fn connectors(dir: &std::path::Path) -> String {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+    std::fs::create_dir_all(dir).unwrap();
+    for file in ["mail.wasm", "mail.json"] {
+        std::fs::copy(from.join(file), dir.join(file)).expect("fetch the plugins first: scripts/fetch-plugins.sh");
+    }
+    dir.to_str().unwrap().to_string()
+}
+
+fn mail(from: &str, subject: &str, body: &str) -> String {
+    format!(
+        "From: {from} <someone@example.org>\r\nTo: Noor <{USER}>\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{}@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n",
+        chrono::Utc::now().to_rfc2822(),
+        subject.to_lowercase().replace(' ', "-")
+    )
+}
+
+type Asked = Arc<Mutex<Vec<Value>>>;
+
+/// A model: it knows one good key, calls anything from a shop an
+/// advertisement, and reads the water bill as it is written.
+async fn model(asked: Asked, due: String) -> std::net::SocketAddr {
+    let good = |headers: &HeaderMap| headers.get("x-api-key").is_some_and(|k| k == "a-good-key");
+    let app = Router::new()
+        .route(
+            "/v1/models/{id}",
+            get(move |headers: HeaderMap| async move { if good(&headers) { Ok(Json(json!({ "id": "a-model" }))) } else { Err(StatusCode::UNAUTHORIZED) } }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |State(asked): State<Asked>, headers: HeaderMap, Json(body): Json<Value>| {
+                let due = due.clone();
+                async move {
+                    if !good(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                    asked.lock().unwrap().push(body.clone());
+                    let answer = if prompt.contains("The Shop") {
+                        json!({ "fits": false, "payee": null, "amount": null, "currency": null, "due": null, "reference": null, "link": null, "collected": null })
+                    } else {
+                        json!({ "fits": true, "payee": "Waterworks", "amount": 41.5, "currency": "EUR", "due": due, "reference": "W-2231", "link": null, "collected": "no" })
+                    };
+                    Ok(Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text": answer.to_string() }] })))
+                }
+            }),
+        )
+        .with_state(asked);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn until<T, F: AsyncFnMut() -> T>(what: &str, mut ask: F, done: impl Fn(&T) -> bool) -> T {
+    for _ in 0..400 {
+        let answer = ask().await;
+        if done(&answer) {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("waited 40 seconds for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Asked = Default::default();
+    // Due the day after tomorrow: the reminder three days ahead is already owed.
+    let due = (chrono::Utc::now().date_naive() + chrono::Duration::days(2)).format("%Y-%m-%d").to_string();
+    let model = model(asked.clone(), due.clone()).await;
+    let server = MailServer::start(USER, PASSWORD, &[]).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+        ("SPRITE_MODEL_URL", format!("http://{model}")),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
+    let post: SourceInfo = phone
+        .post(
+            "/v1/sources",
+            json!({ "connector": "mail", "settings": { "user": USER, "password": PASSWORD, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" } }),
+        )
+        .await;
+
+    // No key: it says what is missing and where to give it.
+    let info: ModelInfo = phone.get("/v1/model").await;
+    assert!(!info.set && info.link.starts_with("https://"));
+    let from_mail: Value = serde_json::from_str(FROM_MAIL).unwrap();
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(from_mail.clone())).await;
+    assert_eq!(status, 400);
+    assert!(said["error"].as_str().unwrap().contains("no model key yet"), "{said}");
+    // A key the service does not know is not kept.
+    let (status, said) = phone.send("PUT", "/v1/model", Some(json!({ "key": "a-wrong-key" }))).await;
+    assert_eq!(status, 400);
+    assert!(said["error"].as_str().unwrap().contains("does not accept this key"), "{said}");
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": "a-good-key" }))).await;
+    assert_eq!((status, &info["set"]), (200, &json!(true)));
+    assert!(!info.to_string().contains("a-good-key"));
+
+    let reading: WorkflowInfo = phone.post("/v1/workflows", from_mail).await;
+    let reminding: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(REMINDERS).unwrap()).await;
+
+    let inbox = &server.mailbox;
+    inbox.deliver(&mail("Samira Haddad", "Dinner on Friday", "Shall we?"));
+    inbox.deliver(&mail("The Shop", "Your invoice could be lower", "Switch today and save."));
+    inbox.deliver(&mail(
+        "Waterworks",
+        "Factuur W-2231",
+        "Te betalen: EUR 41,50, binnen 14 dagen. Factuurnummer W-2231.",
+    ));
+    until(
+        "the mail",
+        async || phone.get::<SourceInfo>(&format!("/v1/sources/{}", post.id)).await,
+        |s| s.items >= 3,
+    )
+    .await;
+
+    // The bill is on the dashboard, and its reminder came.
+    let cards = until("the card", async || phone.get::<Vec<Card>>("/v1/cards").await, |c| !c.is_empty()).await;
+    assert_eq!((cards[0].name.as_str(), cards[0].headline.as_str()), ("Bills", "1 to pay"));
+    assert!(cards[0].text.starts_with("- Waterworks: 41.5 EUR, by "), "{}", cards[0].text);
+    let notices = until("the reminder", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
+    assert_eq!(notices[0].title, "To pay in 3 days: Waterworks: 41.5 EUR");
+    assert_eq!(notices[0].choices, ["paid"]);
+
+    // The model was asked about the two that looked like bills, not the dinner.
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|a| a["output_config"]["format"]["type"] == "json_schema" && a["model"] == "claude-opus-5-5")
+    );
+    assert!(
+        asked
+            .iter()
+            .any(|a| a["messages"][0]["content"].as_str().unwrap().contains("Te betalen: EUR 41,50"))
+    );
+    // What was sent to it is in the access log, word for word.
+    let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
+    let entry = log.iter().find(|e| e.agent == "claude-opus-5-5").expect("the model's entry");
+    assert_eq!(entry.tool, format!("workflow:{}", reading.id));
+    let sent: AccessSent = phone.get(&format!("/v1/access_log/{}", entry.id)).await;
+    assert!(
+        sent.sent.contains("Factuurnummer W-2231") || sent.sent.contains("Switch today"),
+        "{}",
+        sent.sent
+    );
+    // The shop's was started and set aside.
+    let reading: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", reading.id)).await;
+    let outcomes: Vec<&str> = reading.recent.iter().map(|r| r.outcome.as_str()).collect();
+    assert!(outcomes.contains(&"skipped") && outcomes.contains(&"done"), "{outcomes:?}");
+
+    // An assistant the bills are shared with finds it.
+    let box_info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let grants = vec![Grant {
+        kind: "bill".into(),
+        access: "read".into(),
+    }];
+    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
+    let agent = Agent::connect(sprite.addr, &box_info.cert_pem, &created.token).await;
+    let schema = agent.call("schema", json!({})).await;
+    assert!(
+        schema["types"].as_array().unwrap().iter().any(|t| t["type"] == "bill" && t["count"] == 1),
+        "{schema}"
+    );
+    let found = agent.call("search", json!({ "query": "Waterworks" })).await;
+    assert!(found.to_string().contains("Waterworks: 41.5 EUR"), "{found}");
+
+    // Paid: the record says so and the card is empty.
+    let run = reminding.id.clone();
+    let reminding: WorkflowInfo = phone.get(&format!("/v1/workflows/{run}")).await;
+    let live = reminding.recent.iter().find(|r| r.ended_at == 0).expect("a reminder under way");
+    let (status, _) = phone
+        .send("POST", &format!("/v1/runs/{}/reply", live.id), Some(json!({ "word": "paid" })))
+        .await;
+    assert_eq!(status, 200);
+    let cards = until(
+        "the card to empty",
+        async || phone.get::<Vec<Card>>("/v1/cards").await,
+        |c| c[0].headline == "0 to pay",
+    )
+    .await;
+    assert_eq!(cards[0].text.trim(), "Nothing to pay.");
+
+    // Taking the key away switches off what needs it, and only that.
+    assert_eq!(phone.send("DELETE", "/v1/model", None).await.0, 200);
+    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    let on = |name: &str| all.iter().find(|w| w.name == name).unwrap().enabled;
+    assert!(!on("Bills from mail") && on("Bill reminders"));
+}

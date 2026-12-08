@@ -93,6 +93,15 @@ pub fn action_words(a: &Action) -> String {
     if let Some(s) = &a.snooze {
         return format!("put this step's reminders off by {}", span_words(s));
     }
+    if let Some(kind) = &a.record {
+        let fields = a
+            .fields
+            .as_ref()
+            .map(|f| f.keys().map(|k| var_words(k)).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let with = if fields.is_empty() { String::new() } else { format!(", with {fields}") };
+        return format!("keep a {} record “{}”{with}", var_words(kind), text_words(a.title.as_deref().unwrap_or("")));
+    }
     if let (Some(tool), Some(save)) = (&a.call, &a.save) {
         return format!("{}, kept as {}", call_words(tool, a), var_words(save));
     }

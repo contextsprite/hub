@@ -1,0 +1,58 @@
+{
+  "name": "Bill reminders",
+  "events": {
+    "bill": { "item": "bill" },
+    "paid": { "reply": "paid" }
+  },
+  "start": { "on": ["bill"] },
+  "capture": {
+    "key": { "field": "key" },
+    "what": { "field": "title" },
+    "due": { "field": "at" },
+    "collected": { "field": "collected", "default": "no" }
+  },
+  "connections": {
+    "open": { "items": "bill", "where": { "field": "paid", "op": "exists", "value": false }, "from": "today - 60d", "until": "today + 90d", "limit": 20 }
+  },
+  "templates": {
+    "list": "{#open}- {title}, by {day}\n{/open}{^open}Nothing to pay.\n{/open}"
+  },
+  "initial": "NEW",
+  "states": {
+    "NEW": {
+      "entry": [
+        { "set": { "early": { "from": "due", "add": "-63h" }, "last": { "from": "due", "add": "9h" }, "over": { "from": "due", "add": "24h" } } },
+        { "read": ["open"] },
+        { "show": "Bills", "headline": "{open.count} to pay", "template": "list" }
+      ],
+      "always": [
+        { "if": { "field": "collected", "op": "eq", "value": "yes" }, "target": "COLLECTED" },
+        { "target": "OPEN" }
+      ]
+    },
+    "OPEN": {
+      "on": [{ "event": "paid", "target": "PAID" }],
+      "after": [
+        { "delay": { "before": "early", "by": "1m" }, "do": [{ "tell": "To pay in 3 days: {what}", "text": "By {last.day}.", "choices": ["paid"] }] },
+        { "delay": { "before": "last", "by": "1m" }, "do": [{ "tell": "To pay today: {what}", "choices": ["paid"] }] },
+        { "delay": { "before": "over", "by": "1m" }, "target": "LATE" }
+      ]
+    },
+    "LATE": {
+      "entry": [{ "tell": "Past its day: {what}", "text": "It was to be paid by {last.day}.", "choices": ["paid"] }],
+      "on": [{ "event": "paid", "target": "PAID" }],
+      "stale": { "after": "30d", "target": "PAID" }
+    },
+    "COLLECTED": {
+      "after": [{ "delay": { "before": "over", "by": "1m" }, "target": "PAID" }]
+    },
+    "PAID": {
+      "entry": [
+        { "record": "bill", "key": "{key}", "title": "{what}", "fields": { "paid": "yes" } },
+        { "read": ["open"] },
+        { "show": "Bills", "headline": "{open.count} to pay", "template": "list" }
+      ],
+      "final": true
+    }
+  }
+}

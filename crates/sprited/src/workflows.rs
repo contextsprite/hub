@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use chrono::{FixedOffset, TimeZone};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sprite_flow::cond::{Fields, fill, render, show, time_fields};
 use sprite_flow::time::{Moment, add, day_moment, iso, parse_moment, seconds};
 use sprite_flow::{ASK_WITHIN, Action, Catalog, Event, Workflow, words};
@@ -74,7 +74,14 @@ struct Calling {
     then: Then,
     /// When the box began asking; 0 until it has.
     started: u64,
+    /// For a question to the model about the item that starts a run:
+    /// the item, to read the rest of what the run remembers from.
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    item: Fields,
 }
+
+/// The name a question to the model goes under where a tool's would.
+const MODEL: &str = "model:ask";
 
 /// Where a run was when it stopped to call a tool.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -86,6 +93,14 @@ enum Then {
     Go(Option<String>),
     /// In a state that polls: this was the poll.
     Poll,
+    /// Before the first state: the model reads the item that starts the
+    /// run and, if `judged`, says whether it is one to start for.
+    Start { judged: bool },
+    /// In a state that has the model decide where to go.
+    Think,
+    /// An item came in for an event the model judges: if it fits, these
+    /// are kept and the run goes on to the target, or stays.
+    Judge { target: Option<String>, keep: Fields, title: String },
 }
 
 /// A tool to ask for a run, once the pass that found it is over.
@@ -129,7 +144,7 @@ struct Timer {
 }
 
 /// What the box has, for checking a workflow against it.
-struct BoxCatalog<'a>(&'a Hub);
+struct BoxCatalog<'a>(&'a Hub, &'a Store);
 
 impl Catalog for BoxCatalog<'_> {
     fn fields(&self, kind: &str) -> Option<Vec<String>> {
@@ -140,6 +155,10 @@ impl Catalog for BoxCatalog<'_> {
         // A tool that needs the person's approval changes things; one that
         // never does only reads.
         tool_of(self.0, name).map(|(_, action)| action.approval != "never")
+    }
+    fn records(&self, kind: &str) -> bool {
+        let kept = |info: WorkflowInfo| parse(&info.def).is_ok_and(|w| w.records().iter().any(|k| k == kind));
+        self.1.workflows().unwrap_or_default().into_iter().any(kept)
     }
 }
 
@@ -192,6 +211,27 @@ fn parse(def: &Value) -> Result<Workflow> {
     serde_json::from_value(def.clone()).map_err(|e| anyhow!("could not read the workflow: {e}"))
 }
 
+/// The shape of the model's answer about an item: `fits` when it judges
+/// the item, and each thing it is to read out, which may be null.
+fn fits_shape(reads: &[(&String, &sprite_flow::Capture)]) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "fits".into(),
+        json!({ "type": "boolean", "description": "Whether the item fits what was asked; true if nothing was asked." }),
+    );
+    for (name, c) in reads {
+        let what = match c.type_.as_deref().unwrap_or("text") {
+            "number" => json!({ "type": "number" }),
+            "date" => json!({ "type": "string", "description": "A day as YYYY-MM-DD, or a moment as YYYY-MM-DDTHH:MM." }),
+            "choice" => json!({ "type": "string", "enum": c.choices }),
+            _ => json!({ "type": "string" }),
+        };
+        properties.insert((*name).clone(), json!({ "anyOf": [what, { "type": "null" }] }));
+    }
+    let required: Vec<&String> = properties.keys().collect();
+    json!({ "type": "object", "required": required, "properties": properties, "additionalProperties": false })
+}
+
 /// One pass over a person's workflows, or one answer of theirs.
 struct Engine<'a> {
     store: &'a Store,
@@ -205,6 +245,8 @@ struct Engine<'a> {
     defs: HashMap<(String, u32), Option<Arc<Workflow>>>,
     /// Tools to ask once this pass is over.
     calls: Vec<Call>,
+    /// Whether the person gave the box a model to ask.
+    model: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -218,6 +260,7 @@ impl<'a> Engine<'a> {
             changed: false,
             defs: HashMap::new(),
             calls: Vec::new(),
+            model: crate::model::has(store),
         }
     }
 
@@ -313,6 +356,7 @@ impl<'a> Engine<'a> {
             rest: rest.to_vec(),
             then,
             started: 0,
+            item: Fields::new(),
         });
         run.wake_at = 0;
     }
@@ -321,6 +365,9 @@ impl<'a> Engine<'a> {
     /// from where the run stopped for it.
     fn called(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, result: std::result::Result<String, String>) {
         let Some(c) = data.calling.take() else { return };
+        if c.tool == MODEL {
+            return self.thought(w, run, data, c, result);
+        }
         let name = c.tool.replace(['.', '_'], " ");
         if !c.save.is_empty() {
             let old = format!("{}.", c.save);
@@ -362,7 +409,100 @@ impl<'a> Engine<'a> {
                 data.poll_at = self.now + seconds(every.unwrap_or("15m")).unwrap_or(900).max(300);
                 self.settle(w, run, data);
             }
+            // Questions to the model carry on in `thought`.
+            Then::Start { .. } | Then::Think | Then::Judge { .. } => {}
         }
+    }
+
+    /// Stop the run to ask the model. `given` is what it is shown, word
+    /// for word; `shape` is the answer wanted. The answer comes back
+    /// through [`Engine::thought`].
+    fn ask_model(&self, run: &mut WfRun, data: &mut Data, question: &str, given: &str, shape: Value, rest: &[Action], then: Then, item: Fields) {
+        let system = format!(
+            "You answer one question for an automation a person set up on their own home box. Answer only from what you are given; where it does not say, answer null. Now is {}.",
+            iso(&self.moment())
+        );
+        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "system": system, "prompt": format!("{question}\n\n{given}"), "schema": shape });
+        data.calling = Some(Calling {
+            tool: MODEL.to_string(),
+            input: input.to_string(),
+            save: String::new(),
+            rest: rest.to_vec(),
+            then,
+            started: 0,
+            item,
+        });
+        run.wake_at = 0;
+    }
+
+    /// The model answered, or could not.
+    fn thought(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, c: Calling, result: std::result::Result<String, String>) {
+        let answer = result.and_then(|text| serde_json::from_str::<Value>(&text).map_err(|_| "its answer could not be read".to_string()));
+        match c.then {
+            Then::Start { judged } => {
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(e) => return end(run, "failed", &format!("Could not ask the model: {e}")),
+                };
+                if judged && answer["fits"] != true {
+                    return end(run, "skipped", "The model read it: not one for this workflow.");
+                }
+                let read: Fields = answer.as_object().cloned().unwrap_or_default();
+                let title = run.started_by.clone();
+                let Some(vars) = self.capture(w, &title, &c.item, Some(&read)) else {
+                    return end(run, "skipped", "The model read it: it is not what this workflow requires.");
+                };
+                run.vars = vars;
+                step(run, "The model read it.");
+                self.enter(w, run, data, &w.initial);
+            }
+            Then::Think => {
+                let Some(think) = w.states.get(&run.state).and_then(|s| s.think.as_ref()) else {
+                    return end(run, "failed", "Its state is not in the workflow any more.");
+                };
+                let target = match &answer {
+                    Ok(a) => {
+                        let said = a["answer"].as_str().unwrap_or("");
+                        let reason = a["reason"].as_str().unwrap_or("");
+                        if let Some(name) = &think.save {
+                            run.vars.insert(name.clone(), reason.into());
+                        }
+                        let sure = a["confidence"].as_f64().unwrap_or(0.0) >= think.confidence.unwrap_or(0.8);
+                        match think.choices.get(said).filter(|_| sure) {
+                            Some(target) => {
+                                step(run, &format!("The model said {said}: {reason}"));
+                                target.clone()
+                            }
+                            None => {
+                                step(run, &format!("The model was not sure enough: {reason}"));
+                                think.unclear.clone()
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        step(run, &format!("Could not ask the model: {e}"));
+                        think.unclear.clone()
+                    }
+                };
+                self.enter(w, run, data, &target);
+            }
+            Then::Judge { target, keep, title } => {
+                if !matches!(&answer, Ok(a) if a["fits"] == true) {
+                    if let Err(e) = &answer {
+                        step(run, &format!("Could not ask the model about “{title}”: {e}"));
+                    }
+                    return self.wake(run, data);
+                }
+                run.vars.extend(keep);
+                self.go(w, run, data, &format!("Came in: {title}"), &c.rest, target.as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    /// An item as the model is shown it.
+    fn shown(kind: &str, item: &Fields) -> String {
+        format!("The item ({kind}):\n{}", serde_json::to_string_pretty(item).unwrap_or_default())
     }
 
     /// Read a connection's items into what the run remembers: how many
@@ -502,6 +642,44 @@ impl<'a> Engine<'a> {
                     }
                     return Ok(format!("Set {}.", set.keys().cloned().collect::<Vec<_>>().join(", ")));
                 }
+                if let Some(kind) = &a.record {
+                    let key = fill(a.key.as_deref().unwrap_or(""), &run.vars, "");
+                    if key.trim().is_empty() {
+                        bail!("there is nothing to know the record by");
+                    }
+                    let mut fields = Fields::new();
+                    for (name, value) in a.fields.iter().flatten() {
+                        // A field that is one variable keeps what it is: a number stays a number.
+                        let whole = value
+                            .as_str()
+                            .and_then(|s| s.strip_prefix('{')?.strip_suffix('}'))
+                            .filter(|n| !n.contains(['{', '}']));
+                        let value = match (whole, value) {
+                            (Some(name), _) => run.vars.get(name).cloned().unwrap_or(Value::Null),
+                            (None, Value::String(s)) => Value::String(fill(s, &run.vars, "")),
+                            (None, other) => other.clone(),
+                        };
+                        if !value.is_null() && value.as_str() != Some("") {
+                            fields.insert(name.clone(), value);
+                        }
+                    }
+                    let at = a.at.as_deref().map(|t| fill(t, &run.vars, "")).filter(|t| !t.is_empty());
+                    let at = at
+                        .and_then(|t| day_moment(&t, &self.moment()).or_else(|| parse_moment(&t, &self.moment())))
+                        .map(|m| m.timestamp().max(1) as u64);
+                    let title = fill(a.title.as_deref().unwrap_or(""), &run.vars, "");
+                    // A workflow a record starts may add to records, not make
+                    // more: making one would start it again.
+                    let only_add = w.start.on.iter().filter_map(|n| w.events.get(n)).any(|e| e.item.as_deref() == Some(kind));
+                    let new = self.store.record_put(kind, key.trim(), at, title.trim(), &fields, only_add)?;
+                    self.changed = true;
+                    let kind = kind.replace('_', " ");
+                    return Ok(if new {
+                        format!("Kept a {kind} record: {title}")
+                    } else {
+                        format!("Added to the {kind} record: {title}")
+                    });
+                }
                 if let Some(snooze) = &a.snooze {
                     let by = seconds(snooze).map_err(|e| anyhow!(e))?;
                     for timer in data.timers.iter_mut().filter(|t| !t.done && t.at > 0) {
@@ -622,8 +800,40 @@ impl<'a> Engine<'a> {
             return Some(branch.target.clone());
         }
         if let Some(think) = &state.think {
-            step(run, "There is no model on this box to ask.");
-            return Some(think.unclear.clone());
+            if !self.model {
+                step(run, "There is no model on this box to ask.");
+                return Some(think.unclear.clone());
+            }
+            // Exactly what the workflow says to send, and nothing else.
+            let mut given = String::new();
+            for name in &think.send {
+                if name == "item" {
+                    if let Ok(Some((kind, title, at, _, payload))) = self.store.item(&data.item_id) {
+                        given += &Self::shown(&kind, &item_fields(&kind, &title, at, &payload, &self.zone));
+                        given.push('\n');
+                    }
+                    continue;
+                }
+                let under = format!("{name}.");
+                for (k, v) in run.vars.iter().filter(|(k, _)| *k == name || k.starts_with(&under)) {
+                    given += &format!("{k}: {}\n", show(v));
+                }
+            }
+            let answers: Vec<&String> = think.choices.keys().collect();
+            let shape = json!({
+                "type": "object",
+                "properties": {
+                    "answer": { "type": "string", "enum": answers },
+                    "confidence": { "type": "number", "description": "How sure you are, from 0 to 1." },
+                    "reason": { "type": "string", "description": "One short sentence, for the person." },
+                },
+                "required": ["answer", "confidence", "reason"],
+                "additionalProperties": false,
+            });
+            let question = fill(&think.question, &run.vars, "?");
+            self.ask_model(run, data, &question, &given, shape, &[], Then::Think, Fields::new());
+            step(run, &format!("Asked the model: {question}"));
+            return None;
         }
         if let Some(ask) = &state.ask {
             let question = fill(&ask.question, &run.vars, "?");
@@ -689,10 +899,12 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether an item is the event, as far as the box can tell without a model.
+    /// Whether an item is the event, as far as a plain check can tell.
+    /// If the event also has the model judge it, that comes after; a box
+    /// without a model takes no such event.
     fn is_event(&self, event: &Event, kind: &str, fields: &Fields, vars: &Fields) -> bool {
         event.item.as_deref() == Some(kind)
-            && event.judge.is_none()
+            && (event.judge.is_none() || self.model)
             && event.ahead.is_none()
             && event.where_.as_ref().is_none_or(|c| c.holds(fields, vars, &self.moment()))
     }
@@ -717,11 +929,22 @@ impl<'a> Engine<'a> {
                 && t.if_.as_ref().is_none_or(|c| c.holds(&seen, &run.vars, &self.moment()))
         });
         let Some(t) = hit else { return false };
-        for (name, field) in &t.capture {
-            if let Some(value) = fields.get(field) {
-                run.vars.insert(name.clone(), value.clone());
-            }
+        let keep: Fields = t
+            .capture
+            .iter()
+            .filter_map(|(name, field)| Some((name.clone(), fields.get(field)?.clone())))
+            .collect();
+        if let Some(question) = w.events.get(&t.event).and_then(|e| e.judge.as_deref()) {
+            let then = Then::Judge {
+                target: t.target.clone(),
+                keep,
+                title: title.to_string(),
+            };
+            let question = format!("Does this item fit: {}", fill(question, &run.vars, "?"));
+            self.ask_model(run, data, &question, &Self::shown(kind, fields), fits_shape(&[]), &t.do_, then, Fields::new());
+            return true;
         }
+        run.vars.extend(keep);
         self.go(w, run, data, &format!("Came in: {title}"), &t.do_, t.target.as_deref());
         true
     }
@@ -729,10 +952,6 @@ impl<'a> Engine<'a> {
     /// What time has brought a run: an answer that did not come, a
     /// timer, the clock, a check, or going stale. True if anything happened.
     fn on_time(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data) -> bool {
-        let Some(state) = w.states.get(&run.state) else {
-            end(run, "failed", "Its state is not in the workflow any more.");
-            return true;
-        };
         if let Some(calling) = &data.calling {
             if calling.started > 0 && calling.started + CALL_SECS <= self.now {
                 self.called(w, run, data, Err("no answer came".into()));
@@ -740,6 +959,10 @@ impl<'a> Engine<'a> {
             }
             return false;
         }
+        let Some(state) = w.states.get(&run.state) else {
+            end(run, "failed", "Its state is not in the workflow any more.");
+            return true;
+        };
         data.calls = 0;
         if let Some(ask) = &state.ask {
             if data.ask_until > 0 && data.ask_until <= self.now {
@@ -848,7 +1071,8 @@ impl<'a> Engine<'a> {
 
     /// What a run remembers from the start: `event`, `started` and what
     /// the workflow captures. None if its `require` does not hold.
-    fn capture(&self, w: &Workflow, title: &str, item: &Fields) -> Option<Fields> {
+    /// `read` is what the model read out of the item, once it has.
+    fn capture(&self, w: &Workflow, title: &str, item: &Fields, read: Option<&Fields>) -> Option<Fields> {
         let mut vars = Fields::new();
         vars.insert("event".into(), title.into());
         vars.insert("started".into(), iso(&self.moment()).into());
@@ -867,6 +1091,8 @@ impl<'a> Engine<'a> {
                 })
             } else if let Some(field) = &c.field {
                 item.get(field).filter(|v| !v.is_null()).cloned()
+            } else if c.extract.is_some() {
+                read.and_then(|r| r.get(name)).filter(|v| !v.is_null() && v.as_str() != Some("")).cloned()
             } else {
                 None
             };
@@ -884,7 +1110,60 @@ impl<'a> Engine<'a> {
         if w.start.mode.as_deref() == Some("single") && self.store.runs_active()?.iter().any(|(r, _)| r.workflow_id == info.id) {
             return Ok(());
         }
-        let Some(vars) = self.capture(w, title, item) else { return Ok(()) };
+        // What the model is to say of the item before the run goes anywhere.
+        let kind = item.get("kind").map(show).unwrap_or_default();
+        let judge = w
+            .start
+            .on
+            .iter()
+            .filter_map(|name| w.events.get(name))
+            .find(|e| self.is_event(e, &kind, item, &Fields::new()))
+            .and_then(|e| e.judge.clone());
+        let reads: Vec<(&String, &sprite_flow::Capture)> = w.capture.iter().filter(|(_, c)| c.extract.is_some()).collect();
+        if !item_id.is_empty() && (judge.is_some() || !reads.is_empty()) {
+            if !self.model {
+                return Ok(());
+            }
+            let mut run = WfRun {
+                id: new_id("run"),
+                workflow_id: info.id.clone(),
+                started_by: title.to_string(),
+                started_at: self.now,
+                version: info.version,
+                ..Default::default()
+            };
+            let mut data = Data {
+                item_id: item_id.to_string(),
+                ..Default::default()
+            };
+            step(&mut run, &format!("Started: {title}"));
+            let mut question = String::new();
+            if let Some(judge) = &judge {
+                question += &format!("Does this item fit: {judge}\n");
+            }
+            if !reads.is_empty() {
+                question += "Read these out of the item:\n";
+                for (name, c) in &reads {
+                    question += &format!("- {name}: {}\n", c.extract.as_deref().unwrap_or(""));
+                }
+            }
+            let then = Then::Start { judged: judge.is_some() };
+            self.ask_model(
+                &mut run,
+                &mut data,
+                question.trim_end(),
+                &Self::shown(&kind, item),
+                fits_shape(&reads),
+                &[],
+                then,
+                item.clone(),
+            );
+            step(&mut run, "Asked the model to read it.");
+            self.save(&run, &data)?;
+            self.store.runs_trim(&info.id);
+            return Ok(());
+        }
+        let Some(vars) = self.capture(w, title, item, None) else { return Ok(()) };
         let mut run = WfRun {
             id: new_id("run"),
             workflow_id: info.id.clone(),
@@ -1097,7 +1376,7 @@ impl Hub {
                 };
                 let fields = item_fields(&kind, &title, at, &payload, &engine.zone);
                 info.looked_at += 1;
-                if events.iter().any(|e| engine.is_event(e, &kind, &fields, &Fields::new())) && engine.capture(&w, &title, &fields).is_some() {
+                if events.iter().any(|e| engine.is_event(e, &kind, &fields, &Fields::new())) && engine.capture(&w, &title, &fields, None).is_some() {
                     info.would_start_count += 1;
                     if info.would_start.len() < 5 {
                         info.would_start.push(title);
@@ -1119,9 +1398,9 @@ impl Hub {
 
     /// Read a workflow as it was written, put approval gates where it
     /// changes things, and check it against what this box has.
-    pub fn workflow_read(&self, def: &Value) -> Result<Workflow> {
+    pub fn workflow_read(&self, store: &Store, def: &Value) -> Result<Workflow> {
         let mut w = parse(def)?;
-        let catalog = BoxCatalog(self);
+        let catalog = BoxCatalog(self, store);
         w.add_gates(&catalog);
         let problems = w.problems(&catalog);
         if !problems.is_empty() {
@@ -1145,7 +1424,7 @@ impl Hub {
     /// person reads it in the app and says yes; with `replaces`, it then
     /// takes that workflow's place.
     pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &Value, by: &str, replaces: &str) -> Result<WorkflowInfo> {
-        let w = self.workflow_read(def)?;
+        let w = self.workflow_read(store, def)?;
         let all = store.workflows()?;
         if all.iter().filter(|w| w.waiting).count() >= 10 {
             bail!("too many workflows are waiting for the person already; ask them to look at those first");
@@ -1173,8 +1452,8 @@ impl Hub {
 
     /// The person adds a workflow themselves: it is on at once.
     pub fn workflow_add(&self, store: &Store, def: &Value) -> Result<WorkflowInfo> {
-        let w = self.workflow_read(def)?;
-        Self::runs_here(&w)?;
+        let w = self.workflow_read(store, def)?;
+        Self::runs_here(store, &w)?;
         self.workflow_keep(store, &store.workflows()?)?;
         let id = new_id("wf");
         store.workflow_put(&id, &serde_json::to_string(&w)?)?;
@@ -1183,10 +1462,13 @@ impl Hub {
     }
 
     /// Whether this box can run all of the workflow.
-    fn runs_here(w: &Workflow) -> Result<()> {
+    fn runs_here(store: &Store, w: &Workflow) -> Result<()> {
         let needs = w.needs_model();
-        if !needs.is_empty() {
-            bail!("this workflow needs a model on the box, and there is none: {}", needs.join("; "));
+        if !needs.is_empty() && !crate::model::has(store) {
+            bail!(
+                "this workflow needs a model, and this box has no model key yet. Add one under Settings, Model. It needs it for {}",
+                needs.join("; ")
+            );
         }
         Ok(())
     }
@@ -1198,13 +1480,13 @@ impl Hub {
             return Ok(None);
         };
         if let Some(def) = &change.def {
-            let w = self.workflow_read(def)?;
-            Self::runs_here(&w)?;
+            let w = self.workflow_read(store, def)?;
+            Self::runs_here(store, &w)?;
             store.workflow_put(id, &serde_json::to_string(&w)?)?;
         }
         if let Some(enabled) = change.enabled {
             if enabled {
-                Self::runs_here(&parse(&before.def)?)?;
+                Self::runs_here(store, &parse(&before.def)?)?;
                 // A schedule counts from now, not from when it was last on.
                 let _ = store.set_meta(&format!("wf_next:{id}"), "");
             }
@@ -1233,6 +1515,13 @@ impl Hub {
     /// Ask a plugin's tool for a run and give the run its answer.
     async fn workflow_call(self: Arc<Self>, person_id: String, store: Arc<Store>, call: Call) {
         let result = match tool_of(&self, &call.tool) {
+            None if call.tool == MODEL => {
+                let ask: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                let word = |name: &str| ask[name].as_str().unwrap_or("").to_string();
+                self.model_ask(&store, &word("by"), &word("system"), &word("prompt"), &ask["schema"])
+                    .await
+                    .map(|answer| answer.to_string())
+            }
             None => Err("no plugin on this box has that tool any more".to_string()),
             Some((plugin, action)) => match store.sources().unwrap_or_default().into_iter().find(|s| s.connector == plugin.id && !s.paused) {
                 None => Err(format!("{} is not set up, or is paused", plugin.name)),
