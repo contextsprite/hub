@@ -979,7 +979,7 @@ pub struct WorkflowChange {
 }
 
 /// Something the box tells its person, such as a workflow's message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Notice {
     pub seq: u64,
     pub at: u64,
@@ -994,6 +994,9 @@ pub struct Notice {
     pub run: String,
     #[serde(default)]
     pub choices: Vec<String>,
+    /// A map to show with it: a route and marks along it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<CardMap>,
 }
 
 /// A place marked on a card's map.

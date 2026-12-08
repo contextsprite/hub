@@ -240,7 +240,7 @@ pub struct Action {
     /// With `show`: the card's main line, such as "Leave in 13 minutes".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<String>,
-    /// With `show`: a map on the card.
+    /// With `show`: a map on the card. With `tell`: a map in the notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<MapSpec>,
     /// With `show`: when the card goes away by itself; a length of time
@@ -968,8 +968,11 @@ impl Workflow {
             out.push(format!("{at}: an action is exactly one of tell, note, show, hide, set, snooze, call and read"));
             return;
         }
-        if a.show.is_none() && (a.headline.is_some() || a.map.is_some() || a.until.is_some() || a.urgent) {
-            out.push(format!("{at}: headline, map, until and urgent go with show"));
+        if a.show.is_none() && (a.headline.is_some() || a.until.is_some() || a.urgent) {
+            out.push(format!("{at}: headline, until and urgent go with show"));
+        }
+        if a.show.is_none() && a.tell.is_none() && a.map.is_some() {
+            out.push(format!("{at}: a map goes with show or tell"));
         }
         for name in a.read.iter().flatten() {
             if !self.connections.contains_key(name) {

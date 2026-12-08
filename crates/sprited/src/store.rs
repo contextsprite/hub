@@ -173,6 +173,9 @@ impl Store {
             conn.execute_batch("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")?;
         }
         // Stores made before a plugin could ask for more room.
+        if conn.prepare("SELECT map FROM notices LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE notices ADD COLUMN map TEXT NOT NULL DEFAULT '';")?;
+        }
         if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
         }
@@ -1010,15 +1013,23 @@ impl Store {
     // ---- notices ----
 
     pub fn notice_add(&self, title: &str, text: &str, by: &str) -> Result<u64> {
-        self.notice_ask(title, text, by, "", &[])
+        self.notice_ask(title, text, by, "", &[], None)
     }
 
     /// A notice the person can answer: it names the run and the words.
-    pub fn notice_ask(&self, title: &str, text: &str, by: &str, run: &str, choices: &[String]) -> Result<u64> {
+    pub fn notice_ask(&self, title: &str, text: &str, by: &str, run: &str, choices: &[String], map: Option<&sprite_proto::CardMap>) -> Result<u64> {
         let db = self.db();
         db.execute(
-            "INSERT INTO notices (at, title, text, by, run, choices) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![crate::now() as i64, title, text, by, run, choices.join(" ")],
+            "INSERT INTO notices (at, title, text, by, run, choices, map) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                crate::now() as i64,
+                title,
+                text,
+                by,
+                run,
+                choices.join(" "),
+                map.map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default()
+            ],
         )?;
         let seq = db.last_insert_rowid() as u64;
         // Keep the last 500.
@@ -1033,7 +1044,7 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT seq, at, title, text, by, run,
-                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END
+                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END, map
              FROM notices ORDER BY seq DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
@@ -1045,6 +1056,7 @@ impl Store {
                 by: r.get(4)?,
                 run: r.get(5)?,
                 choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
+                map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

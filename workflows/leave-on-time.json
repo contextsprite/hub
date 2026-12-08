@@ -62,7 +62,11 @@
     },
     "SOON": {
       "entry": [
-        { "tell": "Leave at {leave.time} for {title}", "text": "{route.minutes} min by car to {place}, {traffic_words}." },
+        {
+          "tell": "Leave at {leave.time} for {title}",
+          "text": "{route.minutes} min by car to {place}, {traffic_words}.",
+          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] }
+        },
         {
           "show": "{title}",
           "headline": "Leave at {leave.time}",

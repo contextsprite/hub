@@ -454,7 +454,8 @@ impl<'a> Engine<'a> {
                 if let Some(tell) = &a.tell {
                     let title = fill(tell, &run.vars, "?");
                     let text = laid.clone().or(a.text.as_deref().map(|t| fill(t, &run.vars, "?"))).unwrap_or_default();
-                    self.notices.push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices)?);
+                    let map = a.map.as_ref().map(|spec| self.map(run, spec));
+                    self.notices.push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices, map.as_ref())?);
                     run.choices = a.choices.clone();
                     return Ok(format!("Told you: {title}"));
                 }
@@ -517,40 +518,43 @@ impl<'a> Engine<'a> {
         true
     }
 
-    /// The card an action shows, with the run's variables filled in.
-    fn card(&self, run: &WfRun, a: &Action, name: &str, laid: Option<String>) -> sprite_proto::Card {
+    /// The map an action asks for, with the run's variables filled in.
+    fn map(&self, run: &WfRun, spec: &sprite_flow::MapSpec) -> sprite_proto::CardMap {
         let text_of = |name: &str| run.vars.get(name).map(show).filter(|v| !v.is_empty());
         let number_of = |name: &str| text_of(name).and_then(|v| v.parse::<f64>().ok());
-        let map = a.map.as_ref().map(|spec| {
-            let filled = |t: &Option<String>| t.as_deref().map(|t| fill(t, &run.vars, "")).unwrap_or_default();
-            let mut marks = Vec::new();
-            for prefix in &spec.marks {
-                // One place, or a list of them.
-                let places = std::iter::once(prefix.clone()).chain((0..20).map(|i| format!("{prefix}.{i}")));
-                for place in places {
-                    let (Some(lat), Some(lon)) = (number_of(&format!("{place}.lat")), number_of(&format!("{place}.lon"))) else {
-                        continue;
-                    };
-                    let label = ["label", "where", "name", "kind"]
-                        .iter()
-                        .find_map(|f| text_of(&format!("{place}.{f}")))
-                        .unwrap_or_default();
-                    marks.push(sprite_proto::CardMark {
-                        lat,
-                        lon,
-                        label,
-                        kind: text_of(&format!("{place}.kind")).unwrap_or_default(),
-                    });
-                }
+        let filled = |t: &Option<String>| t.as_deref().map(|t| fill(t, &run.vars, "")).unwrap_or_default();
+        let mut marks = Vec::new();
+        for prefix in &spec.marks {
+            // One place, or a list of them.
+            let places = std::iter::once(prefix.clone()).chain((0..20).map(|i| format!("{prefix}.{i}")));
+            for place in places {
+                let (Some(lat), Some(lon)) = (number_of(&format!("{place}.lat")), number_of(&format!("{place}.lon"))) else {
+                    continue;
+                };
+                let label = ["label", "where", "name", "kind"]
+                    .iter()
+                    .find_map(|f| text_of(&format!("{place}.{f}")))
+                    .unwrap_or_default();
+                marks.push(sprite_proto::CardMark {
+                    lat,
+                    lon,
+                    label,
+                    kind: text_of(&format!("{place}.kind")).unwrap_or_default(),
+                });
             }
-            sprite_proto::CardMap {
-                line: filled(&spec.line),
-                precision: filled(&spec.precision).parse().unwrap_or(7),
-                from: filled(&spec.from),
-                to: filled(&spec.to),
-                marks,
-            }
-        });
+        }
+        sprite_proto::CardMap {
+            line: filled(&spec.line),
+            precision: filled(&spec.precision).parse().unwrap_or(7),
+            from: filled(&spec.from),
+            to: filled(&spec.to),
+            marks,
+        }
+    }
+
+    /// The card an action shows, with the run's variables filled in.
+    fn card(&self, run: &WfRun, a: &Action, name: &str, laid: Option<String>) -> sprite_proto::Card {
+        let map = a.map.as_ref().map(|spec| self.map(run, spec));
         let until = a.until.as_deref().map(|t| fill(t, &run.vars, "")).map_or(0, |t| match seconds(&t) {
             Ok(span) => self.now + span,
             Err(_) => parse_moment(&t, &self.moment()).map_or(0, |m| m.timestamp().max(1) as u64),
@@ -624,7 +628,7 @@ impl<'a> Engine<'a> {
             let question = fill(&ask.question, &run.vars, "?");
             let choices = vec!["yes".to_string(), "no".to_string()];
             let by = format!("workflow:{}", run.workflow_id);
-            match self.store.notice_ask(&question, "", &by, &run.id, &choices) {
+            match self.store.notice_ask(&question, "", &by, &run.id, &choices, None) {
                 Ok(seq) => self.notices.push(seq),
                 Err(e) => step(run, &format!("Could not ask you: {e}")),
             }

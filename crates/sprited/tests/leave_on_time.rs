@@ -262,6 +262,13 @@ async fn a_meeting_with_a_place_shows_when_to_leave_and_tells_in_time() {
     let leave = near - chrono::Duration::minutes(28);
     assert_eq!(notices[0].title, format!("Leave at {} for Visit", leave.format("%H:%M")));
     assert_eq!(notices[0].text, "20 min by car to The office, Utrecht, 3 min of traffic now.");
+    // The notice carries the route and what is on it, to show as a map.
+    let shown = notices[0].map.as_ref().unwrap();
+    assert_eq!((shown.precision, shown.to.as_str()), (6, "Visit"));
+    assert!(!shown.line.is_empty() && shown.marks.iter().any(|m| m.kind == "accident"), "{shown:?}");
+    // One push names the notice; a phone asks for it by number.
+    let one: Notice = phone.get(&format!("/v1/notices/{}", notices[0].seq)).await;
+    assert_eq!(one.map, notices[0].map);
     // The card is now about the nearer meeting, and urgent.
     let cards = until(
         "the urgent card",

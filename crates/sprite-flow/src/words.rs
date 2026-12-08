@@ -69,7 +69,8 @@ pub fn action_words(a: &Action) -> String {
         } else {
             format!(" · you can answer {}", a.choices.join(", "))
         };
-        return format!("tell you: “{}{more}”{choices}", text_words(t));
+        let map = if a.map.is_some() { ", with a map" } else { "" };
+        return format!("tell you: “{}{more}”{map}{choices}", text_words(t));
     }
     if let Some(name) = &a.show {
         let main = a.headline.as_ref().map(|h| format!(": “{}”", text_words(h))).unwrap_or_default();

@@ -59,7 +59,7 @@ async fn a_workflow_shows_a_card_on_the_dashboard() {
     let (status, said) = phone.send("POST", "/v1/workflows", Some(wrong)).await;
     assert_eq!(status, 400);
     assert_eq!(
-        said["error"].as_str().unwrap().matches("headline, map, until and urgent go with show").count(),
+        said["error"].as_str().unwrap().matches("headline, until and urgent go with show").count(),
         2,
         "{said}"
     );
