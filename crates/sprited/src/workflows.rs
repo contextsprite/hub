@@ -154,7 +154,9 @@ impl Catalog for BoxCatalog<'_> {
     fn tool(&self, name: &str) -> Option<bool> {
         // A tool that needs the person's approval changes things; one that
         // never does only reads.
-        tool_of(self.0, name).map(|(_, action)| action.approval != "never")
+        // One where it depends is judged when it is called: a small thing
+        // happens, another waits for the person in the app.
+        tool_of(self.0, name).map(|(_, action)| action.approval == "always")
     }
     fn records(&self, kind: &str) -> bool {
         let kept = |info: WorkflowInfo| parse(&info.def).is_ok_and(|w| w.records().iter().any(|k| k == kind));
@@ -1532,6 +1534,17 @@ impl Hub {
             None => Err("no plugin on this box has that tool any more".to_string()),
             Some((plugin, action)) => match store.sources().unwrap_or_default().into_iter().find(|s| s.connector == plugin.id && !s.paused) {
                 None => Err(format!("{} is not set up, or is paused", plugin.name)),
+                Some(source) if action.approval == "some" => {
+                    let input: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                    match self.action_do(&store, &plugin, &source, &action, &input, "a workflow").await {
+                        Ok(crate::sources::Did::Done(answer)) => Ok(answer),
+                        Ok(crate::sources::Did::Waiting { why, .. }) => Err(format!(
+                            "this waits for your yes in the app{}",
+                            if why.is_empty() { String::new() } else { format!(": {why}") }
+                        )),
+                        Err(said) => Err(said),
+                    }
+                }
                 Some(source) => self.source_act(&store, &plugin, &source, &action.name, &call.input).await,
             },
         };

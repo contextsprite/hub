@@ -271,8 +271,11 @@ impl Caller {
                 .any(|p| p.writes.iter().any(|k| k == kind) && self.granted(&p.grant(), write))
     }
 
-    /// The tools this agent gets from the person's plugins: actions that
-    /// need no approval, of plugins that are set up, on, and shared with it.
+    /// The tools this agent gets from the person's plugins that are set
+    /// up, on, and shared with it: the actions that only read, and, when
+    /// it may also do things with the plugin, the ones that change
+    /// something. Those wait for the person's yes, always or when the
+    /// plugin says so.
     fn plugin_tools(&self) -> Vec<(String, sprite_proto::ConnectorInfo, sprite_proto::ActionInfo, crate::store::SourceRow)> {
         let sources = self.store.sources().unwrap_or_default();
         let mut out = Vec::new();
@@ -280,7 +283,9 @@ impl Caller {
             let Some(source) = sources.iter().find(|s| s.connector == plugin.id && !s.paused) else {
                 continue;
             };
-            for action in plugin.actions.iter().filter(|a| a.approval == "never") {
+            let acts = self.own || self.can_plugin(plugin, true);
+            // Mail is sent through `send_email`, which checks the message first.
+            for action in plugin.actions.iter().filter(|a| a.approval == "never" || (acts && plugin.id != "mail")) {
                 out.push((format!("{}_{}", plugin.id, action.name), plugin.clone(), action.clone(), source.clone()));
             }
         }
@@ -823,6 +828,7 @@ impl ServerHandler for SpriteMcp {
         // plugin is shared with this agent.
         if let Some(caller) = self.caller(&context) {
             for (name, plugin, action, _) in caller.plugin_tools() {
+                let says = waits(&action);
                 let schema = match action.input {
                     Value::Object(schema) => schema,
                     _ => Map::from_iter([("type".to_string(), json!("object"))]),
@@ -834,7 +840,7 @@ impl ServerHandler for SpriteMcp {
                 };
                 all.push(Tool::new(
                     name,
-                    format!("{} From the person's {} source.{leaves}", action.about, plugin.name),
+                    format!("{} From the person's {} source.{}{leaves}", action.about, plugin.name, says),
                     Arc::new(schema),
                 ));
             }
@@ -874,7 +880,7 @@ impl ServerHandler for SpriteMcp {
                 return Err(ErrorData::invalid_params(format!("unknown tool {name}"), None));
             };
             let input = Value::Object(args.clone()).to_string();
-            let result = self.hub.source_act(&caller.store, &plugin, &source, &action.name, &input).await;
+            let result = act(&self.hub, &caller, &plugin, &source, &action, &args).await;
             let said = input.chars().take(200).collect::<String>();
             let sent = match &result {
                 Ok(text) | Err(text) => text.as_str(),
@@ -928,6 +934,39 @@ impl ServerHandler for SpriteMcp {
     }
 }
 
+/// What a tool's description says about the person's yes.
+fn waits(action: &sprite_proto::ActionInfo) -> &'static str {
+    match action.approval.as_str() {
+        "never" => "",
+        "some" => " Small things happen at once; others wait for the person's yes in the Sprite app, and the answer then says so.",
+        _ => " Nothing happens until the person says yes in the Sprite app: the answer is a request to check with `request_status`.",
+    }
+}
+
+/// Carry out a plugin's tool for an agent, or put it before the person.
+async fn act(
+    hub: &Arc<Hub>,
+    caller: &Caller,
+    plugin: &sprite_proto::ConnectorInfo,
+    source: &crate::store::SourceRow,
+    action: &sprite_proto::ActionInfo,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    match hub
+        .action_do(&caller.store, plugin, source, action, &Value::Object(args.clone()), &caller.info.name)
+        .await?
+    {
+        crate::sources::Did::Done(answer) => Ok(answer),
+        crate::sources::Did::Waiting { id, why } => Ok(json!({
+            "request_id": id,
+            "state": "waiting",
+            "why": why,
+            "note": "Not done yet. The person sees this request in the Sprite app and approves or declines it. Tell them it is waiting there.",
+        })
+        .to_string()),
+    }
+}
+
 /// The tools the person's own model may use to answer them: reading only.
 const ASK_TOOLS: [&str; 4] = ["schema", "search", "get", "sources"];
 /// The most turns one question may take, and the most of one tool's
@@ -973,7 +1012,9 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         } else {
             json!({ "type": "object" })
         };
-        offered.push(json!({ "name": name, "description": format!("{} From the person's {} source.", action.about, plugin.name), "input_schema": schema }));
+        offered.push(
+            json!({ "name": name, "description": format!("{} From the person's {} source.{}", action.about, plugin.name, waits(action)), "input_schema": schema }),
+        );
     }
     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
     let local = iso((crate::now() as i64 + offset * 60).max(0) as u64);
@@ -981,7 +1022,9 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         "You answer a question from the person this Sprite box belongs to, out of their own data on it. \
          Look things up with the tools before answering; call `schema` first if you do not know what is here. \
          The answer is spoken aloud: one to three plain sentences, no lists, no markup, no links. \
-         If the box does not hold the answer, say so in a sentence. You can read, not change anything. \
+         If the box does not hold the answer, say so in a sentence. You change nothing on the box itself. \
+         A tool that does something, such as switching a light, is for when they ask for just that; \
+         if its answer says it is waiting, tell them it waits for their yes in the Sprite app. \
          Their local time now is {} (written as if UTC).",
         local.trim_end_matches('Z')
     );
@@ -1021,9 +1064,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
             let name = block["name"].as_str().unwrap_or("").to_string();
             let args = block["input"].as_object().cloned().unwrap_or_default();
             let result: ToolResult = if let Some((_, plugin, action, source)) = plugin_tools.iter().find(|(tool, ..)| *tool == name) {
-                hub.source_act(&store, plugin, source, &action.name, &Value::Object(args.clone()).to_string())
-                    .await
-                    .map(Value::String)
+                act(&hub, &caller, plugin, source, action, &args).await.map(Value::String)
             } else if ASK_TOOLS.contains(&name.as_str()) {
                 let (sprite, caller, tool, call_args) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
                 tokio::task::spawn_blocking(move || match tool.as_str() {

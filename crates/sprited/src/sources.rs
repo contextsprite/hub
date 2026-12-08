@@ -120,6 +120,14 @@ fn settings_of(info: &ConnectorInfo, row: &SourceRow) -> HashMap<String, String>
     settings
 }
 
+/// What came of asking for an action.
+pub enum Did {
+    /// It happened; this is its answer.
+    Done(String),
+    /// It waits for the person's yes in the app, under this request.
+    Waiting { id: String, why: String },
+}
+
 /// What a source may do: the manifest's hosts with this person's settings
 /// filled in, and the types it writes.
 fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, room: Room, plain: bool) -> Grants {
@@ -613,6 +621,44 @@ impl Hub {
         }
     }
 
+    /// Carry an action out for whoever asked, or put it before the person
+    /// first, as the action's approval says: one that only reads happens;
+    /// one that always asks waits; for one where it depends, the plugin
+    /// says which, and if it cannot say, it waits.
+    pub async fn action_do(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        info: &ConnectorInfo,
+        source: &SourceRow,
+        action: &sprite_proto::ActionInfo,
+        input: &Value,
+        by: &str,
+    ) -> std::result::Result<Did, String> {
+        let text = input.to_string();
+        let why = match action.approval.as_str() {
+            "never" => None,
+            "some" => {
+                let said: Value = match self.source_act(store, info, source, &format!("{}.ask", action.name), &text).await {
+                    Ok(said) => serde_json::from_str(&said).unwrap_or_default(),
+                    // What it cannot judge, the person does; what it refuses outright is not asked for.
+                    Err(refused) => return Err(refused),
+                };
+                match said["ask"].as_bool() {
+                    Some(false) => None,
+                    _ => Some(said["why"].as_str().unwrap_or("").to_string()),
+                }
+            }
+            _ => Some(String::new()),
+        };
+        match why {
+            None => self.source_act(store, info, source, &action.name, &text).await.map(Did::Done),
+            Some(why) => {
+                let id = self.approval_ask(store, &source.id, &action.name, input, by).map_err(|e| e.to_string())?;
+                Ok(Did::Waiting { id, why })
+            }
+        }
+    }
+
     /// An agent asks for an action. Nothing happens until the person answers.
     pub fn approval_ask(&self, store: &Store, source_id: &str, action: &str, input: &Value, by: &str) -> Result<String> {
         let source = store.source(source_id)?.ok_or_else(|| anyhow!("no such source"))?;
@@ -620,6 +666,7 @@ impl Hub {
             .connectors
             .info(&source.connector)
             .ok_or_else(|| anyhow!("this box no longer has that connector"))?;
+        // Only what the plugin offers; never its own `.ask` helpers.
         if !info.actions.iter().any(|a| a.name == action) {
             bail!("{} has no action called {action}", info.name);
         }

@@ -1,6 +1,7 @@
 //! Home Assistant: the person's own, on their network. A wrong token is
-//! refused when connecting; an assistant reads what the home is doing; a
-//! workflow switches a light with the person's yes. Without the test
+//! refused when connecting; an assistant reads what the home is doing,
+//! and one that may also do things switches a light at once, while
+//! unlocking the door waits for the person's yes. Without the test
 //! setting, a plugin's thing at home must be on a home network: not this
 //! machine, and not out on the internet. Home Assistant is a stand-in.
 //!
@@ -44,10 +45,17 @@ async fn home(called: Called) -> std::net::SocketAddr {
                 known(&headers).map(|_| {
                     Json(json!([
                         { "entity_id": "light.kitchen", "state": "off", "attributes": { "friendly_name": "Kitchen light" } },
+                        { "entity_id": "lock.front_door", "state": "locked", "attributes": { "friendly_name": "Front door" } },
                         { "entity_id": "climate.living_room", "state": "heat", "attributes": { "friendly_name": "Thermostat", "current_temperature": 19.5 } },
                         { "entity_id": "device_tracker.phone", "state": "home", "attributes": { "latitude": 52.0, "longitude": 5.0 } }
                     ]))
                 })
+            }),
+        )
+        .route(
+            "/api/states/{id}",
+            get(|Path(id): Path<String>, headers: HeaderMap| async move {
+                known(&headers).map(|_| Json(json!({ "entity_id": id, "state": "x", "attributes": { "friendly_name": if id.starts_with("lock") { "Front door" } else { "Kitchen light" } } })))
             }),
         )
         .route(
@@ -83,7 +91,7 @@ async fn until<T, F: AsyncFnMut() -> T>(what: &str, mut ask: F, done: impl Fn(&T
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_home_is_read_and_a_light_goes_on_with_a_yes() {
+async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     let dir = tempfile::tempdir().unwrap();
     let called: Called = Default::default();
     let addr = home(called.clone()).await;
@@ -112,40 +120,79 @@ async fn the_home_is_read_and_a_light_goes_on_with_a_yes() {
     let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
     let all = agent.call("home-assistant_status", json!({})).await;
     let things = all["things"].as_array().unwrap();
-    assert_eq!(things.len(), 2, "{all}");
+    assert_eq!(things.len(), 3, "{all}");
     assert_eq!((things[0]["id"].as_str(), things[0]["area"].as_str()), (Some("light.kitchen"), Some("Kitchen")));
     assert!(!all.to_string().contains("latitude") && !all.to_string().contains("tracker"), "{all}");
     let warm = agent.call("home-assistant_status", json!({ "kind": "climate" })).await;
     assert_eq!(warm["things"][0]["current_temperature"], 19.5);
 
-    // A workflow switches the light: the box asks first, and does it on a yes.
+    // Sharing it to read is not letting it do things: so far the tool
+    // does not exist for this assistant. Now it may.
+    let may_act = json!({ "grants": [{ "type": "plugin:home-assistant", "access": "write" }] });
+    assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(may_act)).await.0, 200);
+
+    // An everyday thing happens at once.
+    let lit = agent.call("home-assistant_control", json!({ "entity": "light.kitchen", "action": "on" })).await;
+    assert_eq!((lit["done"].as_bool(), lit["state"].as_str()), (Some(true), Some("on")), "{lit}");
+    assert_eq!(*called.lock().unwrap(), [r#"light.turn_on {"entity_id":"light.kitchen"}"#]);
+    // What makes no sense is refused, and nobody is asked.
+    assert!(
+        agent
+            .refused(
+                "home-assistant_control",
+                json!({ "entity": "lock.front_door", "action": "brightness", "value": 5 })
+            )
+            .await
+            .contains("cannot")
+    );
+
+    // Unlocking waits for the person; locking does not.
+    let asked = agent
+        .call("home-assistant_control", json!({ "entity": "lock.front_door", "action": "unlock" }))
+        .await;
+    assert_eq!(
+        (asked["state"].as_str(), asked["why"].as_str()),
+        (Some("waiting"), Some("unlock: Front door")),
+        "{asked}"
+    );
+    assert_eq!(called.lock().unwrap().len(), 1, "nothing is done before the yes");
+    let waiting: Vec<ApprovalInfo> = phone.get("/v1/approvals").await;
+    assert_eq!(waiting.iter().filter(|a| a.state == "waiting").count(), 1);
+    let request = asked["request_id"].as_str().unwrap().to_string();
+    let _: ApprovalInfo = phone.post(&format!("/v1/approvals/{request}"), json!({ "approve": true })).await;
+    until("the door", async || called.lock().unwrap().len(), |n| *n == 2).await;
+    assert_eq!(called.lock().unwrap()[1], r#"lock.unlock {"entity_id":"lock.front_door"}"#);
+    let then = until(
+        "the request to be done",
+        async || agent.call("request_status", json!({ "id": request })).await,
+        |r| r["state"] == "done",
+    )
+    .await;
+    assert_eq!(then["state"], "done");
+    let locked = agent
+        .call("home-assistant_control", json!({ "entity": "lock.front_door", "action": "lock" }))
+        .await;
+    assert_eq!(locked["done"], true, "{locked}");
+
+    // A workflow the person switched on does everyday things by itself too.
     let evening = json!({
         "name": "Kitchen light",
         "start": { "now": true },
         "initial": "ON",
         "states": {
-            "ON": { "entry": [{ "call": "home-assistant.control", "args": { "entity": "light.kitchen", "action": "on" }, "save": "did" }], "always": [{ "target": "END" }] },
-            "END": { "entry": [{ "tell": "Kitchen light is {did.state}" }], "final": true },
+            "ON": { "entry": [{ "call": "home-assistant.control", "args": { "entity": "light.kitchen", "action": "off" }, "save": "did" }], "always": [{ "target": "END" }] },
+            "END": { "entry": [{ "tell": "Kitchen light: {did.done}" }], "final": true },
         },
     });
-    let made: WorkflowInfo = phone.post("/v1/workflows", evening).await;
-    let one = format!("/v1/workflows/{}", made.id);
-    let asking: WorkflowInfo = until(
-        "the question",
-        async || phone.get::<WorkflowInfo>(&one).await,
-        |w| w.recent.first().is_some_and(|r| !r.question.is_empty()),
-    )
-    .await;
-    assert!(called.lock().unwrap().is_empty(), "nothing is done before the yes");
-    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", asking.recent[0].id), json!({ "word": "yes" })).await;
+    let _: WorkflowInfo = phone.post("/v1/workflows", evening).await;
     let notices = until(
         "the light",
         async || phone.get::<Vec<Notice>>("/v1/notices").await,
-        |n| n.iter().any(|n| n.title.starts_with("Kitchen light is")),
+        |n| n.iter().any(|n| n.title.starts_with("Kitchen light:")),
     )
     .await;
-    assert!(notices.iter().any(|n| n.title == "Kitchen light is on"), "{notices:?}");
-    assert_eq!(*called.lock().unwrap(), [r#"light.turn_on {"entity_id":"light.kitchen"}"#]);
+    assert!(notices.iter().any(|n| n.title == "Kitchen light: true"), "{notices:?}");
+    assert_eq!(called.lock().unwrap().last().unwrap(), r#"light.turn_off {"entity_id":"light.kitchen"}"#);
 }
 
 /// As a box really runs: a thing at home is reached only on a home

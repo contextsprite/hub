@@ -582,7 +582,11 @@ pub struct SettingField {
 pub struct ActionInfo {
     pub name: String,
     pub about: String,
-    /// `always`: the person approves each one in the app.
+    /// `never`: it only reads, and happens at once. `always`: the person
+    /// approves each one in the app. `some`: the plugin says, for each
+    /// request, whether it is a small thing that can happen at once or
+    /// one that waits for the person; it is asked through its action
+    /// `<name>.ask`, which answers `{"ask": true or false, "why": "…"}`.
     #[serde(default)]
     pub approval: String,
     /// JSON Schema of the action's input.
