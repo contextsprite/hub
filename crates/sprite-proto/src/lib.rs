@@ -568,6 +568,13 @@ pub struct SettingField {
     pub secret: bool,
     #[serde(default)]
     pub default: Option<String>,
+    /// How to get what is asked for, in plain words: what to sign up
+    /// for, what it costs, which thing to copy. Shown under the field.
+    #[serde(default)]
+    pub help: String,
+    /// The page where the person gets it.
+    #[serde(default)]
+    pub link: String,
 }
 
 /// Something a connector can do when asked, such as send a message.
@@ -722,6 +729,11 @@ pub struct ConnectorInfo {
     pub fed_by: String,
     #[serde(default)]
     pub settings: Vec<SettingField>,
+    /// An action the box asks for when the person connects it, to try
+    /// what they filled in. If it fails the source is not kept and they
+    /// are told why. Empty: nothing is tried.
+    #[serde(default)]
+    pub check: String,
     #[serde(default)]
     pub actions: Vec<ActionInfo>,
 }

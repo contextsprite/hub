@@ -54,6 +54,15 @@
     "json_sha256": "d62d8560ada7452251fbfec51089434e6962664d6d111186ff84a585f1f864e0"
   },
   {
+    "id": "train-ns",
+    "name": "NS trains",
+    "about": "Departures, journeys and disruptions on the Dutch railways, with delays, tracks and cancellations, from NS. Needs a free key from NS.",
+    "repo": "contextsprite/plugin-train-ns",
+    "tag": "v0.1.0",
+    "wasm_sha256": "97ed19416f01af402fd14e4be4b48103a2a7883315b7ebdea6c60638fb25b656",
+    "json_sha256": "ec315af16de51445ea0766a3f34e57fb7de2723d59e834ec9ac22617ba0ed53e"
+  },
+  {
     "id": "transitous",
     "name": "Transitous",
     "about": "Routes by car, bike, foot and public transport, and finding places by name, from Transitous. No account needed.",
