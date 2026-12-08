@@ -480,9 +480,16 @@ impl<'a> Engine<'a> {
                     for (name, value) in set {
                         let value = match (value.get("from").and_then(Value::as_str), value.get("add").and_then(Value::as_str)) {
                             (Some(from), Some(by)) => {
+                                // The length may come from a variable: "-{route.minutes}m".
+                                let by = fill(by, &run.vars, "");
+                                let by = by.as_str();
                                 let base = run.vars.get(from).and_then(|v| parse_moment(&show(v), &self.moment())).unwrap_or(self.moment());
                                 let (sign, span) = by.strip_prefix('-').map_or((1, by), |s| (-1, s));
-                                Value::String(iso(&add(base, span, sign).map_err(|e| anyhow!(e))?))
+                                let shifted = add(base, span, sign).map_err(|e| anyhow!(e))?;
+                                // For texts: "Leave at {leave.time}".
+                                run.vars.insert(format!("{name}.time"), shifted.format("%H:%M").to_string().into());
+                                run.vars.insert(format!("{name}.day"), shifted.format("%A %-d %B").to_string().into());
+                                Value::String(iso(&shifted))
                             }
                             _ => match value {
                                 Value::String(s) => Value::String(fill(s, &run.vars, "")),
@@ -679,11 +686,19 @@ impl<'a> Engine<'a> {
 
     /// Whether an item is the event, as far as the box can tell without a model.
     fn is_event(&self, event: &Event, kind: &str, fields: &Fields, vars: &Fields) -> bool {
-        event.item.as_deref() == Some(kind) && event.judge.is_none() && event.where_.as_ref().is_none_or(|c| c.holds(fields, vars, &self.moment()))
+        event.item.as_deref() == Some(kind)
+            && event.judge.is_none()
+            && event.ahead.is_none()
+            && event.where_.as_ref().is_none_or(|c| c.holds(fields, vars, &self.moment()))
     }
 
     /// Offer a new item to a run. True if the run took it.
     #[allow(clippy::too_many_arguments)]
+    /// Whether an item is one an event looks ahead for.
+    fn is_ahead(&self, event: &Event, kind: &str, fields: &Fields) -> bool {
+        event.item.as_deref() == Some(kind) && event.where_.as_ref().is_none_or(|c| c.holds(fields, &Fields::new(), &self.moment()))
+    }
+
     fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, id: &str, kind: &str, title: &str, fields: &Fields) -> bool {
         if data.item_id == id || data.calling.is_some() {
             return false;
@@ -920,12 +935,21 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 for (info, w) in &on {
-                    let starts = w
+                    let mut starts = w
                         .start
                         .on
                         .iter()
                         .filter_map(|name| w.events.get(name))
                         .any(|e| self.is_event(e, &kind, &fields, &Fields::new()));
+                    // Brought in when its time is already nearer than the
+                    // event looks ahead: the look ahead has passed it by.
+                    for name in &w.start.on {
+                        let Some(event) = w.events.get(name).filter(|e| e.ahead.is_some()) else {
+                            continue;
+                        };
+                        let looked = self.store.meta(&format!("wf_ahead:{}:{name}", info.id))?.and_then(|t| t.parse::<u64>().ok());
+                        starts |= looked.is_some_and(|looked| at > self.now && at < looked) && self.is_ahead(event, &kind, &fields);
+                    }
                     if starts {
                         self.start(info, w, &title, &change.id, &fields)?;
                     }
@@ -965,6 +989,28 @@ impl<'a> Engine<'a> {
             if w.start.now && self.store.meta(&key("now"))?.as_deref() != Some(&info.version.to_string()) {
                 self.store.set_meta(&key("now"), &info.version.to_string())?;
                 self.start(info, w, "You switched it on", "", &Fields::new())?;
+            }
+            // Items whose own time has come within what an event looks ahead.
+            for name in &w.start.on {
+                let Some(event) = w.events.get(name) else { continue };
+                let Some(ahead) = event.ahead.as_deref().and_then(|a| seconds(a).ok()) else {
+                    continue;
+                };
+                let key = format!("wf_ahead:{}:{name}", info.id);
+                // Switched on, it takes what is still to come within its look ahead.
+                let looked = self.store.meta(&key)?.and_then(|t| t.parse::<u64>().ok()).unwrap_or(self.now);
+                let upto = self.now + ahead;
+                let kind = event.item.clone().unwrap_or_default();
+                for hit in self.store.items_search("", std::slice::from_ref(&kind), looked.max(self.now), upto, 200)? {
+                    let Some((kind, title, at, _, payload)) = self.store.item(&hit.id)? else {
+                        continue;
+                    };
+                    let fields = item_fields(&kind, &title, at, &payload, &self.zone);
+                    if self.is_ahead(event, &kind, &fields) {
+                        self.start(info, w, &title, &hit.id, &fields)?;
+                    }
+                }
+                self.store.set_meta(&key, &upto.to_string())?;
             }
             let clock = time_fields(&self.moment());
             for name in &w.start.on {

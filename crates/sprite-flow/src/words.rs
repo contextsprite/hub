@@ -134,6 +134,9 @@ pub fn event_words(e: &Event) -> String {
     if let Some(j) = &e.judge {
         out += &format!(" (the model checks: {j})");
     }
+    if let Some(ahead) = &e.ahead {
+        out = format!("{} before the time of {out}", crate::time::span_words(ahead));
+    }
     out
 }
 

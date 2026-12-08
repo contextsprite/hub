@@ -84,6 +84,11 @@ pub struct Event {
     /// Needs a model on the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<String>,
+    /// A length of time, for an item with a time of its own such as a
+    /// calendar event: the event happens that long before the item's
+    /// time, not when the item is brought in. Only to start a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<String>,
 }
 
 /// How a run starts. Exactly one of `on`, `at`, `every` and `now`.
@@ -649,6 +654,9 @@ impl Workflow {
                     }
                 },
                 (None, Some(reply), None) => {
+                    if e.ahead.is_some() {
+                        out.push(format!("{at}: only an item can be ahead"));
+                    }
                     if !word(reply) || reply.chars().any(|c| c.is_ascii_uppercase()) {
                         out.push(format!("{at}: a reply is one lower-case word, such as done"));
                     }
@@ -657,12 +665,26 @@ impl Workflow {
                     }
                 }
                 (None, None, Some(c)) => {
+                    if e.ahead.is_some() {
+                        out.push(format!("{at}: only an item can be ahead"));
+                    }
                     c.problems(Some(&TIME_FIELDS), &format!("{at} time"), &mut out);
                     if e.where_.is_some() || e.judge.is_some() {
                         out.push(format!("{at}: a time event has no where or judge"));
                     }
                 }
                 _ => out.push(format!("{at}: give exactly one of item, reply and time")),
+            }
+            if let Some(ahead) = &e.ahead {
+                if let Err(e) = crate::time::seconds(ahead) {
+                    out.push(format!("{at} ahead: {e}"));
+                }
+                if e.judge.is_some() {
+                    out.push(format!("{at}: an event that is ahead has no judge"));
+                }
+                if !self.start.on.contains(name) || self.states.values().any(|s| s.on.iter().any(|t| &t.event == name)) {
+                    out.push(format!("{at}: an event that is ahead only starts a run; name it in start.on and nowhere else"));
+                }
             }
         }
         // Start.

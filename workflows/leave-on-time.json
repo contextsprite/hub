@@ -1,0 +1,79 @@
+{
+  "name": "Leave on time",
+  "events": {
+    "meeting": {
+      "item": "event",
+      "ahead": "3h",
+      "where": { "all": [{ "field": "location", "op": "exists" }, { "field": "start", "op": "contains", "value": "T" }] }
+    }
+  },
+  "start": { "on": ["meeting"] },
+  "capture": {
+    "title": { "field": "title" },
+    "place": { "field": "location" },
+    "start": { "field": "start" }
+  },
+  "connections": {
+    "here": { "items": "location", "limit": 1 }
+  },
+  "initial": "ROUTE",
+  "states": {
+    "ROUTE": {
+      "entry": [
+        { "read": ["here"] },
+        {
+          "call": "transitous.route",
+          "args": { "from": "{here.0.lat},{here.0.lon}", "to": "{place}", "near": "{here.0.lat},{here.0.lon}", "mode": "car", "at": "{start}", "arrive_by": true },
+          "save": "route"
+        }
+      ],
+      "always": [{ "if": { "field": "route.leave_at", "op": "exists" }, "target": "TRAFFIC" }, { "target": "NO_ROUTE" }]
+    },
+    "NO_ROUTE": { "final": true },
+    "TRAFFIC": {
+      "entry": [{ "call": "traffic-nl.delays", "args": { "line": "{route.line}", "precision": "{route.line_precision}" }, "save": "traffic" }],
+      "always": [{ "if": { "field": "traffic.delay_min", "op": "exists" }, "target": "WITH_TRAFFIC" }, { "target": "WITHOUT_TRAFFIC" }]
+    },
+    "WITH_TRAFFIC": {
+      "entry": [
+        { "set": { "leave": { "from": "route.leave_at", "add": "-{traffic.delay_min}m" } } },
+        { "set": { "leave": { "from": "leave", "add": "-5m" }, "traffic_words": "{traffic.delay_min} min of traffic now" } }
+      ],
+      "always": [{ "target": "WAIT" }]
+    },
+    "WITHOUT_TRAFFIC": {
+      "entry": [{ "set": { "leave": { "from": "route.leave_at", "add": "-5m" }, "traffic_words": "traffic unknown" } }],
+      "always": [{ "target": "WAIT" }]
+    },
+    "WAIT": {
+      "entry": [
+        {
+          "show": "{title}",
+          "headline": "Leave at {leave.time}",
+          "text": "{route.minutes} min by car to {place}, {traffic_words}.",
+          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] },
+          "until": "{start}"
+        }
+      ],
+      "after": [
+        { "delay": { "before": "leave", "by": "10m" }, "target": "SOON" },
+        { "delay": "10m", "target": "TRAFFIC" }
+      ]
+    },
+    "SOON": {
+      "entry": [
+        { "tell": "Leave at {leave.time} for {title}", "text": "{route.minutes} min by car to {place}, {traffic_words}." },
+        {
+          "show": "{title}",
+          "headline": "Leave at {leave.time}",
+          "text": "{route.minutes} min by car to {place}, {traffic_words}.",
+          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] },
+          "until": "{start}",
+          "urgent": true
+        }
+      ],
+      "after": [{ "delay": { "before": "start", "by": "1m" }, "target": "GONE" }]
+    },
+    "GONE": { "entry": [{ "hide": true }], "final": true }
+  }
+}
