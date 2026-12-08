@@ -475,13 +475,19 @@ impl SpriteMcp {
     }
 
     fn sources(&self, caller: &Caller) -> ToolResult {
-        let sources: Vec<Value> = self
-            .my_sources(caller)?
-            .iter()
+        // Also the sources that bring nothing in and only answer when
+        // asked, such as a home hub: they are connected all the same.
+        let tools = caller.plugin_tools();
+        let rows = caller.store.sources().map_err(|e| e.to_string())?;
+        let sources: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|row| self.hub.connectors.info(&row.connector).map(|info| (row, info)))
+            .filter(|(_, info)| info.writes.iter().any(|k| caller.can(k, false)) || caller.can_plugin(info, false))
             .map(|(row, info)| {
-                let s = self.hub.source_info(&caller.store, row, false);
+                let s = self.hub.source_info(&caller.store, &row, false);
+                let mine: Vec<&String> = tools.iter().filter(|(_, _, _, source)| source.id == row.id).map(|(name, ..)| name).collect();
                 json!({
-                    "id": s.id, "name": s.name, "kind": info.name, "brings_in": info.writes, "state": s.state,
+                    "id": s.id, "name": s.name, "kind": info.name, "brings_in": info.writes, "tools": mine, "state": s.state,
                     "last_worked": if s.last_ok > 0 { Value::String(iso(s.last_ok)) } else { Value::Null },
                     "trouble": s.error, "items": s.items,
                 })

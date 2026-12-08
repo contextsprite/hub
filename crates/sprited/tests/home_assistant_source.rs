@@ -118,6 +118,10 @@ async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     }];
     let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
     let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    // It is listed as a source though it brings nothing in, with its tool.
+    let listed = agent.call("sources", json!({})).await;
+    assert_eq!(listed["sources"][0]["kind"], "Home Assistant", "{listed}");
+    assert_eq!(listed["sources"][0]["tools"], json!(["home-assistant_status"]), "{listed}");
     let all = agent.call("home-assistant_status", json!({})).await;
     let things = all["things"].as_array().unwrap();
     assert_eq!(things.len(), 3, "{all}");
