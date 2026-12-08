@@ -119,6 +119,43 @@ impl Hub {
         Ok(())
     }
 
+    /// One turn with the model, for a conversation that uses tools: the
+    /// body is a Messages request without its model. Whoever calls keeps
+    /// the log of what is sent.
+    pub async fn model_turn(&self, store: &Store, mut body: Value) -> std::result::Result<Value, String> {
+        let key = store.meta(KEY).ok().flatten().filter(|k| !k.is_empty()).ok_or("this box has no model key")?;
+        body["model"] = json!(name(store));
+        let result: std::result::Result<Value, String> = async {
+            let answer = self
+                .http
+                .post(format!("{}/v1/messages", base()))
+                .header("x-api-key", &key)
+                .header("anthropic-version", VERSION)
+                .timeout(Duration::from_secs(90))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| "could not reach the model's service".to_string())?;
+            let status = answer.status().as_u16();
+            let body: Value = answer
+                .json()
+                .await
+                .map_err(|_| "the model's service sent something that is not an answer".to_string())?;
+            if status != 200 {
+                return Err(said(status, &body));
+            }
+            Ok(body)
+        }
+        .await;
+        let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
+        result
+    }
+
+    /// The model this person's box asks, by its id.
+    pub fn model_name(&self, store: &Store) -> String {
+        name(store)
+    }
+
     /// Ask the model one question and have its answer in the given shape.
     /// `by` says what asked, for the access log; what is sent is kept there.
     pub async fn model_ask(&self, store: &Store, by: &str, system: &str, prompt: &str, schema: &Value) -> std::result::Result<Value, String> {

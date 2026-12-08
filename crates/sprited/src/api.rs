@@ -76,6 +76,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/zone", put(zone))
         .route("/v1/model", get(model).put(model_set).delete(model_clear))
         .route("/v1/records", get(records))
+        .route("/v1/ask", post(ask))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
@@ -676,6 +677,18 @@ async fn records(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers:
 async fn model(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ModelInfo> {
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     Ok(Json(hub.model_info(&*store_for(&hub, &device)?)))
+}
+
+/// The person asks their box something; its model answers from what the
+/// box holds.
+async fn ask(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Answer> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let asked: Ask = parse(&body)?;
+    let answer = crate::mcp::ask(hub.clone(), &device.person_id, store, &asked.question)
+        .await
+        .map_err(ApiErr::bad)?;
+    Ok(Json(Answer { answer }))
 }
 
 /// Give the box a model key, tried first, or choose the model.

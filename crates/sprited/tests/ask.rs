@@ -1,0 +1,81 @@
+//! Asking the box a question: with a model key, the box's model looks
+//! things up with reading tools and answers in a sentence; what it was
+//! sent is in the access log. Without a key the box says what is
+//! missing. The model is a stand-in.
+
+use std::sync::{Arc, Mutex};
+
+use axum::{Json, Router, extract::State, routing::get, routing::post};
+use serde_json::{Value, json};
+use sprite_proto::*;
+use sprite_testkit::*;
+
+const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
+
+type Asked = Arc<Mutex<Vec<Value>>>;
+
+/// A model that first asks for `schema`, then answers from what came back.
+async fn model(asked: Asked) -> std::net::SocketAddr {
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
+                asked.lock().unwrap().push(body.clone());
+                let turns = body["messages"].as_array().map_or(0, Vec::len);
+                if turns == 1 {
+                    return Json(json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": "schema", "input": {} }] }));
+                }
+                let back = body["messages"][2]["content"][0]["content"].as_str().unwrap_or("");
+                let said = if back.contains("\"note\"") {
+                    "You have no notes yet."
+                } else {
+                    "I could not look."
+                };
+                Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": said }] }))
+            }),
+        )
+        .with_state(asked);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_answered_from_what_the_box_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Asked = Default::default();
+    let addr = model(asked.clone()).await;
+    let env = [("SPRITE_MODEL_URL", format!("http://{addr}"))];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+
+    // No key: nothing is asked, and the answer says what is missing.
+    let (status, said) = phone.send("POST", "/v1/ask", Some(json!({ "question": "How many notes do I have?" }))).await;
+    assert_eq!(status, 400);
+    assert!(said.to_string().contains("no model key"), "{said}");
+    assert!(asked.lock().unwrap().is_empty());
+
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    let answer: Answer = phone.post("/v1/ask", json!({ "question": "How many notes do I have?" })).await;
+    assert_eq!(answer.answer, "You have no notes yet.");
+
+    // The model was offered reading tools only, and got the tool's answer.
+    let bodies = asked.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    let names: Vec<&str> = bodies[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["schema", "search", "get", "sources"]);
+    assert_eq!(bodies[1]["messages"][2]["content"][0]["tool_use_id"], "use_1");
+
+    // The question and what the tool gave are in the log, word for word.
+    let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
+    let tools: Vec<&str> = log.iter().map(|e| e.tool.as_str()).collect();
+    assert!(tools.contains(&"ask") && tools.contains(&"ask:schema"), "{tools:?}");
+    let entry = log.iter().find(|e| e.tool == "ask").unwrap();
+    let sent: AccessSent = phone.get(&format!("/v1/access_log/{}", entry.id)).await;
+    assert!(sent.sent.ends_with("How many notes do I have?"), "{}", sent.sent);
+
+    // An empty question is refused.
+    assert_eq!(phone.send("POST", "/v1/ask", Some(json!({ "question": " " }))).await.0, 400);
+}

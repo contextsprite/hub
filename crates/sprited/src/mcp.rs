@@ -239,10 +239,16 @@ struct Caller {
     person_id: String,
     info: AgentInfo,
     store: Arc<Store>,
+    /// The person's own model on their own box: it may read everything,
+    /// and change nothing.
+    own: bool,
 }
 
 impl Caller {
     fn granted(&self, kind: &str, write: bool) -> bool {
+        if self.own {
+            return !write;
+        }
         self.info
             .grants
             .iter()
@@ -791,6 +797,7 @@ impl SpriteMcp {
             person_id: agent.person_id,
             info,
             store,
+            own: false,
         })
     }
 }
@@ -859,6 +866,7 @@ impl ServerHandler for SpriteMcp {
             person_id: agent.person_id.clone(),
             info,
             store,
+            own: false,
         };
         if !built_in {
             // A tool from one of the person's plugins: the connector answers.
@@ -918,4 +926,130 @@ impl ServerHandler for SpriteMcp {
             Err(text) => fail(&text),
         }
     }
+}
+
+/// The tools the person's own model may use to answer them: reading only.
+const ASK_TOOLS: [&str; 4] = ["schema", "search", "get", "sources"];
+/// The most turns one question may take, and the most of one tool's
+/// answer that goes to the model, in characters.
+const ASK_TURNS: usize = 8;
+const ASK_MOST: usize = 20_000;
+
+/// Answer a question the person asks their box, by voice or in the app:
+/// the model on the box reads what it needs with the tools an assistant
+/// has, reading only, and answers in a sentence or two. The question and
+/// every tool's answer that goes to the model is kept in the access log.
+pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &str) -> Result<String, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("ask something".into());
+    }
+    if !crate::model::has(&store) {
+        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+    }
+    let model = hub.model_name(&store);
+    let caller = Caller {
+        plugins: hub.connectors.list(),
+        person_id: person_id.to_string(),
+        info: AgentInfo {
+            agent_id: "model".into(),
+            name: model.clone(),
+            grants: Vec::new(),
+            created_at: 0,
+            revoked: false,
+        },
+        store: store.clone(),
+        own: true,
+    };
+    let mut offered: Vec<Value> = tools()
+        .into_iter()
+        .filter(|t| ASK_TOOLS.contains(&t.name.as_ref()))
+        .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": Value::Object((*t.input_schema).clone()) }))
+        .collect();
+    let plugin_tools = caller.plugin_tools();
+    for (name, plugin, action, _) in &plugin_tools {
+        let schema = if action.input.is_object() {
+            action.input.clone()
+        } else {
+            json!({ "type": "object" })
+        };
+        offered.push(json!({ "name": name, "description": format!("{} From the person's {} source.", action.about, plugin.name), "input_schema": schema }));
+    }
+    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+    let local = iso((crate::now() as i64 + offset * 60).max(0) as u64);
+    let system = format!(
+        "You answer a question from the person this Sprite box belongs to, out of their own data on it. \
+         Look things up with the tools before answering; call `schema` first if you do not know what is here. \
+         The answer is spoken aloud: one to three plain sentences, no lists, no markup, no links. \
+         If the box does not hold the answer, say so in a sentence. You can read, not change anything. \
+         Their local time now is {} (written as if UTC).",
+        local.trim_end_matches('Z')
+    );
+    let _ = store.log_access(
+        "model",
+        &model,
+        "ask",
+        &question.chars().take(120).collect::<String>(),
+        true,
+        &format!("{system}\n\n{question}"),
+    );
+    let mut messages = vec![json!({ "role": "user", "content": question })];
+    let sprite = SpriteMcp { hub: hub.clone() };
+    let caller = Arc::new(caller);
+    for _ in 0..ASK_TURNS {
+        let body = json!({
+            "max_tokens": 4000,
+            "system": system,
+            "messages": messages,
+            "tools": offered,
+            "output_config": { "effort": "low" },
+        });
+        let answer = hub.model_turn(&store, body).await?;
+        let blocks = answer["content"].as_array().cloned().unwrap_or_default();
+        match answer["stop_reason"].as_str() {
+            Some("refusal") => return Err("the model declined to answer this".into()),
+            Some("tool_use") => {}
+            _ => {
+                let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+                let text = text.join(" ").trim().to_string();
+                hub.bump();
+                return if text.is_empty() { Err("the model gave no answer".into()) } else { Ok(text) };
+            }
+        }
+        let mut results = Vec::new();
+        for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+            let name = block["name"].as_str().unwrap_or("").to_string();
+            let args = block["input"].as_object().cloned().unwrap_or_default();
+            let result: ToolResult = if let Some((_, plugin, action, source)) = plugin_tools.iter().find(|(tool, ..)| *tool == name) {
+                hub.source_act(&store, plugin, source, &action.name, &Value::Object(args.clone()).to_string())
+                    .await
+                    .map(Value::String)
+            } else if ASK_TOOLS.contains(&name.as_str()) {
+                let (sprite, caller, tool, call_args) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
+                tokio::task::spawn_blocking(move || match tool.as_str() {
+                    "schema" => sprite.schema(&caller),
+                    "search" => sprite.search(&caller, &call_args),
+                    "get" => sprite.get(&caller, &call_args),
+                    _ => sprite.sources(&caller),
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            } else {
+                Err(format!("there is no tool `{name}`"))
+            };
+            let ok = result.is_ok();
+            let sent = match result {
+                Ok(Value::String(text)) => text,
+                Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_default(),
+                Err(text) => text,
+            };
+            let sent: String = sent.chars().take(ASK_MOST).collect();
+            let _ = store.log_access("model", &model, &format!("ask:{name}"), &detail(&name, &args), ok, &sent);
+            results.push(json!({ "type": "tool_result", "tool_use_id": block["id"], "content": sent, "is_error": !ok }));
+        }
+        messages.push(json!({ "role": "assistant", "content": blocks }));
+        messages.push(json!({ "role": "user", "content": results }));
+    }
+    hub.bump();
+    Err("that took too many steps to answer; ask something narrower".into())
 }

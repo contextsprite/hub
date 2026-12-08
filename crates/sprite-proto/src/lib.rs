@@ -926,6 +926,18 @@ pub struct Zone {
     pub utc_offset_min: i32,
 }
 
+/// A question the person asks their box, and its answer in a sentence
+/// or two. It needs a model key on the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub question: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub answer: String,
+}
+
 /// A kind of record the person's workflows keep, such as `bill`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordKind {
