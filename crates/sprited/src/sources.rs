@@ -123,10 +123,16 @@ fn settings_of(info: &ConnectorInfo, row: &SourceRow) -> HashMap<String, String>
 /// What a source may do: the manifest's hosts with this person's settings
 /// filled in, and the types it writes.
 fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, room: Room, plain: bool) -> Grants {
-    let hosts = info
+    // A host written `home:name:port` is a thing in the person's home.
+    let mut home = Vec::new();
+    let hosts: Vec<String> = info
         .hosts
         .iter()
         .map(|template| {
+            let (at_home, template) = match template.strip_prefix("home:") {
+                Some(rest) => (true, rest.to_string()),
+                None => (false, template.clone()),
+            };
             let mut host = template.clone();
             for (name, value) in settings {
                 host = host.replace(&format!("{{{name}}}"), value.trim());
@@ -143,12 +149,17 @@ fn grants_of(info: &ConnectorInfo, settings: &HashMap<String, String>, room: Roo
                     host = host.replace(&format!("{{{name}_origin}}"), &origin);
                 }
             }
+            if at_home {
+                home.push(host.clone());
+            }
             host
         })
         .filter(|h| !h.contains('{') && !h.starts_with(':'))
         .collect();
+    home.retain(|h| hosts.contains(h));
     Grants {
         hosts,
+        home,
         writes: info.writes.clone(),
         memory: (room.memory_mb as usize) << 20,
         download: (room.download_mb as usize) << 20,

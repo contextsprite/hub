@@ -86,6 +86,7 @@ async fn main() {
             memory: 32 << 20,
             download: 0,
             plain: true,
+            home: Vec::new(),
         };
         let (runtime, connector) = (runtime.clone(), connector.clone());
         tokio::spawn(async move { runtime.run(&connector, grants, Arc::new(backend), Arc::new(Ledger::default())).await });

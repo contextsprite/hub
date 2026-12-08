@@ -44,6 +44,10 @@ pub struct Grants {
     pub download: usize,
     /// For tests against a local stand-in: connect without TLS.
     pub plain: bool,
+    /// Those of `hosts` that are things in the person's own home, such as
+    /// a home hub: reached without TLS too, and only at an address on a
+    /// home network.
+    pub home: Vec<String>,
 }
 
 /// The box's side of a connector: where its items, state and log lines go.
@@ -288,6 +292,34 @@ pub fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether an address is on a home or office network: not this machine,
+/// and not out on the internet.
+pub fn is_home(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_private(),
+            None => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        },
+    }
+}
+
+/// That a thing at home is where it should be: every address its name
+/// has is on a home network.
+async fn home_address(host: &str, port: u16) -> Result<(), String> {
+    let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| format!("nothing called {host} was found on your network"))?
+        .collect();
+    if found.is_empty() {
+        return Err(format!("nothing called {host} was found on your network"));
+    }
+    if !found.iter().all(|a| is_home(a.ip())) {
+        return Err(format!("{host} is not on your home network; this plugin reaches it only there"));
+    }
+    Ok(())
+}
+
 /// Where a website is, if every address it has is a public one.
 async fn public_address(host: &str) -> Result<std::net::SocketAddr, String> {
     let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 443))
@@ -338,10 +370,18 @@ impl<T> http::HostWithStore<T> for SpriteHost {
             return Ok(Err("that is not a web address".into()));
         };
         let secure = url.scheme() == "https";
-        if !secure && !(grants.plain && url.scheme() == "http") {
+        let name = format!("{}:{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(443));
+        let at_home = grants.home.iter().any(|h| h.eq_ignore_ascii_case(&name));
+        if !secure && !((grants.plain || at_home) && url.scheme() == "http") {
             return Ok(Err("connectors make https requests only".into()));
         }
-        let name = format!("{}:{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(443));
+        // Something at home is at a home network's address, wherever its name leads.
+        if at_home
+            && !grants.plain
+            && let Err(said) = home_address(url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(80)).await
+        {
+            return Ok(Err(said));
+        }
         let named = grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(&name));
         // A plugin granted the web at large reaches public https sites
         // only: never this machine, or the network it is on.

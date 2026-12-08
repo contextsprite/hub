@@ -54,6 +54,7 @@ fn grants(server: &MailServer) -> Grants {
         memory: 48 << 20,
         download: 0,
         plain: true,
+        home: Vec::new(),
     }
 }
 
