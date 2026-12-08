@@ -1,0 +1,26 @@
+{
+  "name": "Morning report",
+  "start": { "every": { "freq": "daily", "at": "06:30" } },
+  "connections": {
+    "today": { "items": "event", "where": { "field": "all_day", "op": "ne", "value": true }, "from": "today", "until": "tomorrow" },
+    "all_day": { "items": "event", "where": { "field": "all_day", "op": "eq", "value": true }, "from": "today", "until": "tomorrow" },
+    "week": { "items": "event", "from": "tomorrow", "until": "today + 7d", "limit": 15 },
+    "mail": { "items": "email", "where": { "field": "unread", "op": "eq", "value": true }, "from": "now - 24h", "limit": 8 },
+    "weather": { "tool": "weather.forecast", "args": { "place": "{town}", "days": 1 } }
+  },
+  "templates": {
+    "page": "{weather.days.0.conditions}, {weather.days.0.low_c}° to {weather.days.0.high_c}°, {weather.days.0.rain_chance_pct}% chance of rain.\n\nToday\n{#all_day}- {title} (all day)\n{/all_day}{#today}- {time} {title}\n{/today}{^today}Nothing at a set time.\n{/today}\nThis week\n{#week}- {day}, {time} {title}\n{/week}{^week}Nothing yet.\n{/week}\nUnread mail since yesterday\n{#mail}- {from.0.name}: {title}\n{/mail}{^mail}None.\n{/mail}"
+  },
+  "initial": "REPORT",
+  "states": {
+    "REPORT": {
+      "entry": [
+        { "set": { "town": "Amsterdam" } },
+        { "read": ["today", "all_day", "week", "mail", "weather"] },
+        { "show": "Today", "headline": "{today.count} planned, {mail.count} unread", "template": "page", "until": "20h" },
+        { "tell": "Good morning", "text": "{today.count} planned today, {mail.count} unread mail. {weather.days.0.conditions}, up to {weather.days.0.high_c}°." }
+      ],
+      "final": true
+    }
+  }
+}

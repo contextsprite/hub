@@ -175,6 +175,8 @@ async fn a_meeting_with_a_place_shows_when_to_leave_and_tells_in_time() {
     ];
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    // The times below are said in UTC.
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
 
     // The person's sources: where they are, their calendar, routes, traffic.
     let location: SourceInfo = phone.post("/v1/sources", json!({ "connector": "location", "name": "", "settings": {} })).await;

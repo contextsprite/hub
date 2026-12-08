@@ -486,7 +486,8 @@ impl<'a> Engine<'a> {
                                 let by = by.as_str();
                                 let base = run.vars.get(from).and_then(|v| parse_moment(&show(v), &self.moment())).unwrap_or(self.moment());
                                 let (sign, span) = by.strip_prefix('-').map_or((1, by), |s| (-1, s));
-                                let shifted = add(base, span, sign).map_err(|e| anyhow!(e))?;
+                                // In the person's own zone, wherever the moment came from.
+                                let shifted = add(base, span, sign).map_err(|e| anyhow!(e))?.with_timezone(&self.zone);
                                 // For texts: "Leave at {leave.time}".
                                 run.vars.insert(format!("{name}.time"), shifted.format("%H:%M").to_string().into());
                                 run.vars.insert(format!("{name}.day"), shifted.format("%A %-d %B").to_string().into());
