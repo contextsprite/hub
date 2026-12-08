@@ -199,6 +199,20 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     );
     let found = agent.call("search", json!({ "query": "Waterworks" })).await;
     assert!(found.to_string().contains("Waterworks: 41.5 EUR"), "{found}");
+    // It may write a workflow that starts on a bill: the person's workflows bring bills in.
+    let proposed = agent
+        .call(
+            "workflow_propose",
+            json!({ "workflow": {
+                "name": "Say a bill came",
+                "events": { "bill": { "item": "bill" } },
+                "start": { "on": ["bill"] },
+                "initial": "SAY",
+                "states": { "SAY": { "entry": [{ "tell": "A bill came" }], "final": true } },
+            } }),
+        )
+        .await;
+    assert!(proposed["id"].as_str().is_some_and(|id| id.starts_with("wf_")), "{proposed}");
 
     // Paid: the record says so and the card is empty.
     let run = reminding.id.clone();
@@ -216,7 +230,8 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     .await;
     assert_eq!(cards[0].text.trim(), "Nothing to pay.");
     // Answered, so the reminder is done with: it no longer sits before the person.
-    assert!(phone.get::<Vec<Notice>>("/v1/notices").await.is_empty());
+    let left: Vec<Notice> = phone.get("/v1/notices").await;
+    assert!(left.iter().all(|n| n.run.is_empty()), "{left:?}");
 
     // Taking the key away switches off what needs it, and only that.
     assert_eq!(phone.send("DELETE", "/v1/model", None).await.0, 200);

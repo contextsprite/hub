@@ -606,6 +606,15 @@ impl SpriteMcp {
         Self::may_see(caller, def)?;
         let w = self.hub.workflow_read(&caller.store, def).map_err(|e| e.to_string())?;
         let sources = caller.store.sources().map_err(|e| e.to_string())?;
+        // Records are brought in by the person's own workflows, not by a source.
+        let kept: Vec<String> = caller
+            .store
+            .workflows()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter_map(|info| serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()).ok())
+            .flat_map(|w| w.records())
+            .collect();
         for kind in w.start.on.iter().filter_map(|n| w.events.get(n)).filter_map(|e| e.item.as_deref()) {
             let connected = self
                 .hub
@@ -613,7 +622,7 @@ impl SpriteMcp {
                 .list()
                 .iter()
                 .any(|p| p.writes.iter().any(|k| k == kind) && sources.iter().any(|s| s.connector == p.id));
-            if !connected {
+            if !connected && !kept.iter().any(|k| k == kind) {
                 return Err(format!("no source of this person brings in `{kind}`, so nothing would ever start this"));
             }
         }
