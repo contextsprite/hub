@@ -484,7 +484,9 @@ impl Hub {
     /// typing it into a phone. The file is taken once a person has
     /// unlocked (the only one, or the one whose id it names as `person`),
     /// and is removed whatever comes of it, since it holds a secret. What
-    /// came of it is printed, without the settings.
+    /// came of it is printed, without the settings. A file that holds
+    /// `model_key` instead gives that person's box its model key, tried
+    /// first as the app's would be.
     async fn imports(self: &Arc<Self>) {
         let Ok(files) = std::fs::read_dir(self.dir.join("import")) else { return };
         let open = self.open_people();
@@ -500,6 +502,17 @@ impl Hub {
             // Nobody to give it to yet: it waits.
             let Some((person_id, store)) = person else { continue };
             let _ = std::fs::remove_file(&file);
+            if let Some(key) = asked["model_key"].as_str() {
+                let set = sprite_proto::ModelSet {
+                    key: Some(key.to_string()),
+                    model: asked["model"].as_str().map(str::to_string),
+                };
+                match self.model_set(store, &set).await {
+                    Ok(()) => println!("sprited: import/{name}: the model key is kept"),
+                    Err(said) => println!("sprited: import/{name}: the model key is not kept: {said}"),
+                }
+                continue;
+            }
             let outcome = async {
                 let new: NewSource = serde_json::from_value(asked.clone()).map_err(|e| format!("it is not a source: {e}"))?;
                 if self.connectors.info(&new.connector).is_none() {

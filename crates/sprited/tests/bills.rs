@@ -216,3 +216,23 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     let on = |name: &str| all.iter().find(|w| w.name == name).unwrap().enabled;
     assert!(!on("Bills from mail") && on("Bill reminders"));
 }
+
+/// Whoever runs the box can hand it the model key as a file, which is
+/// tried, kept and removed; a wrong one is removed and not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_key_can_be_handed_over_as_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = model(Default::default(), String::new()).await;
+    let env = [("SPRITE_MODEL_URL", format!("http://{model}"))];
+    let data = dir.path().join("data");
+    let sprite = BoxProc::start_with(SPRITED, &data, &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    std::fs::create_dir_all(data.join("import")).unwrap();
+    for (key, kept) in [("a-wrong-key", false), ("a-good-key", true)] {
+        let file = data.join("import/model.json");
+        std::fs::write(&file, json!({ "model_key": key }).to_string()).unwrap();
+        until("the file to be taken", async || file.exists(), |there| !there).await;
+        let info = until("the key to be tried", async || phone.get::<ModelInfo>("/v1/model").await, |i| i.set == kept).await;
+        assert_eq!(info.set, kept);
+    }
+}
