@@ -37,6 +37,31 @@ podman logs sprite              # claim code, box key, link and QR code
 `deploy/compose.yaml` and `deploy/sprite.container` (Podman Quadlet) are the
 two supported ways to keep it running.
 
+## Things at home, firewalls and VPNs
+
+A plugin for something in the home, such as Home Assistant, reaches only
+the one address the person gives, and only if that address is on a home
+network (192.168.x, 10.x, 172.16-31.x, or a unique local IPv6 one). An
+address in the range a VPN such as Tailscale gives its devices
+(100.64.0.0/10) is taken too, but only when the box is seen to be on a
+VPN: it would speak from such an address itself, or the name server it
+was handed is the VPN's own (Tailscale's MagicDNS). Some internet
+providers use the same range, which is why it is not taken blindly.
+
+If the thing runs on the same machine as the box and that machine has a
+firewall, the box's container counts as an incoming caller and is turned
+away unless a rule lets it in. The sign is a plugin saying the thing
+could not be reached while the machine itself reaches it. With `ufw` and
+Docker's default network, for Home Assistant on port 8123:
+
+```sh
+sudo ufw allow in on docker0 to any port 8123 proto tcp
+```
+
+This opens the port to containers on that machine only. Under Podman or
+a network of your own, name that network's interface in place of
+`docker0`.
+
 ## How it holds together (slice 1)
 
 - **Keys.** The box writes no key to disk. Each person has their own

@@ -213,7 +213,7 @@ async fn a_thing_at_home_must_be_on_a_home_network() {
             )
             .await;
         assert_eq!(status, 400, "{said}");
-        assert!(said.to_string().contains("not on your home network"), "{said}");
+        assert!(said.to_string().contains("not on your home network or your VPN"), "{said}");
     }
     assert!(phone.get::<Vec<SourceInfo>>("/v1/sources").await.is_empty());
 }

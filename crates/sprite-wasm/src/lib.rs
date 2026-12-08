@@ -304,8 +304,44 @@ pub fn is_home(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether an address is in the range a VPN such as Tailscale gives its
+/// devices (100.64.0.0/10). Some internet providers use the same range
+/// for their customers, so such an address counts as the person's own
+/// only when the box is seen to be on a VPN: see `on_vpn`.
+pub fn is_vpn(ip: std::net::IpAddr) -> bool {
+    let shared = |v4: std::net::Ipv4Addr| v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]);
+    match ip {
+        std::net::IpAddr::V4(v4) => shared(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(shared),
+    }
+}
+
+/// Whether a resolver file names a VPN's own name server (Tailscale's),
+/// which only a machine on that VPN is given.
+pub fn names_vpn(resolv: &str) -> bool {
+    resolv.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("nameserver") && matches!(words.next(), Some("100.100.100.100" | "fd7a:115c:a1e0::53"))
+    })
+}
+
+/// Whether the box is on a VPN that could lead to this address. Either
+/// the box would itself speak to it from a VPN address, or, when it runs
+/// in a container and sees only the container's network, the name
+/// server it was handed is the VPN's own.
+fn on_vpn(to: std::net::IpAddr) -> bool {
+    let from_vpn = std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .and_then(|socket| {
+            // Nothing is sent: this only asks which of the box's addresses would be used.
+            socket.connect((to, 9))?;
+            socket.local_addr()
+        })
+        .is_ok_and(|from| is_vpn(from.ip()));
+    from_vpn || std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|text| names_vpn(&text))
+}
+
 /// That a thing at home is where it should be: every address its name
-/// has is on a home network.
+/// has is on a home network, or on the VPN the box is on.
 async fn home_address(host: &str, port: u16) -> Result<(), String> {
     let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
@@ -314,8 +350,17 @@ async fn home_address(host: &str, port: u16) -> Result<(), String> {
     if found.is_empty() {
         return Err(format!("nothing called {host} was found on your network"));
     }
-    if !found.iter().all(|a| is_home(a.ip())) {
-        return Err(format!("{host} is not on your home network; this plugin reaches it only there"));
+    for address in &found {
+        let ip = address.ip();
+        if is_home(ip) {
+            continue;
+        }
+        if !is_vpn(ip) {
+            return Err(format!("{host} is not on your home network or your VPN; this plugin reaches it only there"));
+        }
+        if !on_vpn(ip) {
+            return Err(format!("{host} has a VPN address, but your box is not on a VPN"));
+        }
     }
     Ok(())
 }
@@ -660,5 +705,31 @@ impl Backend for MemoryBackend {
 
     fn log(&self, _level: Level, text: &str) {
         self.log.lock().unwrap().push(text.to_string());
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::{is_home, is_vpn, names_vpn};
+
+    #[test]
+    fn a_home_network_and_a_vpn_are_told_apart() {
+        let home = |ip: &str| is_home(ip.parse().unwrap());
+        let vpn = |ip: &str| is_vpn(ip.parse().unwrap());
+        // Home and office networks, and a VPN's IPv6 addresses.
+        assert!(home("192.168.1.20") && home("10.0.0.5") && home("172.16.4.1") && home("fd7a:115c:a1e0::1"));
+        // A VPN's own range, such as Tailscale's: not home by itself.
+        assert!(vpn("100.64.0.1") && vpn("100.127.255.254") && !home("100.64.0.1"));
+        // Just outside that range, this machine, and the internet.
+        for ip in ["100.63.255.255", "100.128.0.1", "127.0.0.1", "::1", "192.0.2.1", "2001:db8::1"] {
+            assert!(!home(ip) && !vpn(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_vpn_is_seen_by_its_name_server() {
+        assert!(names_vpn("# made by a VPN\nnameserver 100.100.100.100\nsearch example.ts.net\n"));
+        assert!(names_vpn("nameserver fd7a:115c:a1e0::53\n"));
+        assert!(!names_vpn("nameserver 192.168.1.1\n# nameserver 100.100.100.100\n"));
     }
 }
