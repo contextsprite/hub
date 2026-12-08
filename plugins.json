@@ -36,6 +36,15 @@
     "json_sha256": "5fc2309e49aa61c151ed37f1c97210bfa101d6631021ae09589e50a1a89f3ab4"
   },
   {
+    "id": "parcel-dhl-nl",
+    "name": "DHL parcels",
+    "about": "Where a DHL parcel in the Netherlands is and when it will come, by its tracking code. No account needed.",
+    "repo": "contextsprite/plugin-parcel-dhl-nl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "6455865aa9b2e057b5b7e1046152a195c479ffa93c66ae996956d658febdf5c5",
+    "json_sha256": "489818101d384bf376f6b4e30190885b7cb8a36ee2cb2cae16ba624f0921a9b4"
+  },
+  {
     "id": "rain-nl",
     "name": "Rain in the Netherlands",
     "about": "Rain in the next two hours at a place in the Netherlands or Belgium, from Buienradar. No account needed.",
