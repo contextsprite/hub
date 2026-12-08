@@ -112,6 +112,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
             "send_email",
             "workflows",
             "workflow_propose",
+            "use_tool",
             "request_status"
         ]
     );
@@ -274,7 +275,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     let agent = Agent::connect(addr, &info.cert_pem, &created.token).await;
     assert_eq!(
         agent.client.list_all_tools().await.unwrap().len(),
-        11,
+        12,
         "the tool list stays the same while locked"
     );
     assert_eq!(agent.refused("get", json!({ "id": note_id })).await, sprited::mcp::LOCKED);

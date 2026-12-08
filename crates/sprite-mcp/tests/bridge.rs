@@ -61,6 +61,7 @@ async fn an_agent_reaches_the_box_through_the_bridge() {
             "send_email",
             "workflows",
             "workflow_propose",
+            "use_tool",
             "request_status"
         ]
     );

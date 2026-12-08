@@ -13,8 +13,8 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerConfig, Tool,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
@@ -82,6 +82,11 @@ fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
     };
     Tool::new(name, description, Arc::new(schema))
 }
+
+/// The one tool that reaches any plugin tool by name. An assistant keeps
+/// the tool list it was given when the person connected the box, often
+/// for good; this one is always in it.
+const USE_TOOL: &str = "use_tool";
 
 fn tools() -> Vec<Tool> {
     let types = json!({ "type": "string", "enum": OWN_TYPES });
@@ -217,6 +222,19 @@ fn tools() -> Vec<Tool> {
                     "replaces": { "type": "string", "description": "The id of a workflow this one should take the place of, from `workflows`." }
                 },
                 "required": ["workflow"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            USE_TOOL,
+            "Use a tool that one of the person's sources gives, by its name. `schema` lists them under tools_from_sources, each with what it takes. This is for a tool listed there that is not among your own tools: your list was made when the person connected Sprite and may be older than their sources. It does exactly what the tool itself does, with the same permissions, and a tool that changes something still waits for the person's yes where the tool says so.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "The tool's name as `schema` gives it, such as weather_forecast." },
+                    "args": { "type": "object", "description": "What the tool takes, as `schema` shows under `takes`." }
+                },
+                "required": ["tool"],
                 "additionalProperties": false
             }),
         ),
@@ -390,9 +408,15 @@ impl SpriteMcp {
         let tools: Vec<Value> = caller
             .plugin_tools()
             .iter()
-            .map(|(name, plugin, action, _)| json!({ "tool": name, "from": plugin.name, "does": action.about }))
+            .map(|(name, plugin, action, _)| json!({ "tool": name, "from": plugin.name, "does": format!("{}{}", action.about, waits(action)), "takes": action.input }))
             .collect();
-        Ok(json!({ "types": types, "tools_from_sources": tools, "note": note }))
+        let mut out = json!({ "types": types, "tools_from_sources": tools, "note": note });
+        if !tools.is_empty() {
+            out["tools_note"] = json!(
+                "If a tool listed here is not among your tools, your list is older than the person's sources: call it through `use_tool` with its name and args. The person can bring your list up to date by refreshing the Sprite connector in your settings."
+            );
+        }
+        Ok(out)
     }
 
     fn search(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
@@ -821,7 +845,8 @@ impl ServerHandler for SpriteMcp {
                 "Sprite is this person's own data box. Call `schema` first to see which types exist here. \
                  Read with `search` and `get`; create with `save`; change with `update`, sending small edits \
                  and the version you read. Never resend a whole note. Connected sources, such as mail, show up \
-                 in `schema` and `sources` when the person shares them with you. Anything that acts for the \
+                 in `schema` and `sources` when the person shares them with you. `schema` also lists the tools \
+                 their sources give; one listed there that is not among your tools is called through `use_tool`. Anything that acts for the \
                  person outside the box, such as `send_email`, waits for their approval in the Sprite app. \
                  When the person wants something to happen by itself later, write it as a workflow with \
                  `workflow_propose`; it runs on the box once they switch it on.",
@@ -851,7 +876,9 @@ impl ServerHandler for SpriteMcp {
                 ));
             }
         }
-        Ok(ListToolsResult::with_all_items(all))
+        // The list is this agent's own and changes when the person connects
+        // a source or changes what the agent may use: good for a minute.
+        Ok(ListToolsResult::with_all_items(all).with_ttl_ms(60_000).with_cache_scope(CacheScope::Private))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
@@ -861,11 +888,24 @@ impl ServerHandler for SpriteMcp {
             .and_then(|parts| parts.extensions.get::<AgentRef>())
             .cloned()
             .ok_or_else(|| ErrorData::invalid_request("no agent token on this call", None))?;
-        let name = request.name.to_string();
-        let args = request.arguments.unwrap_or_default();
-        let built_in = tools().iter().any(|t| t.name == name);
-
+        let mut name = request.name.to_string();
+        let mut args = request.arguments.unwrap_or_default();
         let fail = |text: &str| Ok(CallToolResult::error(vec![ContentBlock::text(text.to_string())]).into());
+        // A plugin tool asked for by name: from here on it is that tool.
+        let by_name = name == USE_TOOL;
+        if by_name {
+            name = args.get("tool").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            args = match args.get("args") {
+                Some(Value::Object(inner)) => inner.clone(),
+                Some(Value::Null) | None => Map::new(),
+                Some(_) => return fail("`args` must be an object: what the tool takes, as `schema` shows"),
+            };
+            if tools().iter().any(|t| t.name == name) {
+                return fail(&format!("{name} is one of your own tools: call it directly"));
+            }
+        }
+        let built_in = !by_name && tools().iter().any(|t| t.name == name);
+
         let Some(store) = self.hub.store(&agent.person_id) else {
             return fail(LOCKED);
         };
@@ -882,7 +922,15 @@ impl ServerHandler for SpriteMcp {
         };
         if !built_in {
             // A tool from one of the person's plugins: the connector answers.
-            let Some((_, plugin, action, source)) = caller.plugin_tools().into_iter().find(|(tool, ..)| *tool == name) else {
+            let mine = caller.plugin_tools();
+            let Some((_, plugin, action, source)) = mine.iter().find(|(tool, ..)| *tool == name).cloned() else {
+                if by_name {
+                    let names: Vec<&str> = mine.iter().map(|(tool, ..)| tool.as_str()).collect();
+                    return fail(&format!(
+                        "there is no tool called {name:?} that you may use. Those you may: {}",
+                        if names.is_empty() { "none".to_string() } else { names.join(", ") }
+                    ));
+                }
                 return Err(ErrorData::invalid_params(format!("unknown tool {name}"), None));
             };
             let input = Value::Object(args.clone()).to_string();

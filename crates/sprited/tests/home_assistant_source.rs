@@ -130,6 +130,27 @@ async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     let warm = agent.call("home-assistant_status", json!({ "kind": "climate" })).await;
     assert_eq!(warm["things"][0]["current_temperature"], 19.5);
 
+    // An assistant whose list of tools is older than this source still
+    // reaches it: by name, with the same answer and the same limits.
+    let about = agent.call("schema", json!({})).await;
+    assert_eq!(about["tools_from_sources"][0]["tool"], "home-assistant_status", "{about}");
+    assert!(about["tools_from_sources"][0]["takes"]["properties"]["area"].is_object(), "{about}");
+    assert!(about["tools_note"].as_str().unwrap().contains("use_tool"), "{about}");
+    let by_name = agent
+        .call("use_tool", json!({ "tool": "home-assistant_status", "args": { "kind": "climate" } }))
+        .await;
+    assert_eq!(by_name, warm);
+    // Not what it may not use, and not the box's own tools.
+    let no = agent
+        .refused(
+            "use_tool",
+            json!({ "tool": "home-assistant_control", "args": { "entity": "light.kitchen", "action": "on" } }),
+        )
+        .await;
+    assert!(no.contains("no tool called") && no.contains("home-assistant_status"), "{no}");
+    assert!(agent.refused("use_tool", json!({ "tool": "search" })).await.contains("directly"));
+    assert!(called.lock().unwrap().is_empty());
+
     // Sharing it to read is not letting it do things: so far the tool
     // does not exist for this assistant. Now it may.
     let may_act = json!({ "grants": [{ "type": "plugin:home-assistant", "access": "write" }] });
@@ -139,6 +160,16 @@ async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     let lit = agent.call("home-assistant_control", json!({ "entity": "light.kitchen", "action": "on" })).await;
     assert_eq!((lit["done"].as_bool(), lit["state"].as_str()), (Some(true), Some("on")), "{lit}");
     assert_eq!(*called.lock().unwrap(), [r#"light.turn_on {"entity_id":"light.kitchen"}"#]);
+    // By name too, once it may.
+    let lit = agent
+        .call(
+            "use_tool",
+            json!({ "tool": "home-assistant_control", "args": { "entity": "light.kitchen", "action": "off" } }),
+        )
+        .await;
+    assert_eq!(lit["done"], true, "{lit}");
+    assert_eq!(called.lock().unwrap().len(), 2);
+    called.lock().unwrap().pop();
     // What makes no sense is refused, and nobody is asked.
     assert!(
         agent
