@@ -78,7 +78,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/records", get(records))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
-        .route("/v1/notices/{seq}", get(notice))
+        .route("/v1/notices/{seq}", get(notice).delete(notice_done))
         .route("/v1/access_log", get(access_log))
         .route("/v1/access_log/{id}", get(access_sent))
         .route("/v1/connect", get(connect_state).post(connect_open))
@@ -667,6 +667,7 @@ async fn records(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers:
             }
         }
     }
+    kinds.iter_mut().for_each(|k| k.kept_by.sort());
     kinds.sort_by(|a, b| a.kind.cmp(&b.kind));
     Ok(Json(kinds))
 }
@@ -721,11 +722,18 @@ async fn notices(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method:
 /// One notice by number: what a phone asks for when a push names it.
 async fn notice(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Notice> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    let all = store_for(&hub, &device)?.notices(500)?;
+    let all = store_for(&hub, &device)?.notices_all(500)?;
     all.into_iter()
-        .find(|n| n.seq == seq)
-        .map(Json)
+        .find(|(n, _)| n.seq == seq)
+        .map(|(n, _)| Json(n))
         .ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such notice"))
+}
+
+/// The person is done with a notice: it leaves their dashboard.
+async fn notice_done(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    store_for(&hub, &device)?.notice_done(seq)?;
+    Ok(Json(serde_json::json!({})))
 }
 
 #[derive(Deserialize)]

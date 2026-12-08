@@ -179,6 +179,10 @@ impl Store {
         if conn.prepare("SELECT map FROM notices LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE notices ADD COLUMN map TEXT NOT NULL DEFAULT '';")?;
         }
+        // Stores made before a notice could be done with.
+        if conn.prepare("SELECT done FROM notices LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE notices ADD COLUMN done INTEGER NOT NULL DEFAULT 0;")?;
+        }
         if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
         }
@@ -1091,25 +1095,66 @@ impl Store {
         Ok(seq)
     }
 
-    /// The latest notices, newest first.
+    /// The person is done with a notice: it leaves their dashboard.
+    pub fn notice_done(&self, seq: u64) -> Result<bool> {
+        let n = self.db().execute("UPDATE notices SET done = 1 WHERE seq = ?1 AND done = 0", [seq as i64])?;
+        if n > 0 {
+            self.changed("notice", &seq.to_string(), "update");
+        }
+        Ok(n > 0)
+    }
+
+    /// The person answered a run, or it ended: what it said before is
+    /// done with, all of it or only what asked for an answer. `keep`
+    /// are the notices it has only just sent.
+    pub fn notices_done_for(&self, run: &str, only_asking: bool, keep: &[u64]) -> Result<()> {
+        let seqs: Vec<i64> = {
+            let db = self.db();
+            let mut stmt = db.prepare("SELECT seq FROM notices WHERE run = ?1 AND done = 0 AND (?2 = 0 OR choices != '')")?;
+            let rows = stmt.query_map(rusqlite::params![run, only_asking as i64], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for seq in seqs.into_iter().filter(|s| !keep.contains(&(*s as u64))) {
+            self.notice_done(seq as u64)?;
+        }
+        Ok(())
+    }
+
+    /// What the person still has before them: notices they are not done
+    /// with, of the last day, newest first.
     pub fn notices(&self, limit: usize) -> Result<Vec<Notice>> {
+        Ok(self
+            .notices_all(500)?
+            .into_iter()
+            .filter(|(n, done)| !done && n.at + 86_400 > crate::now())
+            .map(|(n, _)| n)
+            .take(limit)
+            .collect())
+    }
+
+    /// The latest notices, newest first, each with whether the person is
+    /// done with it.
+    pub fn notices_all(&self, limit: usize) -> Result<Vec<(Notice, bool)>> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT seq, at, title, text, by, run,
-                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END, map
+                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END, map, done
              FROM notices ORDER BY seq DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
-            Ok(Notice {
-                seq: r.get::<_, i64>(0)? as u64,
-                at: r.get::<_, i64>(1)? as u64,
-                title: r.get(2)?,
-                text: r.get(3)?,
-                by: r.get(4)?,
-                run: r.get(5)?,
-                choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
-                map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
-            })
+            Ok((
+                Notice {
+                    seq: r.get::<_, i64>(0)? as u64,
+                    at: r.get::<_, i64>(1)? as u64,
+                    title: r.get(2)?,
+                    text: r.get(3)?,
+                    by: r.get(4)?,
+                    run: r.get(5)?,
+                    choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
+                    map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
+                },
+                r.get::<_, i64>(8)? != 0,
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

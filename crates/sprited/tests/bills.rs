@@ -182,7 +182,7 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     let kinds: Vec<RecordKind> = phone.get("/v1/records").await;
     assert_eq!(kinds.len(), 1);
     assert_eq!((kinds[0].kind.as_str(), kinds[0].count), ("bill", 1));
-    assert_eq!(kinds[0].kept_by, ["Bills from mail", "Bill reminders"]);
+    assert_eq!(kinds[0].kept_by, ["Bill reminders", "Bills from mail"]);
 
     // An assistant the bills are shared with finds it.
     let box_info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
@@ -215,6 +215,8 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     )
     .await;
     assert_eq!(cards[0].text.trim(), "Nothing to pay.");
+    // Answered, so the reminder is done with: it no longer sits before the person.
+    assert!(phone.get::<Vec<Notice>>("/v1/notices").await.is_empty());
 
     // Taking the key away switches off what needs it, and only that.
     assert_eq!(phone.send("DELETE", "/v1/model", None).await.0, 200);

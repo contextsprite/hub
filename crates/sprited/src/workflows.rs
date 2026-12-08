@@ -296,6 +296,10 @@ impl<'a> Engine<'a> {
 
     fn save(&mut self, run: &WfRun, data: &Data) -> Result<()> {
         self.changed = true;
+        // A run that has ended can no longer be answered.
+        if run.ended_at > 0 {
+            self.store.notices_done_for(&run.id, true, &[])?;
+        }
         self.store.run_save(run, &serde_json::to_string(data)?)
     }
 
@@ -1549,6 +1553,8 @@ impl Hub {
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.called(&w, &mut run, &mut data, result);
         engine.save(&run, &data)?;
+        // Answered: what the run said before is done with.
+        store.notices_done_for(&run.id, false, &engine.notices)?;
         let mut news = self.news.lock().unwrap();
         news.extend(engine.notices.iter().map(|seq| (person_id.to_string(), *seq)));
         drop(news);

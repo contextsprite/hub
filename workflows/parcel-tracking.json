@@ -43,12 +43,19 @@
     }
   },
   "templates": {
-    "list": "{#coming}- {title} ({carrier}) {window}\n{/coming}{^coming}Nothing on the way.\n{/coming}"
+    "list": "{#coming}- {title} ({carrier}): {status} {window}\n{/coming}{^coming}Nothing on the way.\n{/coming}"
   },
   "initial": "NEW",
   "states": {
     "NEW": {
       "entry": [
+        {
+          "set": {
+            "told": "",
+            "seen": "",
+            "pickup": "no"
+          }
+        },
         {
           "read": [
             "coming"
@@ -60,6 +67,13 @@
           "template": "list"
         }
       ],
+      "always": [
+        {
+          "target": "BACK"
+        }
+      ]
+    },
+    "BACK": {
       "always": [
         {
           "if": {
@@ -120,68 +134,57 @@
         },
         {
           "if": {
-            "field": "live.window.day",
-            "op": "exists"
+            "all": [
+              {
+                "field": "live.window.from",
+                "op": "exists"
+              },
+              {
+                "field": "live.window.from",
+                "op": "ne",
+                "value": "{told}"
+              }
+            ]
           },
-          "do": [
-            {
-              "set": {
-                "when": {
-                  "from": "live.window.from",
-                  "add": "0m"
-                }
-              }
-            },
-            {
-              "record": "parcel",
-              "key": "{key}",
-              "title": "{what}",
-              "at": "{live.window.from}",
-              "fields": {
-                "status": "{live.status}",
-                "window": "{when.day}, {live.window.from_time} to {live.window.to_time}"
-              }
-            },
-            {
-              "tell": "{what} comes {when.day}",
-              "text": "Between {live.window.from_time} and {live.window.to_time}, with {carrier}."
-            },
-            {
-              "read": [
-                "coming"
-              ]
-            },
-            {
-              "show": "Parcels",
-              "headline": "{coming.count} on the way",
-              "template": "list"
-            }
-          ],
-          "target": "DHL_KNOWN"
-        }
-      ],
-      "stale": {
-        "after": "21d",
-        "target": "GONE"
-      }
-    },
-    "DHL_KNOWN": {
-      "poll": {
-        "tool": "parcel-dhl-nl.track",
-        "args": {
-          "code": "{code}"
+          "target": "WINDOW"
         },
-        "every": "30m",
-        "save": "live"
-      },
-      "checks": [
         {
           "if": {
-            "field": "live.delivered",
-            "op": "eq",
-            "value": true
+            "all": [
+              {
+                "field": "live.at_pickup_point",
+                "op": "eq",
+                "value": true
+              },
+              {
+                "field": "pickup",
+                "op": "ne",
+                "value": "yes"
+              }
+            ]
           },
-          "target": "DELIVERED"
+          "target": "PICKUP"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "field": "live.status",
+                "op": "exists"
+              },
+              {
+                "field": "live.status",
+                "op": "ne",
+                "value": ""
+              },
+              {
+                "field": "live.status",
+                "op": "ne",
+                "value": "{seen}"
+              }
+            ]
+          },
+          "target": "CHANGED"
         }
       ],
       "stale": {
@@ -209,44 +212,57 @@
         },
         {
           "if": {
-            "field": "live.window.day",
-            "op": "exists"
+            "all": [
+              {
+                "field": "live.window.from",
+                "op": "exists"
+              },
+              {
+                "field": "live.window.from",
+                "op": "ne",
+                "value": "{told}"
+              }
+            ]
           },
-          "do": [
-            {
-              "set": {
-                "when": {
-                  "from": "live.window.from",
-                  "add": "0m"
-                }
+          "target": "WINDOW"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "field": "live.at_pickup_point",
+                "op": "eq",
+                "value": true
+              },
+              {
+                "field": "pickup",
+                "op": "ne",
+                "value": "yes"
               }
-            },
-            {
-              "record": "parcel",
-              "key": "{key}",
-              "title": "{what}",
-              "at": "{live.window.from}",
-              "fields": {
-                "status": "{live.status}",
-                "window": "{when.day}, {live.window.from_time} to {live.window.to_time}"
+            ]
+          },
+          "target": "PICKUP"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "field": "live.status",
+                "op": "exists"
+              },
+              {
+                "field": "live.status",
+                "op": "ne",
+                "value": ""
+              },
+              {
+                "field": "live.status",
+                "op": "ne",
+                "value": "{seen}"
               }
-            },
-            {
-              "tell": "{what} comes {when.day}",
-              "text": "Between {live.window.from_time} and {live.window.to_time}, with {carrier}."
-            },
-            {
-              "read": [
-                "coming"
-              ]
-            },
-            {
-              "show": "Parcels",
-              "headline": "{coming.count} on the way",
-              "template": "list"
-            }
-          ],
-          "target": "POSTNL_KNOWN"
+            ]
+          },
+          "target": "CHANGED"
         }
       ],
       "stale": {
@@ -254,29 +270,118 @@
         "target": "GONE"
       }
     },
-    "POSTNL_KNOWN": {
-      "poll": {
-        "tool": "parcel-postnl.track",
-        "args": {
-          "code": "{code}"
-        },
-        "every": "30m",
-        "save": "live"
-      },
-      "checks": [
+    "WINDOW": {
+      "entry": [
         {
-          "if": {
-            "field": "live.delivered",
-            "op": "eq",
-            "value": true
-          },
-          "target": "DELIVERED"
+          "set": {
+            "told": "{live.window.from}",
+            "seen": "{live.status}",
+            "when": {
+              "from": "live.window.from",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "title": "{what}",
+          "at": "{live.window.from}",
+          "fields": {
+            "status": "{live.status}",
+            "window": "{when.day}, {live.window.from_time} to {live.window.to_time}"
+          }
+        },
+        {
+          "tell": "{what} comes {when.day}",
+          "text": "Between {live.window.from_time} and {live.window.to_time}, with {carrier}."
+        },
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
         }
       ],
-      "stale": {
-        "after": "21d",
-        "target": "GONE"
-      }
+      "always": [
+        {
+          "target": "BACK"
+        }
+      ]
+    },
+    "PICKUP": {
+      "entry": [
+        {
+          "set": {
+            "pickup": "yes",
+            "seen": "{live.status}"
+          }
+        },
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "title": "{what}",
+          "fields": {
+            "status": "{live.status}",
+            "window": "at a pickup point"
+          }
+        },
+        {
+          "tell": "To collect: {what}",
+          "text": "{carrier} says: {live.status}."
+        },
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
+        }
+      ],
+      "always": [
+        {
+          "target": "BACK"
+        }
+      ]
+    },
+    "CHANGED": {
+      "entry": [
+        {
+          "set": {
+            "seen": "{live.status}"
+          }
+        },
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "title": "{what}",
+          "fields": {
+            "status": "{live.status}"
+          }
+        },
+        {
+          "read": [
+            "coming"
+          ]
+        },
+        {
+          "show": "Parcels",
+          "headline": "{coming.count} on the way",
+          "template": "list"
+        }
+      ],
+      "always": [
+        {
+          "target": "BACK"
+        }
+      ]
     },
     "BY_MAIL": {
       "stale": {

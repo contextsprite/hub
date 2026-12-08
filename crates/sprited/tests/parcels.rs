@@ -143,4 +143,9 @@ async fn a_parcel_in_the_mail_is_followed_to_the_door() {
     let tracking: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", tracking.id)).await;
     assert_eq!(tracking.recent.len(), 1, "one parcel, one run, however often its record changed");
     assert_eq!(tracking.recent[0].outcome, "done");
+
+    // The person is done with a notice: it leaves the list, the other stays.
+    assert_eq!(phone.send("DELETE", &format!("/v1/notices/{}", told.seq), None).await.0, 200);
+    let left: Vec<Notice> = phone.get("/v1/notices").await;
+    assert!(left.iter().all(|n| n.seq != told.seq) && left.len() == notices.len() - 1, "{left:?}");
 }
