@@ -501,7 +501,6 @@ impl Hub {
             };
             // Nobody to give it to yet: it waits.
             let Some((person_id, store)) = person else { continue };
-            let _ = std::fs::remove_file(&file);
             if let Some(key) = asked["model_key"].as_str() {
                 let set = sprite_proto::ModelSet {
                     key: Some(key.to_string()),
@@ -511,6 +510,7 @@ impl Hub {
                     Ok(()) => println!("sprited: import/{name}: the model key is kept"),
                     Err(said) => println!("sprited: import/{name}: the model key is not kept: {said}"),
                 }
+                let _ = std::fs::remove_file(&file);
                 continue;
             }
             let outcome = async {
@@ -521,6 +521,9 @@ impl Hub {
                 self.source_connect(store, person_id, &new).await
             }
             .await;
+            // Gone only once it is dealt with: whoever waits for the file
+            // to go then sees what came of it.
+            let _ = std::fs::remove_file(&file);
             match outcome {
                 Ok(source) => println!("sprited: import/{name}: connected {} ({})", source.name, source.connector),
                 Err(said) => println!("sprited: import/{name}: not connected: {said}"),
