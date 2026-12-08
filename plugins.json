@@ -27,6 +27,15 @@
     "json_sha256": "c9a6e58f8c14db8027df6ecfedca02f1241d62312e91e398cc2c8335e5b0d086"
   },
   {
+    "id": "home-assistant",
+    "name": "Home Assistant",
+    "about": "Your home through your own Home Assistant: what is on, open, running or how warm, by room, and switching things. Risky things such as unlocking wait for your yes.",
+    "repo": "contextsprite/plugin-home-assistant",
+    "tag": "v0.1.0",
+    "wasm_sha256": "429153dd0068ada3f8b1b38af1ef647dc44da87d34b31e4a15decd46b8c08bc2",
+    "json_sha256": "a286d97130c5a252cd092d201a9cdf0a382fd690201bb2fe4600ac827311b752"
+  },
+  {
     "id": "location",
     "name": "Location",
     "about": "Where you are and the places you name, such as home or the gym. Your phone sends its position to your box.",
