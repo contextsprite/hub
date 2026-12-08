@@ -234,14 +234,28 @@ async fn a_source_is_taken_from_a_file_in_the_data_folder() {
     std::fs::create_dir_all(&import).unwrap();
     let with =
         |key: &str| json!({ "connector": "train-ns", "settings": { "key": key, "host": addr.to_string(), "base_url": format!("http://{addr}") } }).to_string();
-    std::fs::write(import.join("wrong.json"), with("wrong-key")).unwrap();
-    std::fs::write(import.join("ns.json"), with("good-key")).unwrap();
     std::fs::write(import.join("notes.txt"), "left alone").unwrap();
 
+    // A wrong key: the file goes, and nothing stays connected.
+    std::fs::write(import.join("wrong.json"), with("wrong-key")).unwrap();
+    let mut sources: Vec<SourceInfo> = Vec::new();
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sources = phone.get("/v1/sources").await;
+        if sources.is_empty() && !import.join("wrong.json").exists() {
+            break;
+        }
+    }
+    assert!(sources.is_empty() && !import.join("wrong.json").exists(), "{sources:?}");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
+    assert!(sources.is_empty(), "{sources:?}");
+
+    std::fs::write(import.join("ns.json"), with("good-key")).unwrap();
     let mut sources: Vec<SourceInfo> = Vec::new();
     for _ in 0..300 {
         sources = phone.get("/v1/sources").await;
-        if !sources.is_empty() && !import.join("wrong.json").exists() {
+        if !sources.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
