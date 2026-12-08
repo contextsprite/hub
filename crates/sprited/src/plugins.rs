@@ -78,6 +78,7 @@ impl Hub {
             .map(|c| PluginOffer {
                 available: entries.iter().find(|e| e.id == c.id).map(|e| e.version().to_string()).unwrap_or_default(),
                 removable: self.connectors.installed(&c.id),
+                uses: c.uses,
                 id: c.id,
                 name: c.name,
                 about: c.about,
@@ -93,7 +94,17 @@ impl Hub {
                     installed: String::new(),
                     available: entry.version().to_string(),
                     removable: false,
+                    uses: entry.uses.clone(),
                 });
+            }
+        }
+        // By name, as the person knows them.
+        let names: Vec<(String, String)> = plugins.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        for plugin in &mut plugins {
+            for used in &mut plugin.uses {
+                if let Some((_, name)) = names.iter().find(|(id, _)| id == used) {
+                    *used = name.clone();
+                }
             }
         }
         plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

@@ -633,6 +633,10 @@ pub struct PluginOffer {
     pub available: String,
     /// False for a plugin that came with the box's image.
     pub removable: bool,
+    /// The other plugins it uses, by name: they are installed and set up
+    /// with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
 }
 
 /// What `GET /v1/plugins` answers.

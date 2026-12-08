@@ -87,6 +87,8 @@ async fn a_plugin_uses_another_and_says_so() {
     // The app is told what it uses, to show it.
     let all: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert_eq!(all.iter().find(|c| c.id == "parcel-postnl").unwrap().uses, ["browser"]);
+    let offers: PluginList = phone.get("/v1/plugins").await;
+    assert_eq!(offers.plugins.iter().find(|p| p.id == "parcel-postnl").unwrap().uses, ["Browser"]);
     // What it needs filled in is asked for, in its own words.
     let (status, said) = phone
         .send("POST", "/v1/sources", Some(json!({ "connector": "parcel-postnl", "settings": {} })))
