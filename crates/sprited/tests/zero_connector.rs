@@ -119,7 +119,11 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
 
     let schema = agent.call("schema", json!({})).await;
     let types: Vec<&str> = schema["types"].as_array().unwrap().iter().map(|t| t["type"].as_str().unwrap()).collect();
-    assert_eq!(types, ["note", "task", "list_item"], "only types this person has; no mail, money or health");
+    assert_eq!(
+        types,
+        ["note", "task", "list_item", "reminder"],
+        "only types this person has; no mail, money or health"
+    );
     assert_eq!(schema["types"][0]["count"], 1);
 
     let found = agent.call("search", json!({ "query": "plumb" })).await;

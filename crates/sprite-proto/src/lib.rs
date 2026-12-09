@@ -225,7 +225,7 @@ pub struct Locked {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteSummary {
     pub id: String,
-    /// `note`, `task` or `list_item`.
+    /// `note`, `task`, `list_item` or `reminder`.
     pub kind: String,
     pub title: String,
     /// Seconds since 1970, UTC.
@@ -752,6 +752,9 @@ pub struct ConnectorInfo {
     pub uses: Vec<String>,
     #[serde(default)]
     pub actions: Vec<ActionInfo>,
+    /// What it adds to the person's daily report once it is connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<ReportSection>,
 }
 
 /// One item a phone sends into a source it feeds, or reads back from it.
@@ -1103,6 +1106,61 @@ pub struct CardMap {
     pub marks: Vec<CardMark>,
 }
 
+/// One line of a card's section: "09:30", "Dentist", "Main street", "€40".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardRow {
+    /// What stands in front, such as a time or a day.
+    #[serde(default)]
+    pub lead: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    /// What stands at the end, such as an amount.
+    #[serde(default)]
+    pub figure: String,
+}
+
+/// A part of a card with a heading and its lines, such as "This week".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardSection {
+    pub title: String,
+    #[serde(default)]
+    pub rows: Vec<CardRow>,
+    /// What to say when there are no lines.
+    #[serde(default)]
+    pub empty: String,
+    /// The source that brought it; empty for the workflow's own.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// A section a plugin brings to a report: a heading, the items it lists
+/// and how one item reads as a line. `{field}` is a field of the item.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportSection {
+    pub title: String,
+    /// The kind of item it lists, one the plugin writes.
+    pub items: String,
+    /// What must hold for an item, as a workflow's connection writes it.
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub lead: String,
+    pub row: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub figure: String,
+    #[serde(default)]
+    pub empty: String,
+}
+
 /// What a workflow shows on the person's dashboard. A workflow has one.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Card {
@@ -1128,6 +1186,10 @@ pub struct Card {
     pub choices: Vec<String>,
     #[serde(default)]
     pub map: Option<CardMap>,
+    /// Its parts, for a card that is a page, such as the morning report.
+    /// `text` then says the same in plain lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<CardSection>,
 }
 
 #[cfg(test)]

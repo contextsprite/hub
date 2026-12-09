@@ -12,7 +12,7 @@ use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, W
 use crate::now;
 
 /// Types a person can always write themselves, with no source connected.
-pub const OWN_TYPES: [&str; 3] = ["note", "task", "list_item"];
+pub const OWN_TYPES: [&str; 4] = ["note", "task", "list_item", "reminder"];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -266,6 +266,15 @@ impl Store {
             out.push(summary);
         }
         Ok((out, last_seq(&db)?))
+    }
+
+    /// What the person keeps of one kind, not archived, newest first:
+    /// id, title, text and its fields as JSON.
+    pub fn notes_of(&self, kind: &str) -> Result<Vec<(String, String, String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, title, body, fields FROM notes WHERE kind = ?1 AND archived = 0 ORDER BY updated_at DESC, id LIMIT 500")?;
+        let rows = stmt.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn note(&self, id: &str) -> Result<Option<NoteView>> {

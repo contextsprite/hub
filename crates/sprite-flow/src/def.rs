@@ -32,8 +32,36 @@ pub struct Workflow {
     /// read, and `{^list}…{/list}` shows when it read none.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub templates: IndexMap<String, String>,
+    /// Parts of a card that is a page, by name: a heading and one line
+    /// for each thing a connection read. `show` lists the ones it wants.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub sections: IndexMap<String, Section>,
     pub initial: String,
     pub states: IndexMap<String, State>,
+}
+
+/// A part of a card: a heading, and a line for each thing in a list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub title: String,
+    /// The list it has a line for each of: a connection's name, or a
+    /// list in a tool's answer such as `weather.days`.
+    pub from: String,
+    /// What stands in front of a line, such as "{time}".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The line itself, such as "{title}".
+    pub row: String,
+    /// A smaller line under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// What stands at the end, such as "€{amount}".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure: Option<String>,
+    /// What to say when the list is empty. Without it the part is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<String>,
 }
 
 /// Something a workflow reads. Exactly one of `items` and `tool`.
@@ -253,6 +281,13 @@ pub struct Action {
     /// Take this workflow's card off the dashboard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide: bool,
+    /// With `show`: the card is a page made of these sections, in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<String>>,
+    /// With `show` and `sections`: after them, the sections that the
+    /// person's connected sources bring, such as a bank's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_sources: bool,
     /// Keep a record of this kind on the box, such as `bill`. Records
     /// are items: connections read them, and a new one can start a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,6 +470,11 @@ pub trait Catalog {
     fn tool(&self, name: &str) -> Option<bool>;
     /// Whether a workflow on the box keeps records of this kind.
     fn records(&self, _kind: &str) -> bool {
+        false
+    }
+    /// Whether it is a kind the person writes themselves, such as a
+    /// reminder. A connection can read those; they start nothing.
+    fn own(&self, _kind: &str) -> bool {
         false
     }
 }
@@ -631,7 +671,7 @@ impl Workflow {
             }
             match (&c.items, &c.tool) {
                 (Some(kind), None) => {
-                    if !self.known(kind, catalog) {
+                    if !self.known(kind, catalog) && !catalog.own(kind) {
                         out.push(format!(
                             "{at}: no source on this box brings in \"{kind}\", and no workflow keeps it as a record"
                         ));
@@ -662,6 +702,21 @@ impl Workflow {
                     }
                 }
                 _ => out.push(format!("{at}: a connection reads either items or a tool")),
+            }
+        }
+        for (name, s) in &self.sections {
+            let at = format!("section {name}");
+            if !word(name) {
+                out.push(format!("{at}: a section's name is a word"));
+            }
+            if s.title.trim().is_empty() || s.row.trim().is_empty() {
+                out.push(format!("{at}: a section has a title and a row"));
+            }
+            let list = s.from.split('.').next().unwrap_or_default();
+            if !self.connections.contains_key(list) {
+                out.push(format!(
+                    "{at}: from names a connection, or a list in what one read; there is no connection \"{list}\""
+                ));
             }
         }
         for (name, text) in &self.templates {
@@ -1035,6 +1090,17 @@ impl Workflow {
         }
         if a.show.is_none() && a.tell.is_none() && a.map.is_some() {
             out.push(format!("{at}: a map goes with show or tell"));
+        }
+        if (a.sections.is_some() || a.with_sources) && a.show.is_none() {
+            out.push(format!("{at}: sections go with show"));
+        }
+        if a.with_sources && a.sections.is_none() {
+            out.push(format!("{at}: with_sources adds to sections; list them, or give an empty list"));
+        }
+        for name in a.sections.iter().flatten() {
+            if !self.sections.contains_key(name) {
+                out.push(format!("{at}: there is no section \"{name}\""));
+            }
         }
         for name in a.read.iter().flatten() {
             if !self.connections.contains_key(name) {

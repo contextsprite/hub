@@ -39,6 +39,13 @@ fn connectors(dir: &std::path::Path) -> String {
                 .unwrap()
                 .push(json!({ "name": name, "label": name, "default": "" }));
         }
+        if id == "mail" {
+            // A plugin brings its own part to the report, as a bank would.
+            manifest["sections"] = json!([
+                { "title": "Latest post", "items": "email", "from": "now - 24h", "limit": 1, "lead": "{time}", "row": "{title}", "figure": "{from.0.name}" },
+                { "title": "Post from the tax office", "items": "email", "where": { "field": "title", "op": "contains", "value": "tax" }, "row": "{title}" }
+            ]);
+        }
         std::fs::write(dir.join(format!("{id}.json")), manifest.to_string()).unwrap();
     }
     dir.to_str().unwrap().to_string()
@@ -163,6 +170,40 @@ async fn the_day_is_laid_out_on_a_card_and_told_in_a_line() {
     )
     .await;
 
+    // Reminders an assistant wrote down for the person: one for no day in
+    // particular, one that was due yesterday, one for next week, one done.
+    let created: AgentCreated = phone
+        .post(
+            "/v1/agents",
+            NewAgent {
+                name: "claude".into(),
+                grants: vec![],
+            },
+        )
+        .await;
+    let info: Info = phone.get("/v1/info").await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let day = |days: i64| (now + chrono::Duration::days(days)).format("%Y-%m-%d").to_string();
+    agent.call("save", json!({ "type": "reminder", "title": "Renew the transit card" })).await;
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Call the plumber", "fields": { "due_at": day(-1) } }),
+        )
+        .await;
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Book the holiday", "fields": { "due_at": day(6) } }),
+        )
+        .await;
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Water the plants", "fields": { "status": "done" } }),
+        )
+        .await;
+
     // As shipped it runs each morning; here, at once.
     let mut workflow: Value = serde_json::from_str(WORKFLOW).unwrap();
     assert_eq!(workflow["start"]["every"]["at"], "06:30");
@@ -172,17 +213,64 @@ async fn the_day_is_laid_out_on_a_card_and_told_in_a_line() {
     let cards = until("the card", async || phone.get::<Vec<Card>>("/v1/cards").await, |c| !c.is_empty()).await;
     let card = &cards[0];
     assert_eq!(card.name, "Today");
-    assert_eq!(card.headline, "2 planned, 2 unread");
-    let day = (now + chrono::Duration::days(2)).format("%a %-d");
-    let want = format!(
-        "overcast, 1.5° to 6.0°, 70% chance of rain.\n\nToday\n- Bins out (all day)\n- 09:00 Standup\n- 14:00 Dentist\n\nThis week\n- {day} 18:00 Dinner with Samira\n\nUnread mail since yesterday\n- The library: Your books are due\n- Samira Haddad: The boiler is fixed\n"
+    assert_eq!(card.headline, "overcast, 1.5° to 6.0°, 70% chance of rain");
+    let short = |days: i64| (now + chrono::Duration::days(days)).format("%a %-d").to_string();
+    let row = |lead: &str, title: &str, detail: &str| CardRow {
+        lead: lead.into(),
+        title: title.into(),
+        detail: detail.into(),
+        figure: String::new(),
+    };
+    let part = |title: &str, rows: Vec<CardRow>, empty: &str| CardSection {
+        title: title.into(),
+        rows,
+        empty: empty.into(),
+        source: String::new(),
+    };
+    let want = vec![
+        part(
+            "Reminders",
+            vec![row(&short(-1), "Call the plumber", ""), row("", "Renew the transit card", "")],
+            "",
+        ),
+        part("All day", vec![row("", "Bins out", "")], ""),
+        part(
+            "Today",
+            vec![row("09:00", "Standup", ""), row("14:00", "Dentist", "")],
+            "Nothing at a set time.",
+        ),
+        part("This week", vec![row(&format!("{} 18:00", short(2)), "Dinner with Samira", "")], "Nothing yet."),
+        part(
+            "Unread mail since yesterday",
+            vec![row("", "Your books are due", "The library"), row("", "The boiler is fixed", "Samira Haddad")],
+            "None.",
+        ),
+    ];
+    let steps = phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", made.id)).await.recent[0].steps.clone();
+    assert_eq!(card.sections[..5], want, "{steps:?}");
+    // After the workflow's own parts, what a connected source brings; one with nothing to say is left out.
+    assert_eq!(card.sections.len(), 6);
+    let brought = &card.sections[5];
+    assert_eq!((brought.title.as_str(), brought.source.is_empty()), ("Latest post", false));
+    assert_eq!(brought.rows.len(), 1);
+    assert_eq!(
+        (brought.rows[0].title.as_str(), brought.rows[0].figure.as_str()),
+        ("Your books are due", "The library")
     );
-    assert_eq!(card.text, want);
+    // The same in plain lines, for a phone that cannot draw the parts yet.
+    assert!(
+        card.text.starts_with(&format!(
+            "Reminders\n- {} Call the plumber\n- Renew the transit card\n\nAll day\n- Bins out\n\nToday\n- 09:00 Standup",
+            short(-1)
+        )),
+        "{}",
+        card.text
+    );
     assert!(card.until > now.timestamp() as u64 + 19 * 3600);
 
     let notices: Vec<Notice> = phone.get("/v1/notices").await;
     assert_eq!(notices[0].title, "Good morning");
-    assert_eq!(notices[0].text, "2 planned today, 2 unread mail. overcast, up to 6.0°.");
+    assert_eq!(notices[0].text, "2 planned today, 2 to remember, 2 unread mail. overcast, up to 6.0°.");
     let info: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", made.id)).await;
     assert_eq!(info.recent[0].outcome, "done", "{:?}", info.recent[0].steps);
 

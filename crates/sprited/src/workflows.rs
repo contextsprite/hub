@@ -158,6 +158,9 @@ impl Catalog for BoxCatalog<'_> {
         // happens, another waits for the person in the app.
         tool_of(self.0, name).map(|(_, action)| action.approval == "always")
     }
+    fn own(&self, kind: &str) -> bool {
+        crate::store::OWN_TYPES.contains(&kind)
+    }
     fn records(&self, kind: &str) -> bool {
         let kept = |info: WorkflowInfo| parse(&info.def).is_ok_and(|w| w.records().iter().any(|k| k == kind));
         self.1.workflows().unwrap_or_default().into_iter().any(kept)
@@ -174,6 +177,26 @@ fn zone(store: &Store) -> FixedOffset {
 
 fn moment(secs: u64, zone: &FixedOffset) -> Moment {
     zone.timestamp_opt(secs as i64, 0).single().unwrap_or_default()
+}
+
+/// A page's sections in plain lines, for where they cannot be drawn.
+fn plain(sections: &[sprite_proto::CardSection]) -> String {
+    let mut out = String::new();
+    for s in sections {
+        out.push_str(&format!("{}\n", s.title));
+        for r in &s.rows {
+            let parts: Vec<&str> = [r.lead.as_str(), r.title.as_str(), r.figure.as_str()]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect();
+            out.push_str(&format!("- {}\n", parts.join(" ")));
+        }
+        if s.rows.is_empty() {
+            out.push_str(&format!("{}\n", s.empty));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
 }
 
 /// An item as conditions see it: `title`, `text`, `kind`, `at` and its fields.
@@ -249,6 +272,8 @@ struct Engine<'a> {
     calls: Vec<Call>,
     /// Whether the person gave the box a model to ask.
     model: bool,
+    /// The report sections that the person's connected sources bring.
+    brought: Vec<(String, sprite_proto::ReportSection)>,
 }
 
 impl<'a> Engine<'a> {
@@ -263,7 +288,22 @@ impl<'a> Engine<'a> {
             defs: HashMap::new(),
             calls: Vec::new(),
             model: crate::model::has(store),
+            brought: Vec::new(),
         }
+    }
+
+    /// With the sections of the sources this person has connected and on.
+    fn with_sources(mut self, hub: &Hub) -> Self {
+        let sources = self.store.sources().unwrap_or_default();
+        for plugin in hub.connectors.list() {
+            if plugin.sections.is_empty() {
+                continue;
+            }
+            if let Some(source) = sources.iter().find(|s| s.connector == plugin.id && !s.paused) {
+                self.brought.extend(plugin.sections.iter().map(|s| (source.name.clone(), s.clone())));
+            }
+        }
+        self
     }
 
     fn moment(&self) -> Moment {
@@ -535,14 +575,44 @@ impl<'a> Engine<'a> {
         let old = format!("{name}.");
         run.vars.retain(|k, _| !k.starts_with(&old));
         let mut found = 0;
-        // Look at more than asked for: `where` drops some.
-        for hit in self.store.items_search("", &[kind], from, until, 200)? {
+        // What the person keeps themselves is dated by its `due_at`. With
+        // only an end given, the ones with no date are read too: a
+        // reminder for no day in particular is for every day.
+        let own = crate::store::OWN_TYPES.contains(&kind.as_str());
+        let mut list: Vec<(String, String, u64, String)> = Vec::new();
+        if own {
+            for (_, title, text, fields) in self.store.notes_of(&kind)? {
+                let mut payload: Fields = serde_json::from_str(&fields).unwrap_or_default();
+                let due = payload.get("due_at").map(show).unwrap_or_default();
+                let at = day_moment(&due, &now)
+                    .or_else(|| parse_moment(&due, &now))
+                    .map_or(0, |m| m.timestamp().max(1) as u64);
+                payload.insert("text".into(), text.into());
+                // One never marked is open, so "status is not done" holds for it.
+                payload.entry("status").or_insert("open".into());
+                let inside = if at == 0 {
+                    c.from.is_none()
+                } else {
+                    at >= from && (until == 0 || at < until)
+                };
+                if inside {
+                    list.push((kind.clone(), title, at, serde_json::to_string(&payload)?));
+                }
+            }
+            // Soonest first, then the ones with no date.
+            list.sort_by_key(|(_, _, at, _)| if *at == 0 { u64::MAX } else { *at });
+        } else {
+            // Look at more than asked for: `where` drops some.
+            for hit in self.store.items_search("", std::slice::from_ref(&kind), from, until, 200)? {
+                if let Some((kind, title, at, _, payload)) = self.store.item(&hit.id)? {
+                    list.push((kind, title, at, payload));
+                }
+            }
+        }
+        for (kind, title, at, payload) in list {
             if found >= limit {
                 break;
             }
-            let Some((kind, title, at, _, payload)) = self.store.item(&hit.id)? else {
-                continue;
-            };
             let mut fields = item_fields(&kind, &title, at, &payload, &self.zone);
             if !c.where_.as_ref().is_none_or(|w| w.holds(&fields, &run.vars, &now)) {
                 continue;
@@ -611,7 +681,13 @@ impl<'a> Engine<'a> {
                     return Ok(format!("Told you: {title}"));
                 }
                 if let Some(name) = &a.show {
-                    let card = self.card(run, a, name, laid.clone());
+                    let mut card = self.card(run, a, name, laid.clone());
+                    if let Some(names) = &a.sections {
+                        card.sections = self.sections(w, run, names, a.with_sources);
+                        if card.text.is_empty() {
+                            card.text = plain(&card.sections);
+                        }
+                    }
                     self.store.card_put(&card)?;
                     if !a.choices.is_empty() {
                         run.choices = a.choices.clone();
@@ -761,7 +837,67 @@ impl<'a> Engine<'a> {
             run: run.id.clone(),
             choices: a.choices.clone(),
             map,
+            sections: Vec::new(),
         }
+    }
+
+    /// The parts of a card that is a page: the workflow's own, in the
+    /// order asked for, then what the person's sources bring.
+    fn sections(&mut self, w: &Workflow, run: &mut WfRun, names: &[String], with_sources: bool) -> Vec<sprite_proto::CardSection> {
+        let line = |t: &str, vars: &Fields| fill(t, vars, "").trim().to_string();
+        let rows = |vars: &Fields, list: &str, lead: &str, row: &str, detail: &str, figure: &str| -> Vec<sprite_proto::CardRow> {
+            let each = |i: usize| format!("{list}.{i}.");
+            let count = (0..).take_while(|i| vars.keys().any(|k| k.starts_with(&each(*i)))).count();
+            (0..count)
+                .map(|i| {
+                    let prefix = each(i);
+                    let mut inner = vars.clone();
+                    for (k, v) in vars.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                        inner.insert(k[prefix.len()..].to_string(), v.clone());
+                    }
+                    sprite_proto::CardRow {
+                        lead: line(lead, &inner),
+                        title: line(row, &inner),
+                        detail: line(detail, &inner),
+                        figure: line(figure, &inner),
+                    }
+                })
+                .filter(|r| !r.title.is_empty())
+                .collect()
+        };
+        let mut out = Vec::new();
+        for s in names.iter().filter_map(|n| w.sections.get(n)) {
+            let or = |t: &Option<String>| t.clone().unwrap_or_default();
+            out.push(sprite_proto::CardSection {
+                title: line(&s.title, &run.vars),
+                rows: rows(&run.vars, &s.from, &or(&s.lead), &s.row, &or(&s.detail), &or(&s.figure)),
+                empty: line(&or(&s.empty), &run.vars),
+                source: String::new(),
+            });
+        }
+        if with_sources {
+            for (i, (source, s)) in self.brought.clone().into_iter().enumerate() {
+                let c = json!({ "items": s.items, "where": s.where_, "from": s.from, "until": s.until, "limit": s.limit });
+                let Ok(c) = serde_json::from_value::<sprite_flow::Connection>(c) else {
+                    continue;
+                };
+                // Read under a name no workflow can give a connection.
+                let name = format!("source-{i}");
+                let mut scratch = run.clone();
+                if let Err(e) = self.read_items(&mut scratch, &name, &c) {
+                    step(run, &format!("Could not read {} from {source}: {e}", s.title));
+                    continue;
+                }
+                out.push(sprite_proto::CardSection {
+                    title: s.title.clone(),
+                    rows: rows(&scratch.vars, &name, &s.lead, &s.row, &s.detail, &s.figure),
+                    empty: s.empty.clone(),
+                    source,
+                });
+            }
+        }
+        out.retain(|s| !s.rows.is_empty() || !s.empty.is_empty());
+        out
     }
 
     /// Enter `target` and every state after it, until one waits or the
@@ -1595,7 +1731,7 @@ impl Hub {
         if run.ended_at > 0 {
             return Ok(());
         }
-        let mut engine = Engine::new(store);
+        let mut engine = Engine::new(store).with_sources(self);
         let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.called(&w, &mut run, &mut data, result);
@@ -1614,7 +1750,7 @@ impl Hub {
         if run.ended_at > 0 {
             bail!("this run has ended");
         }
-        let mut engine = Engine::new(store);
+        let mut engine = Engine::new(store).with_sources(self);
         let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str())?;
@@ -1645,7 +1781,7 @@ pub fn spawn(hub: Arc<Hub>) {
             feed.borrow_and_update();
             let mut wake = now() + 20;
             for (person_id, store) in hub.open_people() {
-                let mut engine = Engine::new(&store);
+                let mut engine = Engine::new(&store).with_sources(&hub);
                 if let Err(e) = engine.pass() {
                     eprintln!("sprited: a pass over workflows failed: {e:#}");
                 }
