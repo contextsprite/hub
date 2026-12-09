@@ -577,6 +577,7 @@ async fn workflows(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
     for info in &mut all {
         if let Ok(w) = serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()) {
             info.needs_model = w.needs_model();
+            info.on_demand = crate::workflows::on_demand(&w);
         }
     }
     Ok(Json(all))

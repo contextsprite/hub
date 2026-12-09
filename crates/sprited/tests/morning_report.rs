@@ -185,4 +185,24 @@ async fn the_day_is_laid_out_on_a_card_and_told_in_a_line() {
     assert_eq!(notices[0].text, "2 planned today, 2 unread mail. overcast, up to 6.0°.");
     let info: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", made.id)).await;
     assert_eq!(info.recent[0].outcome, "done", "{:?}", info.recent[0].steps);
+
+    // As shipped, on its schedule: nothing until morning, unless the person asks for it now.
+    let shipped: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(WORKFLOW).unwrap()).await;
+    assert!(shipped.on_demand && shipped.runs == 0);
+    let one = format!("/v1/workflows/{}", shipped.id);
+    assert_eq!(phone.send("POST", &one, Some(json!({ "run": true }))).await.0, 200);
+    let ran = until(
+        "the run asked for",
+        async || phone.get::<WorkflowInfo>(&one).await,
+        |w| w.runs == 1 && w.active == 0,
+    )
+    .await;
+    assert_eq!(
+        (ran.recent[0].outcome.as_str(), ran.recent[0].started_by.as_str()),
+        ("done", "You asked for it")
+    );
+    assert_eq!(phone.get::<Vec<Notice>>("/v1/notices").await.len(), 2);
+    // Once asked is once run, and the schedule is still to come.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 1);
 }

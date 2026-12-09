@@ -1272,6 +1272,11 @@ impl<'a> Engine<'a> {
                     None => self.store.set_meta(&key("next"), &every.next(&self.moment()).timestamp().to_string())?,
                 }
             }
+            // The person asked for a run now. A schedule stays as it was.
+            if self.store.meta(&key("run"))?.as_deref() == Some("1") {
+                self.store.set_meta(&key("run"), "")?;
+                self.start(info, w, "You asked for it", "", &Fields::new())?;
+            }
             if let Some(at) = w.start.at.as_deref().and_then(|t| parse_moment(t, &self.moment())) {
                 self.soon(at.timestamp() as u64);
                 if at.timestamp() as u64 <= self.now && self.store.meta(&key("at"))?.as_deref() != Some(&info.version.to_string()) {
@@ -1373,6 +1378,7 @@ impl Hub {
             .collect();
         info.graph = serde_json::to_value(sprite_flow::graph(&w, &live))?;
         info.needs_model = w.needs_model();
+        info.on_demand = on_demand(&w);
         // What lately would have started it: the person's check on a
         // workflow someone else wrote, before they switch it on.
         let engine = Engine::new(store);
@@ -1438,9 +1444,20 @@ impl Hub {
         if all.iter().filter(|w| w.waiting).count() >= 10 {
             bail!("too many workflows are waiting for the person already; ask them to look at those first");
         }
-        if !replaces.is_empty() && !all.iter().any(|w| w.id == replaces && !w.waiting) {
+        // An assistant may put right what it wrote before the person has
+        // said yes: the earlier one goes, and this one waits in its place,
+        // for whatever that one was to replace.
+        let mut replaces = replaces.to_string();
+        if let Some(earlier) = all.iter().find(|w| w.id == replaces && w.waiting) {
+            if earlier.written_by != by {
+                bail!("{replaces} is waiting for the person and is not yours to change");
+            }
+            store.workflow_remove(&earlier.id)?;
+            replaces = earlier.replaces.clone();
+        } else if !replaces.is_empty() && !all.iter().any(|w| w.id == replaces) {
             bail!("there is no workflow {replaces} to replace");
         }
+        let replaces = replaces.as_str();
         self.workflow_keep(store, &all)?;
         let id = new_id("wf");
         store.workflow_propose(&id, &serde_json::to_string(&w)?, by, replaces)?;
@@ -1504,6 +1521,20 @@ impl Hub {
                 store.workflow_remove(&before.replaces)?;
             }
             store.workflow_enable(id, enabled)?;
+        }
+        if change.run == Some(true) {
+            let w = parse(&before.def)?;
+            if before.waiting || !(before.enabled || change.enabled == Some(true)) {
+                bail!("switch it on first");
+            }
+            if !on_demand(&w) {
+                bail!("this one starts when something comes in; there is nothing to run it on");
+            }
+            if w.start.every.is_none() && store.runs_active()?.iter().any(|(r, _)| r.workflow_id == id) {
+                bail!("it is still running");
+            }
+            // The next pass starts it, like a start the clock brings.
+            store.set_meta(&format!("wf_run:{id}"), "1")?;
         }
         if change.enabled == Some(false) {
             for (mut run, data) in store.runs_active()?.into_iter().filter(|(r, _)| r.workflow_id == id) {
@@ -1593,6 +1624,13 @@ impl Hub {
         self.bump();
         Ok(run)
     }
+}
+
+/// Whether the person can start a run of this workflow whenever they
+/// like: one that starts by a schedule or when switched on needs
+/// nothing to start on.
+pub fn on_demand(w: &Workflow) -> bool {
+    w.start.every.is_some() || w.start.now
 }
 
 /// Run everyone's workflows for as long as the box is up: whenever

@@ -1017,6 +1017,10 @@ pub struct WorkflowInfo {
     /// Its latest runs, newest first. Only when one workflow is asked for.
     #[serde(default)]
     pub recent: Vec<WfRun>,
+    /// The person can start a run of it whenever they like: it starts by
+    /// the clock or when switched on, not on something a source brings in.
+    #[serde(default)]
+    pub on_demand: bool,
     /// The assistant that wrote it; empty when the person did.
     #[serde(default)]
     pub written_by: String,
@@ -1045,6 +1049,10 @@ pub struct WorkflowChange {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub def: Option<serde_json::Value>,
+    /// Start a run now, as if its time had come. Only for a workflow
+    /// that is on and says `on_demand`.
+    #[serde(default)]
+    pub run: Option<bool>,
 }
 
 /// Something the box tells its person, such as a workflow's message.

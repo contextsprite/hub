@@ -424,6 +424,23 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
         [(true, false, ""), (false, true, id.as_str())]
     );
 
+    // Before the person has said yes, the assistant puts its own change
+    // right: the earlier one goes, the new one waits to replace the same.
+    let again = agent
+        .call("workflow_propose", json!({ "workflow": gym("Gym time"), "replaces": changed["id"] }))
+        .await;
+    assert_eq!(phone.send("GET", &next, None).await.0, 404);
+    let next = format!("/v1/workflows/{}", again["id"].as_str().unwrap());
+    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    assert_eq!(
+        all.iter().map(|w| (w.enabled, w.waiting, w.replaces.as_str())).collect::<Vec<_>>(),
+        [(true, false, ""), (false, true, id.as_str())]
+    );
+    // One that starts on an item cannot be run when asked, and one that waits cannot at all.
+    assert!(!all[0].on_demand);
+    assert_eq!(phone.send("POST", &one, Some(json!({ "run": true }))).await.0, 400);
+    assert_eq!(phone.send("POST", &next, Some(json!({ "run": true }))).await.0, 400);
+
     // Yes to the change: it takes the old one's place.
     let on: WorkflowInfo = phone.post(&next, json!({ "enabled": true })).await;
     assert!(on.enabled && on.replaces.is_empty());
