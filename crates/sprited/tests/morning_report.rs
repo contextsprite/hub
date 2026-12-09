@@ -173,9 +173,9 @@ async fn the_day_is_laid_out_on_a_card_and_told_in_a_line() {
     let card = &cards[0];
     assert_eq!(card.name, "Today");
     assert_eq!(card.headline, "2 planned, 2 unread");
-    let day = (now + chrono::Duration::days(2)).format("%A %-d %B");
+    let day = (now + chrono::Duration::days(2)).format("%a %-d");
     let want = format!(
-        "overcast, 1.5° to 6.0°, 70% chance of rain.\n\nToday\n- Bins out (all day)\n- 09:00 Standup\n- 14:00 Dentist\n\nThis week\n- {day}, 18:00 Dinner with Samira\n\nUnread mail since yesterday\n- The library: Your books are due\n- Samira Haddad: The boiler is fixed\n"
+        "overcast, 1.5° to 6.0°, 70% chance of rain.\n\nToday\n- Bins out (all day)\n- 09:00 Standup\n- 14:00 Dentist\n\nThis week\n- {day} 18:00 Dinner with Samira\n\nUnread mail since yesterday\n- The library: Your books are due\n- Samira Haddad: The boiler is fixed\n"
     );
     assert_eq!(card.text, want);
     assert!(card.until > now.timestamp() as u64 + 19 * 3600);

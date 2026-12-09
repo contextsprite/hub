@@ -551,6 +551,8 @@ impl<'a> Engine<'a> {
                 let when = moment(at, &self.zone);
                 fields.insert("time".into(), when.format("%H:%M").to_string().into());
                 fields.insert("day".into(), when.format("%A %-d %B").to_string().into());
+                // For lists, where the long form is too much: "Fri 11".
+                fields.insert("day_short".into(), when.format("%a %-d").to_string().into());
             }
             for (field, value) in fields {
                 // A long text is cut: this is for lists, not for reading mail.
@@ -640,6 +642,7 @@ impl<'a> Engine<'a> {
                                 // For texts: "Leave at {leave.time}".
                                 run.vars.insert(format!("{name}.time"), shifted.format("%H:%M").to_string().into());
                                 run.vars.insert(format!("{name}.day"), shifted.format("%A %-d %B").to_string().into());
+                                run.vars.insert(format!("{name}.day_short"), shifted.format("%a %-d").to_string().into());
                                 Value::String(iso(&shifted))
                             }
                             _ => match value {
