@@ -182,6 +182,14 @@ fn expire(db: &Connection) -> Result<()> {
 
 fn queue(hub: &Hub, person: &str, store: &Store, s: &BrowserStep) -> Result<()> {
     validate(s)?;
+    // The phone holds every navigation to these websites; the box refuses an
+    // address outside them before it is ever sent.
+    if let BrowserOp::Open { url } = &s.action {
+        let host = allowed_url(url)?.host_str().unwrap_or("").trim_end_matches('.').to_lowercase();
+        if !sites(store)?.contains(&host) {
+            bail!("{host} is not among the websites the person allowed");
+        }
+    }
     let hash = sha256_hex(&serde_json::to_vec(s)?);
     let mut db = store.db();
     let tx = db.transaction()?;
@@ -548,6 +556,9 @@ mod tests {
         assert_eq!(result.code, "restarted");
         assert_eq!(result.execution, BrowserExecution::Unknown);
         assert!(queue(&hub, &person, &store, &command("after_restart", "restart")).is_err());
+        let mut open = command("elsewhere", "elsewhere");
+        open.action = BrowserOp::Open { url: "https://example.org/".into() };
+        assert!(queue(&hub, &person, &store, &open).unwrap_err().to_string().contains("not among"));
         for i in 0..505 {
             if i % 100 == 0 {
                 store.db().execute("UPDATE browser_sessions SET state='ended'", []).unwrap();
