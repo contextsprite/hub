@@ -949,6 +949,9 @@ pub struct Answer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSay {
     pub text: String,
+    /// The thread it is said in; empty: the main conversation.
+    #[serde(default)]
+    pub thread: String,
 }
 
 /// Something that waits for the person's yes because of what was said:
@@ -977,6 +980,95 @@ pub struct ChatMessage {
     pub steps: Vec<String>,
     #[serde(default)]
     pub waits: Vec<ChatWait>,
+    /// The thread it belongs to; empty: the main conversation.
+    #[serde(default)]
+    pub thread: String,
+}
+
+/// A conversation of its own beside the main one: the person opened it,
+/// or the box did to tell them something.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatThread {
+    pub id: String,
+    pub title: String,
+    /// `you` or `sprite`: who opened it.
+    pub by: String,
+    /// When something was last said in it.
+    pub at: u64,
+    /// The start of what was last said.
+    pub last: String,
+    /// The box said something here the person has not read.
+    pub unread: bool,
+}
+
+/// A new thread to open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadNew {
+    #[serde(default)]
+    pub title: String,
+}
+
+/// How the box works by itself: it looks at what came in, from time to
+/// time and when something of the kinds in `wake` arrives, and tells the
+/// person only what matters. Rounds cost model use, so they are counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rounds {
+    pub on: bool,
+    /// A round at least this often, in hours, while awake.
+    pub every_hours: u32,
+    /// No more rounds than this in a day.
+    pub most_a_day: u32,
+    /// Awake from this hour until that one, in the person's own time.
+    pub from_hour: u32,
+    pub to_hour: u32,
+    /// Kinds whose arrival starts a round soon, such as `email`.
+    pub wake: Vec<String>,
+}
+
+impl Default for Rounds {
+    fn default() -> Self {
+        Rounds {
+            on: true,
+            every_hours: 4,
+            most_a_day: 8,
+            from_hour: 7,
+            to_hour: 22,
+            wake: vec!["email".into()],
+        }
+    }
+}
+
+/// The settings with where things stand today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundsInfo {
+    pub rounds: Rounds,
+    /// Rounds in the last 24 hours.
+    pub today: u64,
+    /// When the last one began; 0: never.
+    pub last_at: u64,
+    /// Whether the box has a model key: without one there are no rounds.
+    pub model: bool,
+}
+
+/// One round the box made by itself, for the person to look back on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub id: u64,
+    pub at: u64,
+    /// What started it: `time`, `news` or `asked`.
+    pub why: String,
+    /// What had come in, in a line.
+    pub found: String,
+    /// What the model made of it, in its words.
+    pub said: String,
+    /// The tools it used, in order.
+    pub steps: Vec<String>,
+    /// The thread it told the person in; empty: it told nothing.
+    pub thread: String,
+    /// Empty when it went well; `failed` with why in `said`.
+    pub state: String,
+    /// Model tokens it took, in and out together.
+    pub tokens: u64,
 }
 
 /// The conversation, oldest first.

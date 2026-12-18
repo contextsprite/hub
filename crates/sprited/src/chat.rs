@@ -20,7 +20,10 @@ const RECALLED: usize = 40;
 /// The person says something. It is kept at once and comes back with
 /// the place where the answer will go, unless an answer is already
 /// being worked on: then this is answered after it.
-pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, text: &str) -> Result<Vec<ChatMessage>, String> {
+pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, text: &str) -> Result<Vec<ChatMessage>, String> {
+    if !store.thread_exists(thread) {
+        return Err("that conversation is gone".into());
+    }
     let text = text.trim();
     if text.is_empty() {
         return Err("say something".into());
@@ -31,8 +34,11 @@ pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, text: &str) -> R
     if !crate::model::has(store) {
         return Err("this box has no model key yet. Add one under Settings, Model.".into());
     }
-    let mut out = vec![store.chat_say(text).map_err(|e| e.to_string())?];
-    if let Some(place) = store.chat_begin().map_err(|e| e.to_string())? {
+    let mut out = vec![store.chat_say(thread, text).map_err(|e| e.to_string())?];
+    if !thread.is_empty() {
+        let _ = store.thread_title(thread, text);
+    }
+    if let Some(place) = store.chat_begin(thread).map_err(|e| e.to_string())? {
         out.push(place.clone());
         tokio::spawn(answer(hub.clone(), person_id.to_string(), store.clone(), place));
     }
@@ -43,8 +49,9 @@ pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, text: &str) -> R
 /// Work on answers until the person has said nothing that waits for one.
 async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: ChatMessage) {
     loop {
+        let began = crate::now();
         let said: Vec<(bool, String)> = store
-            .chat(place.seq, RECALLED)
+            .chat(&place.thread, place.seq, RECALLED)
             .unwrap_or_default()
             .into_iter()
             .filter(|m| m.state.is_empty())
@@ -58,21 +65,42 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             }
         };
         let kept = match crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, seen).await {
-            Ok((text, steps)) => store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps)),
+            Ok((text, steps)) => {
+                // An answer that took a while: they may have put the phone away.
+                if crate::now() >= began + SLOW_SECS {
+                    announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
+                }
+                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps))
+            }
             Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[]),
         };
         if let Err(e) = kept {
             eprintln!("sprited: an answer could not be kept ({e})");
         }
         hub.bump();
-        match store.chat_begin() {
+        match store.chat_begin(&place.thread) {
             Ok(Some(next)) => place = next,
             _ => return,
         }
     }
 }
 
-fn names(steps: &[Step]) -> Vec<String> {
+/// An answer that took this long is announced on the person's phones.
+const SLOW_SECS: u64 = 20;
+
+/// Announce something said in a conversation on the person's phones. The
+/// notice it rides on is done with from the start: the words live in the
+/// conversation, not on the dashboard.
+pub fn announce(hub: &Hub, person_id: &str, store: &Store, thread: &str, title: &str, text: &str) {
+    let short: String = text.chars().take(300).collect();
+    if let Ok(seq) = store.notice_add(title, &short, &format!("chat:{thread}")) {
+        let _ = store.notice_done(seq);
+        hub.news.lock().unwrap().push((person_id.to_string(), seq));
+        hub.bump();
+    }
+}
+
+pub(crate) fn names(steps: &[Step]) -> Vec<String> {
     steps.iter().map(|s| s.tool.clone()).collect()
 }
 

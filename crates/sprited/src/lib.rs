@@ -12,6 +12,7 @@ pub mod model;
 pub mod oauth;
 pub mod plugins;
 pub mod push;
+pub mod rounds;
 pub mod sources;
 pub mod store;
 pub mod update;
@@ -188,6 +189,7 @@ pub async fn run(config: Config) -> Result<()> {
     push::spawn(hub.clone());
     sources::spawn(hub.clone());
     workflows::spawn(hub.clone());
+    rounds::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await

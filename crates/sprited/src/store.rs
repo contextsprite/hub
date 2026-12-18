@@ -266,6 +266,20 @@ impl Store {
                    id TEXT NOT NULL, version INTEGER NOT NULL, def TEXT NOT NULL, PRIMARY KEY (id, version));",
             )?;
         }
+        // Stores made before conversations had threads.
+        if conn.prepare("SELECT thread FROM chat LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE chat ADD COLUMN thread TEXT NOT NULL DEFAULT '';")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS chat_thread ON chat(thread, seq);
+             CREATE TABLE IF NOT EXISTS threads (
+               id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
+               by TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS decisions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
+               found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
+               state TEXT NOT NULL, tokens INTEGER NOT NULL);",
+        )?;
         // An answer the box was working on when it stopped will never come.
         conn.execute(
             "UPDATE chat SET state = 'failed', text = 'I was stopped before I could answer. Say it again?' WHERE state = 'thinking'",
@@ -1100,30 +1114,26 @@ impl Store {
             state: r.get(4)?,
             steps: serde_json::from_value(extra["steps"].clone()).unwrap_or_default(),
             waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
+            thread: r.get(6)?,
         })
     }
 
-    /// Keep what the person said.
-    pub fn chat_say(&self, text: &str) -> Result<sprite_proto::ChatMessage> {
-        let seq = {
-            let db = self.db();
-            db.execute(
-                "INSERT INTO chat (at, who, text) VALUES (?1, 'you', ?2)",
-                rusqlite::params![crate::now() as i64, text],
-            )?;
-            db.last_insert_rowid() as u64
-        };
-        self.changed("chat", &seq.to_string(), "create");
-        self.chat_one(seq)
+    /// Keep what the person said, in a thread ("" is the main conversation).
+    pub fn chat_say(&self, thread: &str, text: &str) -> Result<sprite_proto::ChatMessage> {
+        self.chat_put(thread, "you", text, "")
     }
 
     /// Something the box says by itself, not in answer.
-    pub fn chat_tell(&self, text: &str) -> Result<sprite_proto::ChatMessage> {
+    pub fn chat_tell(&self, thread: &str, text: &str) -> Result<sprite_proto::ChatMessage> {
+        self.chat_put(thread, "sprite", text, "")
+    }
+
+    fn chat_put(&self, thread: &str, who: &str, text: &str, state: &str) -> Result<sprite_proto::ChatMessage> {
         let seq = {
             let db = self.db();
             db.execute(
-                "INSERT INTO chat (at, who, text) VALUES (?1, 'sprite', ?2)",
-                rusqlite::params![crate::now() as i64, text],
+                "INSERT INTO chat (at, who, text, state, thread) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![crate::now() as i64, who, text, state, thread],
             )?;
             db.last_insert_rowid() as u64
         };
@@ -1131,26 +1141,21 @@ impl Store {
         self.chat_one(seq)
     }
 
-    /// Start an answer, if the person said something that has none yet
-    /// and none is being worked on: the place where the answer will go.
-    pub fn chat_begin(&self) -> Result<Option<sprite_proto::ChatMessage>> {
-        let seq = {
+    /// Start an answer in a thread, if the person said something there
+    /// that has none yet and none is being worked on there: the place
+    /// where the answer will go.
+    pub fn chat_begin(&self, thread: &str) -> Result<Option<sprite_proto::ChatMessage>> {
+        {
             let db = self.db();
-            let last: Option<(String, String)> = db
-                .query_row("SELECT who, state FROM chat ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            let last: Option<String> = db
+                .query_row("SELECT who FROM chat WHERE thread = ?1 ORDER BY seq DESC LIMIT 1", [thread], |r| r.get(0))
                 .optional()?;
-            let thinking: i64 = db.query_row("SELECT count(*) FROM chat WHERE state = 'thinking'", [], |r| r.get(0))?;
-            if thinking > 0 || last.is_none_or(|(who, _)| who != "you") {
+            let thinking: i64 = db.query_row("SELECT count(*) FROM chat WHERE state = 'thinking' AND thread = ?1", [thread], |r| r.get(0))?;
+            if thinking > 0 || last.is_none_or(|who| who != "you") {
                 return Ok(None);
             }
-            db.execute(
-                "INSERT INTO chat (at, who, text, state) VALUES (?1, 'sprite', '', 'thinking')",
-                [crate::now() as i64],
-            )?;
-            db.last_insert_rowid() as u64
-        };
-        self.changed("chat", &seq.to_string(), "create");
-        Ok(Some(self.chat_one(seq)?))
+        }
+        Ok(Some(self.chat_put(thread, "sprite", "", "thinking")?))
     }
 
     /// The answer, or why there is none.
@@ -1176,26 +1181,190 @@ impl Store {
     }
 
     pub fn chat_one(&self, seq: u64) -> Result<sprite_proto::ChatMessage> {
-        Ok(self
-            .db()
-            .query_row("SELECT seq, at, who, text, state, extra FROM chat WHERE seq = ?1", [seq as i64], Self::chat_row)?)
+        Ok(self.db().query_row(
+            "SELECT seq, at, who, text, state, extra, thread FROM chat WHERE seq = ?1",
+            [seq as i64],
+            Self::chat_row,
+        )?)
     }
 
-    /// The latest messages before `before` (0: the very latest), oldest first.
-    pub fn chat(&self, before: u64, limit: usize) -> Result<Vec<sprite_proto::ChatMessage>> {
+    /// The latest messages of a thread before `before` (0: the very
+    /// latest), oldest first.
+    pub fn chat(&self, thread: &str, before: u64, limit: usize) -> Result<Vec<sprite_proto::ChatMessage>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT seq, at, who, text, state, extra FROM chat WHERE (?1 = 0 OR seq < ?1) ORDER BY seq DESC LIMIT ?2")?;
-        let rows = stmt.query_map(rusqlite::params![before as i64, limit as i64], Self::chat_row)?;
+        let mut stmt =
+            db.prepare("SELECT seq, at, who, text, state, extra, thread FROM chat WHERE thread = ?3 AND (?1 = 0 OR seq < ?1) ORDER BY seq DESC LIMIT ?2")?;
+        let rows = stmt.query_map(rusqlite::params![before as i64, limit as i64, thread], Self::chat_row)?;
         let mut all: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
         all.reverse();
         Ok(all)
     }
 
-    /// Forget the conversation.
-    pub fn chat_clear(&self) -> Result<()> {
-        self.db().execute("DELETE FROM chat", [])?;
+    /// Forget a thread's conversation; a thread other than the main one
+    /// goes with it.
+    pub fn chat_clear(&self, thread: &str) -> Result<()> {
+        {
+            let db = self.db();
+            db.execute("DELETE FROM chat WHERE thread = ?1", [thread])?;
+            db.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
+        }
         self.changed("chat", "", "delete");
         Ok(())
+    }
+
+    /// Open a thread of its own, started by the person (`you`) or by the
+    /// box (`sprite`).
+    pub fn thread_add(&self, title: &str, by: &str) -> Result<String> {
+        let id = sprite_proto::new_id("thr");
+        let title: String = title.trim().chars().take(80).collect();
+        self.db().execute(
+            "INSERT INTO threads (id, title, created_at, by) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, title, crate::now() as i64, by],
+        )?;
+        // Keep the latest 200 threads.
+        let old: Vec<String> = {
+            let db = self.db();
+            let mut stmt = db.prepare("SELECT id FROM threads ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 200")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for gone in old {
+            self.chat_clear(&gone)?;
+        }
+        self.changed("chat", "", "create");
+        Ok(id)
+    }
+
+    pub fn thread_exists(&self, id: &str) -> bool {
+        id.is_empty() || self.db().query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |_| Ok(())).is_ok()
+    }
+
+    /// A thread with no title yet takes its first words as one.
+    pub fn thread_title(&self, id: &str, title: &str) -> Result<()> {
+        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        self.db()
+            .execute("UPDATE threads SET title = ?2 WHERE id = ?1 AND title = ''", rusqlite::params![id, title])?;
+        Ok(())
+    }
+
+    /// The person has read a thread up to here.
+    pub fn thread_seen(&self, id: &str) -> Result<()> {
+        let n = self.db().execute(
+            "UPDATE threads SET seen = (SELECT coalesce(max(seq), 0) FROM chat WHERE thread = ?1) WHERE id = ?1
+             AND seen < (SELECT coalesce(max(seq), 0) FROM chat WHERE thread = ?1)",
+            [id],
+        )?;
+        if n > 0 {
+            self.changed("chat", "", "update");
+        }
+        Ok(())
+    }
+
+    /// The threads beside the main conversation, the latest spoken in first.
+    pub fn threads(&self) -> Result<Vec<sprite_proto::ChatThread>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT t.id, t.title, t.by, t.created_at, t.seen,
+                    coalesce((SELECT max(seq) FROM chat c WHERE c.thread = t.id), 0),
+                    coalesce((SELECT at FROM chat c WHERE c.thread = t.id ORDER BY seq DESC LIMIT 1), t.created_at),
+                    coalesce((SELECT text FROM chat c WHERE c.thread = t.id AND c.state = '' ORDER BY seq DESC LIMIT 1), ''),
+                    coalesce((SELECT max(seq) FROM chat c WHERE c.thread = t.id AND c.who = 'sprite' AND c.state = ''), 0)
+             FROM threads t ORDER BY 7 DESC, t.rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let seen: i64 = r.get(4)?;
+            let said: i64 = r.get(8)?;
+            Ok(sprite_proto::ChatThread {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                by: r.get(2)?,
+                at: r.get::<_, i64>(6)? as u64,
+                last: r.get::<_, String>(7)?.chars().take(140).collect(),
+                unread: said > seen,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- what the box did by itself ----
+
+    /// Keep what a round by the box itself came to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decision_add(&self, why: &str, found: &str, said: &str, steps: &[String], thread: &str, state: &str, tokens: u64) -> Result<u64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO decisions (at, why, found, said, steps, thread, state, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                crate::now() as i64,
+                why,
+                found,
+                said,
+                serde_json::to_string(steps).unwrap_or_default(),
+                thread,
+                state,
+                tokens as i64
+            ],
+        )?;
+        let id = db.last_insert_rowid();
+        db.execute("DELETE FROM decisions WHERE id <= ?1", [id - 1000])?;
+        Ok(id as u64)
+    }
+
+    /// The latest rounds, newest first.
+    pub fn decisions(&self, limit: usize) -> Result<Vec<sprite_proto::Decision>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, at, why, found, said, steps, thread, state, tokens FROM decisions ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(sprite_proto::Decision {
+                id: r.get::<_, i64>(0)? as u64,
+                at: r.get::<_, i64>(1)? as u64,
+                why: r.get(2)?,
+                found: r.get(3)?,
+                said: r.get(4)?,
+                steps: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                thread: r.get(6)?,
+                state: r.get(7)?,
+                tokens: r.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many rounds the box began since a moment.
+    pub fn decisions_since(&self, at: u64) -> u64 {
+        self.db()
+            .query_row("SELECT count(*) FROM decisions WHERE at >= ?1", [at as i64], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64
+    }
+
+    /// What sources brought in after a change number, by kind: how many
+    /// and the titles of the latest few. Returns the number to look from
+    /// next time.
+    pub fn news_since(&self, seq: u64, titles: usize) -> Result<(Vec<(String, u64, Vec<String>)>, u64)> {
+        let db = self.db();
+        let last = last_seq(&db)?;
+        let mut stmt = db.prepare(
+            "SELECT c.type, i.title FROM changes c JOIN items i ON i.id = c.id
+             WHERE c.seq > ?1 AND c.seq <= ?2 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0
+             ORDER BY c.seq DESC LIMIT 2000",
+        )?;
+        let rows = stmt.query_map([seq as i64, last as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: Vec<(String, u64, Vec<String>)> = Vec::new();
+        for row in rows {
+            let (kind, title) = row?;
+            let at = match out.iter().position(|(k, ..)| *k == kind) {
+                Some(at) => at,
+                None => {
+                    out.push((kind, 0, Vec::new()));
+                    out.len() - 1
+                }
+            };
+            out[at].1 += 1;
+            if out[at].2.len() < titles {
+                out[at].2.push(title);
+            }
+        }
+        Ok((out, last))
     }
 
     // ---- workflows ----

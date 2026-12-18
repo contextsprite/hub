@@ -20,6 +20,12 @@ pub const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-h
 const KEY: &str = "model_key";
 const NAME: &str = "model_name";
 const TROUBLE: &str = "model_trouble";
+const USED: &str = "model_tokens";
+
+/// Model tokens this box has used in conversations with tools, ever.
+pub fn used(store: &Store) -> u64 {
+    store.meta(USED).ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
 /// The most of one question that is sent, in characters.
 pub const MOST: usize = 60_000;
 
@@ -148,6 +154,10 @@ impl Hub {
         }
         .await;
         let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
+        if let Ok(answer) = &result {
+            let took = answer["usage"]["input_tokens"].as_u64().unwrap_or(0) + answer["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            let _ = store.set_meta(USED, &(used(store) + took).to_string());
+        }
         result
     }
 

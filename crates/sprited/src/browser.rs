@@ -557,7 +557,9 @@ mod tests {
         assert_eq!(result.execution, BrowserExecution::Unknown);
         assert!(queue(&hub, &person, &store, &command("after_restart", "restart")).is_err());
         let mut open = command("elsewhere", "elsewhere");
-        open.action = BrowserOp::Open { url: "https://example.org/".into() };
+        open.action = BrowserOp::Open {
+            url: "https://example.org/".into(),
+        };
         assert!(queue(&hub, &person, &store, &open).unwrap_err().to_string().contains("not among"));
         for i in 0..505 {
             if i % 100 == 0 {

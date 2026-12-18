@@ -84,6 +84,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/browser/steps", get(browser_steps))
         .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
+        .route("/v1/threads", get(threads).post(thread_new))
+        .route("/v1/rounds", get(rounds).put(rounds_set))
+        .route("/v1/rounds/now", post(round_now))
+        .route("/v1/decisions", get(decisions))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
@@ -705,16 +709,24 @@ struct ChatQuery {
     #[serde(default)]
     before: u64,
     limit: Option<usize>,
+    /// The thread; none: the main conversation.
+    #[serde(default)]
+    thread: String,
 }
 
-/// The person's conversation with their box, oldest first.
+/// The person's conversation with their box, oldest first. Asking for a
+/// thread's latest messages is reading it.
 async fn chat(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
     // The number first: a message that lands meanwhile is then asked for again.
     let seq = store.last_seq()?;
+    let messages = store.chat(&q.thread, q.before, q.limit.unwrap_or(50).min(200))?;
+    if !q.thread.is_empty() && q.before == 0 {
+        store.thread_seen(&q.thread)?;
+    }
     Ok(Json(Chat {
-        messages: store.chat(q.before, q.limit.unwrap_or(50).min(200))?,
+        messages,
         model: crate::model::has(&store),
         seq,
     }))
@@ -726,21 +738,71 @@ async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let said: ChatSay = parse(&body)?;
-    let messages = crate::chat::say(&hub, &device.person_id, &store, &said.text).map_err(ApiErr::bad)?;
+    let messages = crate::chat::say(&hub, &device.person_id, &store, &said.thread, &said.text).map_err(ApiErr::bad)?;
     Ok(Json(Chat { messages, model: true, seq: 0 }))
 }
 
-/// Forget the conversation.
-async fn chat_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
+/// Forget a conversation; a thread goes with its words.
+async fn chat_clear(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
-    store.chat_clear()?;
+    store.chat_clear(&q.thread)?;
     hub.bump();
     Ok(Json(Chat {
         messages: Vec::new(),
         model: crate::model::has(&store),
         seq: store.last_seq()?,
     }))
+}
+
+/// The threads beside the main conversation.
+async fn threads(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ChatThread>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.threads()?))
+}
+
+/// Open a thread to talk about one thing in.
+async fn thread_new(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ChatThread> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let new: ThreadNew = parse(&body)?;
+    let id = store.thread_add(&new.title, "you")?;
+    hub.bump();
+    let made = store.threads()?.into_iter().find(|t| t.id == id);
+    made.map(Json).ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such thread"))
+}
+
+/// How the box works by itself, and where that stands today.
+async fn rounds(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<RoundsInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::rounds::info(store_for(&hub, &device)?.as_ref())))
+}
+
+async fn rounds_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<RoundsInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    crate::rounds::set(&store, &parse::<Rounds>(&body)?).map_err(ApiErr::bad)?;
+    hub.bump();
+    Ok(Json(crate::rounds::info(&store)))
+}
+
+/// Make a round now, because the person asked: what it came to.
+async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Decision> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    if !crate::model::has(&store) {
+        return Err(ApiErr::bad("this box has no model key yet. Add one under Settings, Model."));
+    }
+    let made = crate::rounds::run(hub.clone(), device.person_id.clone(), store, "asked")
+        .await
+        .map_err(ApiErr::bad)?;
+    made.map(Json).ok_or_else(|| ApiErr::bad("the round was not kept"))
+}
+
+/// What the box did by itself, newest first.
+async fn decisions(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Decision>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.decisions(q.limit.unwrap_or(50).min(500))?))
 }
 
 /// Give the box a model key, tried first, or choose the model.

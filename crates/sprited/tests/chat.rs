@@ -177,6 +177,48 @@ async fn a_person_talks_with_their_box() {
     let tools: Vec<&str> = log.iter().map(|e| e.tool.as_str()).collect();
     assert!(tools.contains(&"chat") && tools.contains(&"chat:save"), "{tools:?}");
 
+    // A thread of its own: what is said there stays there, it takes its
+    // first words as its title, and the main conversation knows nothing of it.
+    let thread: ChatThread = phone.post("/v1/threads", json!({})).await;
+    assert_eq!((thread.by.as_str(), thread.title.as_str(), thread.unread), ("you", "", false));
+    let kept: Chat = phone.post("/v1/chat", json!({ "text": "About  the garden", "thread": thread.id })).await;
+    assert_eq!(kept.messages[0].thread, thread.id);
+    let mut there = Chat::default();
+    for _ in 0..200 {
+        there = phone.get(&format!("/v1/chat?thread={}", thread.id)).await;
+        if there.messages.last().is_some_and(|m| m.from == "sprite" && m.state.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(there.messages.len(), 2);
+    assert_eq!(there.messages[1].text, "That makes 1 from you.");
+    let threads: Vec<ChatThread> = phone.get("/v1/threads").await;
+    assert_eq!(
+        (threads.len(), threads[0].title.as_str(), threads[0].last.as_str(), threads[0].unread),
+        (1, "About the garden", "That makes 1 from you.", false)
+    );
+    assert_eq!(
+        phone.send("POST", "/v1/chat", Some(json!({ "text": "Hello", "thread": "thr_none" }))).await.0,
+        400
+    );
+    assert_eq!(phone.send("DELETE", &format!("/v1/chat?thread={}", thread.id), None).await.0, 200);
+    assert!(phone.get::<Vec<ChatThread>>("/v1/threads").await.is_empty());
+
+    // How the box works by itself can be read and set, within reason;
+    // a round asked for when nothing came in says so and is kept.
+    let rounds: RoundsInfo = phone.get("/v1/rounds").await;
+    assert!(rounds.rounds.on && rounds.model && rounds.today == 0);
+    let mut quieter = rounds.rounds.clone();
+    quieter.most_a_day = 2;
+    let (status, set) = phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await;
+    assert_eq!((status, set["rounds"]["most_a_day"].as_u64()), (200, Some(2)));
+    quieter.every_hours = 0;
+    assert_eq!(phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await.0, 400);
+    let made: Decision = phone.post("/v1/rounds/now", json!({})).await;
+    assert_eq!((made.why.as_str(), made.found.as_str()), ("asked", "Nothing new"));
+    assert_eq!(phone.get::<Vec<Decision>>("/v1/decisions").await.len(), 1);
+
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
     assert_eq!(before.messages.len(), 8);
