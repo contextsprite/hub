@@ -126,7 +126,18 @@ async fn services(calendar: Arc<Mutex<String>>, asked: Arc<Mutex<Vec<String>>>) 
             "/plan",
             get(move |RawQuery(q): RawQuery| async move {
                 b.lock().unwrap().push(format!("plan?{}", q.unwrap_or_default()));
-                Json(json!({ "direct": [{ "duration": 1200, "legs": [{ "distance": 5500, "legGeometry": { "points": line, "precision": 6 } }] }] }))
+                // By public transport: a train that leaves in three minutes.
+                let at = |minutes: i64| {
+                    (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string()
+                };
+                let train = json!({ "mode": "RAIL", "routeShortName": "IC", "duration": 1500, "startTime": at(3), "endTime": at(28),
+                                    "from": { "name": "Here" }, "to": { "name": "There" } });
+                Json(json!({
+                    "direct": [{ "duration": 1200, "legs": [{ "distance": 5500, "legGeometry": { "points": line, "precision": 6 } }] }],
+                    "itineraries": [{ "startTime": at(3), "endTime": at(28), "legs": [train] }],
+                }))
             }),
         )
         .route("/sites", get(move || async move { sites }))
@@ -281,4 +292,65 @@ async fn a_meeting_with_a_place_shows_when_to_leave_and_tells_in_time() {
     assert_eq!((cards.len(), cards[0].name.as_str()), (1, "Visit"));
     let info: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", workflow.id)).await;
     assert_eq!(info.runs, 2);
+
+    // They would rather take the train: the run plans that instead and says when to leave.
+    let visit = info.recent.iter().find(|r| r.state == "TOLD").expect("the run that told").clone();
+    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", visit.id), json!({ "word": "train" })).await;
+    let notices = until(
+        "the train",
+        async || phone.get::<Vec<Notice>>("/v1/notices").await,
+        |n| n.iter().any(|n| n.title.starts_with("By public transport: leave at")),
+    )
+    .await;
+    assert!(
+        notices.iter().any(|n| n.text == "25 min to The office, Utrecht."),
+        "{:?}",
+        notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
+    // Leaving is five minutes before a train three minutes off: it is time, and it says so.
+    until(
+        "time to leave",
+        async || phone.get::<Vec<Notice>>("/v1/notices").await,
+        |n| n.iter().any(|n| n.title == "Time to leave for Visit"),
+    )
+    .await;
+    // Not going after all: its card goes.
+    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", visit.id), json!({ "word": "skip" })).await;
+    until(
+        "the card to go",
+        async || phone.get::<Vec<Card>>("/v1/cards").await,
+        |c| !c.iter().any(|c| c.name == "Visit"),
+    )
+    .await;
+
+    // A reminder with a place and a time is planned for like a meeting.
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let grants = vec![Grant {
+        kind: "reminder".into(),
+        access: "write".into(),
+    }];
+    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let due = in_minutes(120).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Pick up the parcel", "fields": { "due_at": due, "place": "The office, Utrecht" } }),
+        )
+        .await;
+    agent
+        .call("save", json!({ "type": "reminder", "title": "Water the plants", "fields": { "due_at": due } }))
+        .await;
+    let cards = until(
+        "the errand's card",
+        async || phone.get::<Vec<Card>>("/v1/cards").await,
+        |c| c.iter().any(|c| c.name == "Pick up the parcel"),
+    )
+    .await;
+    let card = cards.iter().find(|c| c.name == "Pick up the parcel").unwrap();
+    assert_eq!(
+        card.headline,
+        format!("Leave at {}", (in_minutes(120) - chrono::Duration::minutes(28)).format("%H:%M"))
+    );
+    assert!(!cards.iter().any(|c| c.name == "Water the plants"));
 }

@@ -4,46 +4,267 @@
     "meeting": {
       "item": "event",
       "ahead": "3h",
-      "where": { "all": [{ "field": "location", "op": "exists" }, { "field": "start", "op": "contains", "value": "T" }] }
+      "where": {
+        "all": [
+          {
+            "field": "location",
+            "op": "exists"
+          },
+          {
+            "field": "start",
+            "op": "contains",
+            "value": "T"
+          }
+        ]
+      }
+    },
+    "errand": {
+      "item": "reminder",
+      "ahead": "3h",
+      "where": {
+        "all": [
+          {
+            "field": "place",
+            "op": "exists"
+          },
+          {
+            "field": "due_at",
+            "op": "contains",
+            "value": "T"
+          }
+        ]
+      }
+    },
+    "train": {
+      "reply": "train"
+    },
+    "skip": {
+      "reply": "skip"
+    },
+    "moved": {
+      "item": "location",
+      "where": {
+        "field": "place",
+        "op": "ne",
+        "value": "{from_place}"
+      }
     }
   },
-  "start": { "on": ["meeting"] },
+  "start": {
+    "on": [
+      "meeting",
+      "errand"
+    ]
+  },
   "capture": {
-    "title": { "field": "title" },
-    "place": { "field": "location" },
-    "start": { "field": "start" }
+    "title": {
+      "field": "title"
+    },
+    "place_of_event": {
+      "field": "location"
+    },
+    "place_of_reminder": {
+      "field": "place"
+    },
+    "start_of_event": {
+      "field": "start"
+    },
+    "start_of_reminder": {
+      "field": "due_at"
+    }
   },
   "connections": {
-    "here": { "items": "location", "limit": 1 }
+    "here": {
+      "items": "location",
+      "limit": 1
+    }
   },
-  "initial": "ROUTE",
+  "initial": "WHAT",
   "states": {
+    "WHAT": {
+      "always": [
+        {
+          "if": {
+            "field": "place_of_event",
+            "op": "exists"
+          },
+          "target": "MEETING"
+        },
+        {
+          "target": "ERRAND"
+        }
+      ]
+    },
+    "MEETING": {
+      "entry": [
+        {
+          "set": {
+            "place": "{place_of_event}",
+            "start": "{start_of_event}"
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "ROUTE"
+        }
+      ]
+    },
+    "ERRAND": {
+      "entry": [
+        {
+          "set": {
+            "place": "{place_of_reminder}",
+            "start": "{start_of_reminder}"
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "ROUTE"
+        }
+      ]
+    },
     "ROUTE": {
       "entry": [
-        { "read": ["here"] },
+        {
+          "read": [
+            "here"
+          ]
+        },
+        {
+          "set": {
+            "from_place": "{here.0.place}"
+          }
+        },
         {
           "call": "transitous.route",
-          "args": { "from": "{here.0.lat},{here.0.lon}", "to": "{place}", "near": "{here.0.lat},{here.0.lon}", "mode": "car", "at": "{start}", "arrive_by": true },
+          "args": {
+            "from": "{here.0.lat},{here.0.lon}",
+            "to": "{place}",
+            "near": "{here.0.lat},{here.0.lon}",
+            "mode": "car",
+            "at": "{start}",
+            "arrive_by": true
+          },
           "save": "route"
         }
       ],
-      "always": [{ "if": { "field": "route.leave_at", "op": "exists" }, "target": "TRAFFIC" }, { "target": "NO_ROUTE" }]
+      "always": [
+        {
+          "if": {
+            "field": "route.leave_at",
+            "op": "exists"
+          },
+          "target": "TRAFFIC"
+        },
+        {
+          "target": "NO_ROUTE"
+        }
+      ]
     },
-    "NO_ROUTE": { "final": true },
+    "NO_ROUTE": {
+      "final": true
+    },
     "TRAFFIC": {
-      "entry": [{ "call": "traffic-nl.delays", "args": { "line": "{route.line}", "precision": "{route.line_precision}" }, "save": "traffic" }],
-      "always": [{ "if": { "field": "traffic.delay_min", "op": "exists" }, "target": "WITH_TRAFFIC" }, { "target": "WITHOUT_TRAFFIC" }]
+      "entry": [
+        {
+          "call": "traffic-nl.delays",
+          "args": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}"
+          },
+          "save": "traffic"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "traffic.delay_min",
+            "op": "exists"
+          },
+          "target": "WITH_TRAFFIC"
+        },
+        {
+          "target": "WITHOUT_TRAFFIC"
+        }
+      ]
     },
     "WITH_TRAFFIC": {
       "entry": [
-        { "set": { "leave": { "from": "route.leave_at", "add": "-{traffic.delay_min}m" } } },
-        { "set": { "leave": { "from": "leave", "add": "-5m" }, "traffic_words": "{traffic.delay_min} min of traffic now" } }
+        {
+          "set": {
+            "leave": {
+              "from": "route.leave_at",
+              "add": "-{traffic.delay_min}m"
+            }
+          }
+        },
+        {
+          "set": {
+            "leave": {
+              "from": "leave",
+              "add": "-5m"
+            },
+            "delay": "{traffic.delay_min}",
+            "traffic_words": "{traffic.delay_min} min of traffic now"
+          }
+        }
       ],
-      "always": [{ "target": "WAIT" }]
+      "always": [
+        {
+          "target": "CHECK"
+        }
+      ]
     },
     "WITHOUT_TRAFFIC": {
-      "entry": [{ "set": { "leave": { "from": "route.leave_at", "add": "-5m" }, "traffic_words": "traffic unknown" } }],
-      "always": [{ "target": "WAIT" }]
+      "entry": [
+        {
+          "set": {
+            "leave": {
+              "from": "route.leave_at",
+              "add": "-5m"
+            },
+            "delay": 0,
+            "traffic_words": "traffic unknown"
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "CHECK"
+        }
+      ]
+    },
+    "CHECK": {
+      "always": [
+        {
+          "if": {
+            "all": [
+              {
+                "field": "told_delay",
+                "op": "exists"
+              },
+              {
+                "field": "delay",
+                "op": "gt",
+                "value": "{told_delay} + 5"
+              }
+            ]
+          },
+          "target": "WORSE"
+        },
+        {
+          "if": {
+            "field": "told_delay",
+            "op": "exists"
+          },
+          "target": "TOLD"
+        },
+        {
+          "target": "WAIT"
+        }
+      ]
     },
     "WAIT": {
       "entry": [
@@ -51,13 +272,41 @@
           "show": "{title}",
           "headline": "Leave at {leave.time}",
           "text": "{route.minutes} min by car to {place}, {traffic_words}.",
-          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] },
+          "map": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}",
+            "from": "You",
+            "to": "{title}",
+            "marks": [
+              "traffic.incidents",
+              "traffic.slow"
+            ]
+          },
           "until": "{start}"
         }
       ],
+      "on": [
+        {
+          "event": "skip",
+          "target": "GONE"
+        },
+        {
+          "event": "train",
+          "target": "TRAIN"
+        }
+      ],
       "after": [
-        { "delay": { "before": "leave", "by": "10m" }, "target": "SOON" },
-        { "delay": "10m", "target": "TRAFFIC" }
+        {
+          "delay": {
+            "before": "leave",
+            "by": "10m"
+          },
+          "target": "SOON"
+        },
+        {
+          "delay": "10m",
+          "target": "TRAFFIC"
+        }
       ]
     },
     "SOON": {
@@ -65,19 +314,293 @@
         {
           "tell": "Leave at {leave.time} for {title}",
           "text": "{route.minutes} min by car to {place}, {traffic_words}.",
-          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] }
+          "choices": [
+            "train",
+            "skip"
+          ],
+          "map": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}",
+            "from": "You",
+            "to": "{title}",
+            "marks": [
+              "traffic.incidents",
+              "traffic.slow"
+            ]
+          }
         },
         {
           "show": "{title}",
           "headline": "Leave at {leave.time}",
           "text": "{route.minutes} min by car to {place}, {traffic_words}.",
-          "map": { "line": "{route.line}", "precision": "{route.line_precision}", "from": "You", "to": "{title}", "marks": ["traffic.incidents", "traffic.slow"] },
+          "map": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}",
+            "from": "You",
+            "to": "{title}",
+            "marks": [
+              "traffic.incidents",
+              "traffic.slow"
+            ]
+          },
+          "until": "{start}",
+          "urgent": true
+        },
+        {
+          "set": {
+            "told_delay": "{delay}"
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "TOLD"
+        }
+      ]
+    },
+    "WORSE": {
+      "entry": [
+        {
+          "tell": "Traffic got worse: leave at {leave.time} for {title}",
+          "text": "{route.minutes} min by car to {place}, {traffic_words}.",
+          "choices": [
+            "train",
+            "skip"
+          ],
+          "map": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}",
+            "from": "You",
+            "to": "{title}",
+            "marks": [
+              "traffic.incidents",
+              "traffic.slow"
+            ]
+          }
+        },
+        {
+          "show": "{title}",
+          "headline": "Leave at {leave.time}",
+          "text": "{route.minutes} min by car to {place}, {traffic_words}.",
+          "map": {
+            "line": "{route.line}",
+            "precision": "{route.line_precision}",
+            "from": "You",
+            "to": "{title}",
+            "marks": [
+              "traffic.incidents",
+              "traffic.slow"
+            ]
+          },
+          "until": "{start}",
+          "urgent": true
+        },
+        {
+          "set": {
+            "told_delay": "{delay}"
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "TOLD"
+        }
+      ]
+    },
+    "TOLD": {
+      "on": [
+        {
+          "event": "skip",
+          "target": "GONE"
+        },
+        {
+          "event": "train",
+          "target": "TRAIN"
+        },
+        {
+          "event": "moved",
+          "if": {
+            "field": "from_place",
+            "op": "exists"
+          },
+          "target": "ON_THE_WAY"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "leave",
+            "by": "0m"
+          },
+          "target": "NOW"
+        },
+        {
+          "delay": "5m",
+          "target": "TRAFFIC"
+        }
+      ]
+    },
+    "NOW": {
+      "entry": [
+        {
+          "tell": "Time to leave for {title}",
+          "text": "{route.minutes} min to {place}.",
+          "choices": [
+            "skip"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "target": "LAST"
+        }
+      ]
+    },
+    "LAST": {
+      "on": [
+        {
+          "event": "skip",
+          "target": "GONE"
+        },
+        {
+          "event": "moved",
+          "if": {
+            "field": "from_place",
+            "op": "exists"
+          },
+          "target": "ON_THE_WAY"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "start",
+            "by": "1m"
+          },
+          "target": "GONE"
+        }
+      ]
+    },
+    "ON_THE_WAY": {
+      "entry": [
+        {
+          "show": "{title}",
+          "headline": "On the way",
+          "text": "{route.minutes} min to {place}.",
+          "until": "{start}"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "start",
+            "by": "1m"
+          },
+          "target": "GONE"
+        }
+      ]
+    },
+    "TRAIN": {
+      "entry": [
+        {
+          "read": [
+            "here"
+          ]
+        },
+        {
+          "call": "transitous.route",
+          "args": {
+            "from": "{here.0.lat},{here.0.lon}",
+            "to": "{place}",
+            "near": "{here.0.lat},{here.0.lon}",
+            "mode": "transit",
+            "at": "{start}",
+            "arrive_by": true
+          },
+          "save": "route"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "route.leave_at",
+            "op": "exists"
+          },
+          "target": "TRAIN_WAIT"
+        },
+        {
+          "target": "NO_TRAIN"
+        }
+      ]
+    },
+    "NO_TRAIN": {
+      "entry": [
+        {
+          "tell": "No public transport gets you to {title} in time"
+        }
+      ],
+      "always": [
+        {
+          "target": "LAST"
+        }
+      ]
+    },
+    "TRAIN_WAIT": {
+      "entry": [
+        {
+          "set": {
+            "leave": {
+              "from": "route.leave_at",
+              "add": "-5m"
+            }
+          }
+        },
+        {
+          "tell": "By public transport: leave at {leave.time} for {title}",
+          "text": "{route.minutes} min to {place}.",
+          "choices": [
+            "skip"
+          ]
+        },
+        {
+          "show": "{title}",
+          "headline": "Leave at {leave.time}",
+          "text": "{route.minutes} min by public transport to {place}.",
           "until": "{start}",
           "urgent": true
         }
       ],
-      "after": [{ "delay": { "before": "start", "by": "1m" }, "target": "GONE" }]
+      "on": [
+        {
+          "event": "skip",
+          "target": "GONE"
+        },
+        {
+          "event": "moved",
+          "if": {
+            "field": "from_place",
+            "op": "exists"
+          },
+          "target": "ON_THE_WAY"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "leave",
+            "by": "0m"
+          },
+          "target": "NOW"
+        }
+      ]
     },
-    "GONE": { "entry": [{ "hide": true }], "final": true }
+    "GONE": {
+      "entry": [
+        {
+          "hide": true
+        }
+      ],
+      "final": true
+    }
   }
 }
