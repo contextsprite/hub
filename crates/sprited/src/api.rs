@@ -88,6 +88,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
+        .route("/v1/goals", get(goals))
         .route("/v1/todo", get(todo))
         .route("/v1/todo/{id}/done", post(todo_done))
         .route("/v1/contacts", get(contacts).put(contacts_set))
@@ -808,6 +809,31 @@ async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
 async fn decisions(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Decision>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(store_for(&hub, &device)?.decisions(q.limit.unwrap_or(50).min(500))?))
+}
+
+/// The person's open goals, as the box last counted them.
+async fn goals(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Goal>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let mut out = Vec::new();
+    for (id, title, _, fields) in store.notes_of("goal")? {
+        let fields: serde_json::Value = serde_json::from_str(&fields).unwrap_or_default();
+        let number = |k: &str| fields[k].as_str().and_then(|v| v.trim().parse::<f64>().ok());
+        if fields["status"] == "done" {
+            continue;
+        }
+        out.push(Goal {
+            id,
+            title,
+            per: fields["per"].as_str().unwrap_or("").into(),
+            target: number("at_most").or(number("at_least")).unwrap_or(0.0),
+            at_most: number("at_most").is_some(),
+            value: number("value").unwrap_or(0.0),
+            state: fields["state"].as_str().unwrap_or("unknown").into(),
+        });
+    }
+    out.sort_by(|a, b| a.title.cmp(&b.title));
+    Ok(Json(out))
 }
 
 /// The reminders and chores still to do: the dated ones soonest first,

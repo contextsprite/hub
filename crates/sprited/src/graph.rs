@@ -374,14 +374,9 @@ mod tests {
             "email",
             "m3",
             "Your invoice",
-            json!({ "from": [{ "name": "Streaming", "address": "billing@mail.streaming.com" }], "to": me }),
+            json!({ "from": [{ "name": "Streaming", "address": "billing@example.com" }], "to": me }),
         );
-        put(
-            "transaction",
-            "t1",
-            "Streaming BV",
-            json!({ "counterparty": "Streaming B.V.", "amount": -12.99 }),
-        );
+        put("transaction", "t1", "Streaming BV", json!({ "counterparty": "Example B.V.", "amount": -12.99 }));
         put("transaction", "t2", "PayPal", json!({ "counterparty": "PayPal Europe", "amount": -5.0 }));
         put(
             "event",
@@ -408,13 +403,14 @@ mod tests {
                 .any(|w| w["name"] == "example" && w["kind"] == "org"),
             "{one}"
         );
-        // The shop that mails is the shop that charges; a machine's address is no person.
-        let shop = about(&store, "streaming").unwrap();
-        assert_eq!(shop["found"].as_array().unwrap().len(), 1, "{shop}");
-        assert_eq!(
-            (shop["found"][0]["kind"].as_str(), shop["found"][0]["times_in_all"].as_i64()),
-            (Some("organisation"), Some(2))
-        );
+        // The shop that mails is the shop that charges (and here, where Anna writes from);
+        // a machine's address is no person.
+        let shop = about(&store, "example b").unwrap();
+        assert!(shop["found"].as_array().unwrap().is_empty(), "{shop}");
+        let shop = about(&store, "example").unwrap();
+        let orgs: Vec<&Value> = shop["found"].as_array().unwrap().iter().filter(|f| f["kind"] == "organisation").collect();
+        assert_eq!((orgs.len(), orgs[0]["times_in_all"].as_i64()), (1, Some(4)), "{shop}");
+        assert!(!shop["found"].as_array().unwrap().iter().any(|f| f["address"] == "billing@example.com"));
         assert!(about(&store, "paypal").unwrap()["found"].as_array().unwrap().is_empty());
         assert_eq!(about(&store, "main street").unwrap()["found"][0]["kind"], "place");
 

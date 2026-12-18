@@ -131,6 +131,21 @@ async fn reminders_and_chores_start_workflows() {
     assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", open[0].id), Some(json!({}))).await.0, 200);
     assert!(phone.get::<Vec<Todo>>("/v1/todo").await.is_empty());
 
+    // A goal shows on the phone as the box last counted it; before that, how it stands is not known.
+    let grant = json!({ "grants": [{ "type": "goal", "access": "write" }, { "type": "reminder", "access": "write" }, { "type": "chore", "access": "write" }, { "type": "task", "access": "write" }] });
+    assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grant)).await.0, 200);
+    agent
+        .call(
+            "save",
+            json!({ "type": "goal", "title": "Read", "fields": { "per": "week", "at_least": "3", "counts": "SELECT 0" } }),
+        )
+        .await;
+    let goals: Vec<Goal> = phone.get("/v1/goals").await;
+    assert_eq!(
+        (goals.len(), goals[0].title.as_str(), goals[0].target, goals[0].at_most, goals[0].state.as_str()),
+        (1, "Read", 3.0, false, "unknown")
+    );
+
     // An assistant can write such a workflow too: what the person keeps needs no source to start one.
     let simple = json!({
         "name": "Chore done", "events": { "DONE": { "item": "chore", "where": { "field": "status", "value": "done", "op": "eq" } } },

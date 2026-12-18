@@ -1022,6 +1022,21 @@ pub struct Todo {
     pub every: String,
 }
 
+/// A goal and how it stands in the running period.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: String,
+    pub title: String,
+    /// `day`, `week` or `month`.
+    pub per: String,
+    /// The number to reach, or with `at_most` to stay under.
+    pub target: f64,
+    pub at_most: bool,
+    pub value: f64,
+    /// `met`, `on_track`, `behind`, `over`, or `unknown` when it could not be counted.
+    pub state: String,
+}
+
 /// Someone in the person's address book, as their phone gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
