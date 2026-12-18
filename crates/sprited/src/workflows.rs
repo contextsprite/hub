@@ -588,8 +588,10 @@ impl<'a> Engine<'a> {
         let own = crate::store::OWN_TYPES.contains(&kind.as_str());
         let mut list: Vec<(String, String, u64, String)> = Vec::new();
         if own {
-            for (_, title, text, fields) in self.store.notes_of(&kind)? {
+            for (id, title, text, fields) in self.store.notes_of(&kind)? {
                 let mut payload: Fields = serde_json::from_str(&fields).unwrap_or_default();
+                // Its id, as an event on it gives: a workflow about one reminder reads that one.
+                payload.insert("id".into(), id.into());
                 let due = payload.get("due_at").map(show).unwrap_or_default();
                 let at = day_moment(&due, &now)
                     .or_else(|| parse_moment(&due, &now))

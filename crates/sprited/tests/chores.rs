@@ -126,6 +126,21 @@ async fn reminders_and_chores_start_workflows() {
 
     // What is still to do, as the phone lists it: done things are not in it.
     let open: Vec<Todo> = phone.get("/v1/todo").await;
+    // A workflow can read one reminder by its id, to see whether it is still open.
+    let one = json!({
+        "name": "Is it open", "start": { "now": true },
+        "connections": { "open": { "items": "reminder", "where": { "all": [
+            { "field": "id", "op": "eq", "value": open[0].id }, { "field": "status", "op": "ne", "value": "done" }] } } },
+        "initial": "LOOK",
+        "states": { "LOOK": { "entry": [{ "read": ["open"] }, { "tell": "Open: {open.count}, {open.0.title}" }], "final": true } },
+    });
+    let _: WorkflowInfo = phone.post("/v1/workflows", one).await;
+    until(
+        "the one reminder to be read",
+        async || titles(&phone).await,
+        |t| t.contains(&"Open: 1, Old one".to_string()),
+    )
+    .await;
     assert_eq!(open.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Old one"]);
     assert_eq!(phone.send("POST", "/v1/todo/nothing/done", Some(json!({}))).await.0, 404);
     assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", open[0].id), Some(json!({}))).await.0, 200);
