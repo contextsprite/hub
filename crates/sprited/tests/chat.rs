@@ -39,7 +39,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 let last = messages.last().cloned().unwrap_or_default();
                 // A tool's answer came back: say what it led to.
                 if let Some(back) = last["content"][0]["content"].as_str() {
-                    let said = if back.contains("\"known\": true") && back.contains("Anna de Vries") {
+                    let said = if back.starts_with("Named.") {
+                        "I named it."
+                    } else if back.contains("\"known\": true") && back.contains("Anna de Vries") {
                         "That is Anna, from your contacts."
                     } else if back.contains("\"known\": false") {
                         "Nobody you know."
@@ -60,6 +62,12 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 }
                 if words.contains("Remind me") {
                     return (StatusCode::OK, Json(uses("save", json!({ "type": "reminder", "title": "Call the dentist" }))));
+                }
+                if words.contains("at the station") {
+                    return (
+                        StatusCode::OK,
+                        Json(uses("place_save", json!({ "name": "Station", "lat": 52.09, "lon": 5.11, "radius_m": 30 }))),
+                    );
                 }
                 if words.contains("Who is") {
                     let who = if words.contains("stranger") {
@@ -126,7 +134,17 @@ async fn a_person_talks_with_their_box() {
     let dir = tempfile::tempdir().unwrap();
     let asked: Asked = Default::default();
     let addr = model(asked.clone()).await;
-    let env = [("SPRITE_MODEL_URL", format!("http://{addr}"))];
+    // Fetch the plugins first: scripts/fetch-plugins.sh
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+    let plugins = dir.path().join("connectors");
+    std::fs::create_dir_all(&plugins).unwrap();
+    for file in ["location.wasm", "location.json"] {
+        std::fs::copy(from.join(file), plugins.join(file)).expect("fetch the plugins first: scripts/fetch-plugins.sh");
+    }
+    let env = [
+        ("SPRITE_MODEL_URL", format!("http://{addr}")),
+        ("SPRITE_CONNECTORS", plugins.to_str().unwrap().to_string()),
+    ];
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
 
@@ -224,6 +242,25 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(phone.send("DELETE", &format!("/v1/views/{}", views[0].id), None).await.0, 200);
     assert!(phone.get::<Vec<ViewInfo>>("/v1/views").await.is_empty());
 
+    // A place named from chat is among the places the phone watches; the
+    // tool is there only once the phone shares where it is.
+    let tool = |asked: &Asked, name: &str| -> bool {
+        let last = asked.lock().unwrap().last().cloned().unwrap();
+        last["tools"].as_array().unwrap().iter().any(|t| t["name"] == name)
+    };
+    assert!(!tool(&asked, "place_save"));
+    let source: SourceInfo = phone.post("/v1/sources", json!({ "connector": "location", "name": "", "settings": {} })).await;
+    assert_eq!(say(&phone, "Tell me when I am at the station").await.text, "I named it.");
+    assert!(tool(&asked, "place_save"));
+    let places: Vec<FedItem> = phone.get(&format!("/v1/sources/{}/items?kind=place", source.id)).await;
+    assert_eq!(
+        (places.len(), places[0].title.as_str(), places[0].fields["radius_m"].as_u64()),
+        (1, "Station", Some(100.0))
+    );
+    say(&phone, "Tell me when I am at the station").await;
+    let places: Vec<FedItem> = phone.get(&format!("/v1/sources/{}/items?kind=place", source.id)).await;
+    assert_eq!(places.len(), 1);
+
     // Contacts: the phone gives them, the model can ask about one person
     // and nothing more, and only once there are any.
     let offered = |asked: &Asked| -> bool {
@@ -300,7 +337,7 @@ async fn a_person_talks_with_their_box() {
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
-    assert_eq!(before.messages.len(), 16);
+    assert_eq!(before.messages.len(), 20);
     let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);

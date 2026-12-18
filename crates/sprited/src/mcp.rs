@@ -1279,6 +1279,52 @@ pub struct Step {
     pub gave: String,
 }
 
+/// The source the person's phone feeds places into, if they have one.
+fn place_source(hub: &Arc<Hub>, store: &Store) -> Option<String> {
+    let sources = store.sources().ok()?;
+    sources
+        .into_iter()
+        .find(|s| {
+            !s.paused
+                && hub
+                    .connectors
+                    .info(&s.connector)
+                    .is_some_and(|c| c.fed_by == "phone" && c.writes.iter().any(|k| k == "place"))
+        })
+        .map(|s| s.id)
+}
+
+/// Name a place by where it is, among the places the phone watches.
+fn place_save(hub: &Arc<Hub>, store: &Store, args: &Map<String, Value>) -> ToolResult {
+    let source = place_source(hub, store).ok_or("the person's phone does not share where it is")?;
+    let name = args.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (lat, lon) = (args.get("lat").and_then(Value::as_f64), args.get("lon").and_then(Value::as_f64));
+    let (Some(lat), Some(lon)) = (lat, lon) else {
+        return Err("`lat` and `lon` are numbers".into());
+    };
+    if name.is_empty() || name.len() > 80 || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("a place needs a short `name` and a `lat` and `lon` on the globe".into());
+    }
+    let radius = args.get("radius_m").and_then(Value::as_f64).unwrap_or(150.0).clamp(100.0, 2000.0);
+    let places = store.source_items(&source, "place", 100).map_err(|e| e.to_string())?;
+    let known = places
+        .iter()
+        .find(|(_, _, title, _)| title.eq_ignore_ascii_case(&name))
+        .map(|(id, ..)| id.clone());
+    if known.is_none() && places.len() >= 20 {
+        return Err("the phone watches at most twenty places; one has to go first".into());
+    }
+    let id = known.unwrap_or_else(|| {
+        use sha2::Digest;
+        format!("pl-{}", &hex::encode(sha2::Sha256::digest(name.to_lowercase()))[..16])
+    });
+    let fields = json!({ "lat": lat, "lon": lon, "radius_m": radius }).to_string();
+    store.item_put(&source, "", "place", &id, 0, &name, &name, &fields).map_err(|e| e.to_string())?;
+    Ok(Value::String(format!(
+        "Named. Their phone starts watching {name} ({radius:.0} m around it) the next time the Sprite app is opened."
+    )))
+}
+
 /// Whether one person is in the contacts: an answer about them alone.
 fn who_is(store: &Store, args: &Map<String, Value>) -> ToolResult {
     let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1416,6 +1462,19 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 "html": { "type": "string", "description": "The body of the page." } } },
         }));
     }
+    if talk.writes && place_source(&hub, &store).is_some() {
+        offered.push(json!({
+            "name": "place_save",
+            "description": "Name a place for the person, by where it is: their phone then notices within a minute or two when they arrive there or leave, \
+                            and what it sends as `location` items carries the name in `place` while they are there. Use it whenever they want something to happen at a place \
+                            (a reminder at a station, a shop, someone's house): find where it is with an address or place tool, name it, and write the workflow on \
+                            `{item: location, where: place is <the name>}` rather than on latitude and longitude, which the phone seldom reports in passing. \
+                            A name that exists is moved. The phone watches at most twenty places.",
+            "input_schema": { "type": "object", "required": ["name", "lat", "lon"], "properties": {
+                "name": { "type": "string" }, "lat": { "type": "number" }, "lon": { "type": "number" },
+                "radius_m": { "type": "number", "description": "How far around it counts as there: 100 to 2000, 150 if left out." } } },
+        }));
+    }
     if store.contacts_info().is_ok_and(|c| c.count > 0) {
         offered.push(json!({
             "name": "who_is",
@@ -1470,6 +1529,12 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             let args = block["input"].as_object().cloned().unwrap_or_default();
             let result: ToolResult = if name == "who_is" {
                 who_is(&store, &args)
+            } else if talk.writes && name == "place_save" {
+                let saved = place_save(&hub, &store, &args);
+                if saved.is_ok() {
+                    hub.bump();
+                }
+                saved
             } else if talk.writes && name == "view_save" {
                 crate::views::save(&hub, person_id, &store, &args, "model")
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
