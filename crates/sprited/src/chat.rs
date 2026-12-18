@@ -20,13 +20,23 @@ const RECALLED: usize = 40;
 /// The person says something. It is kept at once and comes back with
 /// the place where the answer will go, unless an answer is already
 /// being worked on: then this is answered after it.
-pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, text: &str) -> Result<Vec<ChatMessage>, String> {
+pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, text: &str, files: &[String]) -> Result<Vec<ChatMessage>, String> {
     if !store.thread_exists(thread) {
         return Err("that conversation is gone".into());
     }
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && files.is_empty() {
         return Err("say something".into());
+    }
+    if files.len() > crate::files::MOST_FILES {
+        return Err(format!("at most {} files with one message", crate::files::MOST_FILES));
+    }
+    let mut handed = Vec::new();
+    for id in files {
+        match store.file(id).map_err(|e| e.to_string())? {
+            Some(file) => handed.push(file),
+            None => return Err("that file did not arrive; attach it again".into()),
+        }
     }
     if text.chars().count() > MOST {
         return Err("that is too long for one message".into());
@@ -34,9 +44,9 @@ pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, te
     if !crate::model::has(store) {
         return Err("this box has no model key yet. Add one under Settings, Model.".into());
     }
-    let mut out = vec![store.chat_say(thread, text).map_err(|e| e.to_string())?];
+    let mut out = vec![store.chat_say(thread, text, &handed).map_err(|e| e.to_string())?];
     if !thread.is_empty() {
-        let _ = store.thread_title(thread, text);
+        let _ = store.thread_title(thread, if text.is_empty() { &handed[0].name } else { text });
     }
     if let Some(place) = store.chat_begin(thread).map_err(|e| e.to_string())? {
         out.push(place.clone());
@@ -55,7 +65,16 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             .unwrap_or_default()
             .into_iter()
             .filter(|m| m.state.is_empty())
-            .map(|m| (m.from == "you", m.text))
+            .map(|m| {
+                // A file is named to the model with what the box made of it; its text is read on asking.
+                let told = crate::files::told(&m.files);
+                let words = [m.text.as_str(), told.as_str()]
+                    .into_iter()
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (m.from == "you", words)
+            })
             .collect();
         let seen = {
             let (hub, store, seq) = (hub.clone(), store.clone(), place.seq);

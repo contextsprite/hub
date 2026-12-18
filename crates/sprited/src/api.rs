@@ -84,6 +84,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/browser/steps", get(browser_steps))
         .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
+        .route(
+            "/v1/files",
+            post(file_add).layer(axum::extract::DefaultBodyLimit::max(crate::files::MOST * 4 / 3 + 4096)),
+        )
         .route("/v1/threads", get(threads).post(thread_new))
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
@@ -744,8 +748,33 @@ async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let said: ChatSay = parse(&body)?;
-    let messages = crate::chat::say(&hub, &device.person_id, &store, &said.thread, &said.text).map_err(ApiErr::bad)?;
+    let messages = crate::chat::say(&hub, &device.person_id, &store, &said.thread, &said.text, &said.files).map_err(ApiErr::bad)?;
     Ok(Json(Chat { messages, model: true, seq: 0 }))
+}
+
+/// The person hands their box a file, to say something with next. It is
+/// read here, on the box, and comes back with what the box made of it.
+async fn file_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ChatFile> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let up: FileUp = parse(&body)?;
+    let bytes = decode("data", &up.data)?;
+    if bytes.is_empty() {
+        return Err(ApiErr::bad("the file is empty"));
+    }
+    if bytes.len() > crate::files::MOST {
+        return Err(ApiErr::bad("the file is too large: at most 8 MB"));
+    }
+    // Only the last part of a name, and no more of it than fits a line.
+    let name: String = up.name.rsplit(['/', '\\']).next().unwrap_or("").trim().chars().take(120).collect();
+    let name = if name.is_empty() { "file".to_string() } else { name };
+    let kept = tokio::task::spawn_blocking(move || {
+        let read = crate::files::read(&name, &bytes);
+        store.file_add(&name, &read.kind, &bytes, &read.text, &read.about)
+    })
+    .await
+    .map_err(|e| ApiErr::bad(e.to_string()))??;
+    Ok(Json(kept))
 }
 
 /// Forget a conversation; a thread goes with its words.

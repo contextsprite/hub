@@ -1513,6 +1513,25 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 "email": { "type": "string" }, "phone": { "type": "string" }, "name": { "type": "string", "description": "A full name, as written." } } },
         }));
     }
+    if talk.writes {
+        offered.push(json!({
+            "name": "file_read",
+            "description": "Read the text of a file the person handed over in this conversation. The box took the text out of the file; a long one comes a stretch at a time.",
+            "input_schema": { "type": "object", "required": ["file"], "properties": {
+                "file": { "type": "string", "description": "The file's id, from the message it came with." },
+                "from": { "type": "integer", "description": "The character to start from, for what follows an earlier stretch." } } },
+        }));
+        offered.push(json!({
+            "name": "statement_keep",
+            "description": "Keep the lines of a statement the person handed over, of a card or an account, as their transactions. \
+                            For a file the box says reads as a statement: the box finds the lines itself, you need not read them. \
+                            Each line is kept once, however often this is called. Afterwards they are rows of `transaction`, for `query`.",
+            "input_schema": { "type": "object", "required": ["file", "account"], "properties": {
+                "file": { "type": "string", "description": "The file's id, from the message it came with." },
+                "account": { "type": "string", "description": "Which card or account it is, as the person calls it, such as `ING creditcard`. Ask them if they did not say and it is not plain from the file." },
+                "currency": { "type": "string", "description": "Three letters; EUR when left out." } } },
+        }));
+    }
     if talk.tell.is_some() {
         offered.push(json!({
             "name": "tell",
@@ -1570,6 +1589,14 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                     hub.bump();
                 }
                 saved
+            } else if talk.writes && name == "file_read" {
+                crate::files::file_read(&store, &args, ASK_MOST)
+            } else if talk.writes && name == "statement_keep" {
+                let kept = crate::files::statement_keep(&hub, &store, &args);
+                if kept.is_ok() {
+                    hub.bump();
+                }
+                kept
             } else if talk.writes && name == "view_save" {
                 crate::views::save(&hub, person_id, &store, &args, "model")
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
@@ -1683,6 +1710,8 @@ pub async fn chat(
          keep it with `save`, and propose a workflow on its `state` when they want to hear that they are behind or over. \
          When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \
          to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
+         When they hand you a file, the box has read it and says with their message what it made of it: read its text with `file_read` when you need what it says; \
+         when it reads as a statement and they want it kept or counted, keep its lines with `statement_keep` and say how many there were and over which days. \
          When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
          A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \

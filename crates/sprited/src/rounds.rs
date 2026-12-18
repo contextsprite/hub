@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(info(&store).today, 3);
 
         // The person answers in the thread: the model has what it told them before it.
-        crate::chat::say(&hub, &person, &store, &made.thread, "How should I pay it?").unwrap();
+        crate::chat::say(&hub, &person, &store, &made.thread, "How should I pay it?", &[]).unwrap();
         for _ in 0..200 {
             if store
                 .chat(&made.thread, 0, 10)
@@ -412,7 +412,7 @@ mod tests {
         let last = asked.lock().unwrap().last().cloned().unwrap();
         assert!(last["system"].as_str().unwrap().contains("The plumber's invoice was due last week."));
         assert_eq!(last["messages"].as_array().unwrap().len(), 1);
-        assert!(crate::chat::say(&hub, &person, &store, "thr_gone", "Hello").is_err());
+        assert!(crate::chat::say(&hub, &person, &store, "thr_gone", "Hello", &[]).is_err());
 
         // New transactions go through the money rules first: what they find
         // is shown to the model, and the subscriptions are kept as a table.

@@ -294,6 +294,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS threads (
                id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
                by TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS files (
+               id TEXT PRIMARY KEY, at INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+               size INTEGER NOT NULL, body BLOB NOT NULL, text TEXT NOT NULL, about TEXT NOT NULL,
+               seq INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS decisions (
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
@@ -1149,12 +1153,79 @@ impl Store {
             steps: serde_json::from_value(extra["steps"].clone()).unwrap_or_default(),
             waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
             thread: r.get(6)?,
+            files: serde_json::from_value(extra["files"].clone()).unwrap_or_default(),
         })
     }
 
-    /// Keep what the person said, in a thread ("" is the main conversation).
-    pub fn chat_say(&self, thread: &str, text: &str) -> Result<sprite_proto::ChatMessage> {
-        self.chat_put(thread, "you", text, "")
+    /// Keep what the person said, in a thread ("" is the main
+    /// conversation), with the files they handed over with it.
+    pub fn chat_say(&self, thread: &str, text: &str, files: &[sprite_proto::ChatFile]) -> Result<sprite_proto::ChatMessage> {
+        let said = self.chat_put(thread, "you", text, "")?;
+        if files.is_empty() {
+            return Ok(said);
+        }
+        {
+            let db = self.db();
+            db.execute(
+                "UPDATE chat SET extra = ?2 WHERE seq = ?1",
+                rusqlite::params![said.seq as i64, serde_json::json!({ "files": files }).to_string()],
+            )?;
+            for file in files {
+                db.execute("UPDATE files SET seq = ?2 WHERE id = ?1", rusqlite::params![file.id, said.seq as i64])?;
+            }
+        }
+        self.chat_one(said.seq)
+    }
+
+    // ---- files handed over in a conversation ----
+
+    /// Keep a file: its bytes, the text the box read out of it, and what
+    /// the box made of it. Files that were sent but never said anything
+    /// with go after a day.
+    pub fn file_add(&self, name: &str, kind: &str, body: &[u8], text: &str, about: &str) -> Result<sprite_proto::ChatFile> {
+        let id = sprite_proto::new_id("file");
+        let now = crate::now() as i64;
+        let db = self.db();
+        db.execute("DELETE FROM files WHERE seq = 0 AND at < ?1", [now - 86_400])?;
+        db.execute(
+            "INSERT INTO files (id, at, name, kind, size, body, text, about) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![id, now, name, kind, body.len() as i64, body, text, about],
+        )?;
+        Ok(sprite_proto::ChatFile {
+            id,
+            name: name.into(),
+            kind: kind.into(),
+            size: body.len() as u64,
+            about: about.into(),
+        })
+    }
+
+    pub fn file(&self, id: &str) -> Result<Option<sprite_proto::ChatFile>> {
+        Ok(self
+            .db()
+            .query_row("SELECT id, name, kind, size, about FROM files WHERE id = ?1", [id], |r| {
+                Ok(sprite_proto::ChatFile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    size: r.get::<_, i64>(3)? as u64,
+                    about: r.get(4)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// The text the box read out of a file.
+    pub fn file_text(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db().query_row("SELECT text FROM files WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// A file's name and bytes, as they were handed over.
+    pub fn file_body(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .db()
+            .query_row("SELECT name, body FROM files WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
     }
 
     /// Something the box says by itself, not in answer.
@@ -1239,6 +1310,7 @@ impl Store {
     pub fn chat_clear(&self, thread: &str) -> Result<()> {
         {
             let db = self.db();
+            db.execute("DELETE FROM files WHERE seq IN (SELECT seq FROM chat WHERE thread = ?1)", [thread])?;
             db.execute("DELETE FROM chat WHERE thread = ?1", [thread])?;
             db.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
         }

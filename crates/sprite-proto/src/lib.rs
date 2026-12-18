@@ -952,6 +952,31 @@ pub struct ChatSay {
     /// The thread it is said in; empty: the main conversation.
     #[serde(default)]
     pub thread: String,
+    /// Files handed over with it, by the ids the box gave them.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// A file the person hands to their box in a conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileUp {
+    pub name: String,
+    /// The file's bytes, base64.
+    pub data: String,
+}
+
+/// A file kept on the box with the message it came with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFile {
+    pub id: String,
+    pub name: String,
+    /// What it is, in a word: PDF, CSV, text, or the ending of its name.
+    pub kind: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// What the box made of it, in a sentence; empty when it cannot read it.
+    #[serde(default)]
+    pub about: String,
 }
 
 /// Something that waits for the person's yes because of what was said:
@@ -983,6 +1008,9 @@ pub struct ChatMessage {
     /// The thread it belongs to; empty: the main conversation.
     #[serde(default)]
     pub thread: String,
+    /// The files the person handed over with it.
+    #[serde(default)]
+    pub files: Vec<ChatFile>,
 }
 
 /// A conversation of its own beside the main one: the person opened it,
