@@ -1321,6 +1321,27 @@ impl Store {
         Ok(())
     }
 
+    /// Every item of a kind, whoever brought it in: its external id and
+    /// its fields as JSON, the latest first.
+    pub fn items_of(&self, kind: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT external_id, payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY occurred_at DESC LIMIT ?2")?;
+        let rows = stmt.query_map(rusqlite::params![kind, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The external ids of the items of a kind that sources brought in
+    /// between two change numbers.
+    pub fn news_ids(&self, kind: &str, after: u64, upto: u64) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT i.external_id FROM changes c JOIN items i ON i.id = c.id
+             WHERE c.seq > ?2 AND c.seq <= ?3 AND c.type = ?1 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![kind, after as i64, upto as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- views ----
 
     pub fn view_put(&self, id: &str, title: &str, about: &str, queries: &str, html: &str, by: &str) -> Result<()> {

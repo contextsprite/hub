@@ -9,6 +9,7 @@ pub mod keeper;
 pub mod lease;
 pub mod mcp;
 pub mod model;
+pub mod money;
 pub mod oauth;
 pub mod plugins;
 pub mod push;

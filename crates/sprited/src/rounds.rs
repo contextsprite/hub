@@ -156,6 +156,22 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
             shown.push_str(&format!("- {}\n", title.chars().take(160).collect::<String>()));
         }
     }
+    // New transactions are first put to the fixed money rules; what they
+    // find is shown beside the titles.
+    if news.iter().any(|(kind, ..)| kind == "transaction") {
+        let ids = store.news_ids("transaction", looked, upto).unwrap_or_default();
+        let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+        let today = chrono::DateTime::from_timestamp(crate::now() as i64 + offset * 60, 0)
+            .map(|t| t.date_naive())
+            .unwrap_or_default();
+        let warnings = crate::money::check(&store, &ids, today);
+        if !warnings.is_empty() {
+            shown.push_str("\nFixed rules over the bank transactions found this in the new ones (each is worth a look, not each worth telling):\n");
+            for warning in &warnings {
+                shown.push_str(&format!("- {warning}\n"));
+            }
+        }
+    }
     let before = crate::model::used(&store);
     let told: Mutex<String> = Mutex::new(String::new());
     let tell = {
@@ -385,6 +401,39 @@ mod tests {
         assert!(last["system"].as_str().unwrap().contains("The plumber's invoice was due last week."));
         assert_eq!(last["messages"].as_array().unwrap().len(), 1);
         assert!(crate::chat::say(&hub, &person, &store, "thr_gone", "Hello").is_err());
+
+        // New transactions go through the money rules first: what they find
+        // is shown to the model, and the subscriptions are kept as a table.
+        let pay = |id: &str, day: &str, amount: f64, who: &str| {
+            let fields = json!({ "day": day, "amount": amount, "currency": "EUR", "counterparty": who }).to_string();
+            store.item_put("src_bank", "", "transaction", id, 1, who, "", &fields).unwrap();
+        };
+        for (id, day) in [("t1", "2026-08-03"), ("t2", "2026-09-03"), ("t3", "2026-10-03")] {
+            pay(id, day, -12.99, "Streaming BV");
+        }
+        store.set_meta(LOOKED, &store.last_seq().unwrap().to_string()).unwrap();
+        set(
+            &store,
+            &Rounds {
+                from_hour: 0,
+                to_hour: 24,
+                most_a_day: 9,
+                ..Rounds::default()
+            },
+        )
+        .unwrap();
+        pay("t4", "2026-11-03", -15.99, "Streaming BV");
+        run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        let shown = asked.lock().unwrap().last().cloned().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(shown.contains("- Streaming BV charged €15.99 on 2026-11-03, usually €12.99."), "{shown}");
+        let subs = store.items_of("subscription", 10).unwrap();
+        assert_eq!(subs.len(), 1, "{subs:?}");
+        assert!(subs[0].1.contains("monthly"), "{subs:?}");
+        // The same warning is not given twice.
+        assert!(crate::money::check(&store, &["t4".to_string()], chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap()).is_empty());
 
         // Read, it is no longer unread; forgotten, the thread is gone.
         store.thread_seen(&made.thread).unwrap();
