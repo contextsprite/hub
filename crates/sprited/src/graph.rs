@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use crate::store::Store;
 
 const SEQ: &str = "graph_seq";
+const MARK: &str = "graph_mark";
 const KINDS: [&str; 3] = ["email", "transaction", "event"];
 /// Addresses at these belong to whoever writes, not to an organisation.
 const PROVIDERS: [&str; 22] = [
@@ -106,8 +107,44 @@ struct Seen {
     role: &'static str,
 }
 
+/// What the rules need to know about the person: their own addresses,
+/// which are nobody to look up, and whose address is whose in their
+/// contacts, so that someone with several addresses is one person.
+#[derive(Default)]
+struct Known {
+    own: std::collections::HashSet<String>,
+    contacts: std::collections::HashMap<String, String>,
+}
+
+impl Known {
+    fn of(store: &Store) -> anyhow::Result<Known> {
+        let mut known = Known::default();
+        for source in store.sources()? {
+            let settings: Value = serde_json::from_str(&source.settings).unwrap_or_default();
+            if let Some(user) = settings["user"].as_str().map(|u| u.trim().to_lowercase()).filter(|u| u.contains('@')) {
+                known.own.insert(user);
+            }
+        }
+        let db = store.db();
+        let mut stmt = db.prepare("SELECT w.way, c.name FROM contact_ways w JOIN contacts c ON c.id = w.contact WHERE w.way LIKE 'e:%' AND c.name != ''")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (way, name) in rows.flatten() {
+            known.contacts.insert(way[2..].to_string(), name);
+        }
+        Ok(known)
+    }
+
+    /// What these rules were drawn with: when it changes, the graph is drawn again.
+    fn mark(&self, store: &Store) -> String {
+        let mut own: Vec<&String> = self.own.iter().collect();
+        own.sort();
+        let at = store.meta("contacts_at").ok().flatten().unwrap_or_default();
+        format!("2|{at}|{}", own.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(","))
+    }
+}
+
 /// Who and what an item mentions.
-fn seen_in(kind: &str, fields: &Value) -> Vec<Seen> {
+fn seen_in(kind: &str, fields: &Value, known: &Known) -> Vec<Seen> {
     let mut out = Vec::new();
     match kind {
         "email" => {
@@ -115,9 +152,19 @@ fn seen_in(kind: &str, fields: &Value) -> Vec<Seen> {
                 for one in fields[list].as_array().into_iter().flatten() {
                     let address = one["address"].as_str().unwrap_or("").trim().to_lowercase();
                     let Some((local, domain)) = address.split_once('@') else { continue };
+                    if known.own.contains(&address) {
+                        continue;
+                    }
                     let name = one["name"].as_str().unwrap_or("").trim().to_string();
                     let org = org_of_domain(domain);
-                    if !machine(local) {
+                    if let Some(contact) = known.contacts.get(&address) {
+                        out.push(Seen {
+                            kind: "person",
+                            key: format!("c:{}", contact.to_lowercase()),
+                            name: contact.clone(),
+                            role,
+                        });
+                    } else if !machine(local) {
                         out.push(Seen {
                             kind: "person",
                             key: format!("e:{address}"),
@@ -167,6 +214,17 @@ fn seen_in(kind: &str, fields: &Value) -> Vec<Seen> {
 /// Take in what came since the last time: at most `most` changes. Says
 /// how many items were read.
 pub fn grow(store: &Store, most: usize) -> anyhow::Result<usize> {
+    let known = Known::of(store)?;
+    let mark = known.mark(store);
+    if store.meta(MARK)?.as_deref() != Some(mark.as_str()) {
+        // The person's addresses or contacts changed: who is who is drawn
+        // again from the start. What the person said about someone stays.
+        let db = store.db();
+        db.execute_batch("DELETE FROM graph_link; DELETE FROM graph_entity WHERE id NOT IN (SELECT subject FROM graph_fact);")?;
+        drop(db);
+        store.set_meta(SEQ, "0")?;
+        store.set_meta(MARK, &mark)?;
+    }
     let mut seq = store.meta(SEQ)?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let mut read = 0;
     while read < most {
@@ -190,7 +248,7 @@ pub fn grow(store: &Store, most: usize) -> anyhow::Result<usize> {
                     .optional()?;
                 let Some((at, payload, 0)) = item else { continue };
                 let fields: Value = serde_json::from_str(&payload).unwrap_or_default();
-                for seen in seen_in(&change.kind, &fields) {
+                for seen in seen_in(&change.kind, &fields, &known) {
                     tx.execute(
                         "INSERT INTO graph_entity (kind, name, key) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO UPDATE SET
                          name = CASE WHEN graph_entity.name = '' OR graph_entity.name LIKE '%@%' THEN excluded.name ELSE graph_entity.name END",
@@ -229,16 +287,29 @@ pub fn about(store: &Store, who: &str) -> anyhow::Result<Value> {
         "SELECT e.id, e.kind, e.name, e.key, (SELECT count(*) FROM graph_link l WHERE l.entity = e.id) AS n FROM graph_entity e
          WHERE e.name LIKE '%' || ?1 || '%' OR e.key = 'e:' || lower(?1) OR e.key = 'o:' || lower(?1)
             OR e.id IN (SELECT subject FROM graph_fact WHERE value LIKE '%' || ?1 || '%')
-         ORDER BY n DESC LIMIT 5",
+         ORDER BY n DESC LIMIT 8",
     )?;
     let found: Vec<(i64, String, String, String, i64)> = stmt
         .query_map([who], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
     for (id, kind, name, key, n) in found {
+        // One nothing mentions any more and nothing was said about is not known.
+        let spoken: i64 = db.query_row("SELECT count(*) FROM graph_fact WHERE subject = ?1", [id], |r| r.get(0))?;
+        if (n == 0 && spoken == 0) || out.len() >= 5 {
+            continue;
+        }
         let mut one = Map::new();
         one.insert("kind".into(), json!(if kind == "org" { "organisation" } else { kind.as_str() }));
         one.insert("name".into(), json!(name));
+        if let Some(contact) = key.strip_prefix("c:") {
+            let mut ways = db.prepare(
+                "SELECT substr(w.way, 3) FROM contact_ways w JOIN contacts c ON c.id = w.contact WHERE c.name = ?1 COLLATE NOCASE AND w.way LIKE 'e:%'",
+            )?;
+            let addresses: Vec<String> = ways.query_map([contact], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            one.insert("in_their_contacts".into(), json!(true));
+            one.insert("addresses".into(), json!(addresses));
+        }
         if let Some(address) = key.strip_prefix("e:") {
             one.insert("address".into(), json!(address));
             if let Ok(Some((known, org))) = store_contact(&db, address) {
@@ -422,12 +493,43 @@ mod tests {
         fact(&store, "Dr. Bakker", "person", "is my", "dentist").unwrap();
         assert_eq!(about(&store, "sister").unwrap()["found"][0]["the_person_said"][0]["value"], "sister");
         assert_eq!(about(&store, "bakker").unwrap()["found"][0]["times_in_all"], 0);
+        assert!(about(&store, "nobody at all").unwrap()["found"].as_array().unwrap().is_empty());
         fact(&store, "Anna de Vries", "person", "is my", "").unwrap();
         assert!(about(&store, "anna").unwrap()["found"][0].get("the_person_said").is_none());
+
+        // Their own address is nobody to look up; in the test it is not known as theirs yet.
+        assert!(!about(&store, "me@example.org").unwrap()["found"].as_array().unwrap().is_empty());
+        store
+            .source_add("src_mail", "mail", "Mail", &json!({ "user": "ME@example.org" }).to_string(), "")
+            .unwrap();
+        // Someone in the contacts is one person, whichever address they write from.
+        put(
+            "email",
+            "m4",
+            "From home",
+            json!({ "from": [{ "name": "A.", "address": "anna.home@example.com" }], "to": me }),
+        );
+        let anna = sprite_proto::Contact {
+            name: "Anna de Vries".into(),
+            emails: vec!["anna@example.com".into(), "anna.home@example.com".into()],
+            ..Default::default()
+        };
+        store.contacts_set(&[anna]).unwrap();
+        grow(&store, 1000).unwrap();
+        assert!(about(&store, "me@example.org").unwrap()["found"].as_array().unwrap().is_empty());
+        let found = about(&store, "anna").unwrap();
+        assert_eq!(found["found"].as_array().unwrap().len(), 1, "{found}");
+        let one = &found["found"][0];
+        assert_eq!(
+            (one["times_in_all"].as_i64(), one["in_their_contacts"].as_bool()),
+            (Some(3), Some(true)),
+            "{one}"
+        );
+        assert_eq!(one["addresses"].as_array().unwrap().len(), 2);
 
         // A mail that goes takes its links with it.
         store.items_keep("src", "email", &["m3".to_string()]).unwrap();
         grow(&store, 1000).unwrap();
-        assert!(about(&store, "anna").unwrap()["found"][0]["times_in_all"] == 0);
+        assert!(about(&store, "anna").unwrap()["found"].as_array().unwrap().is_empty());
     }
 }
