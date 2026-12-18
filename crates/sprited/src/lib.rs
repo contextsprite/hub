@@ -4,6 +4,7 @@
 pub mod api;
 pub mod browser;
 pub mod chat;
+pub mod goals;
 pub mod hub;
 pub mod keeper;
 pub mod lease;

@@ -12,10 +12,10 @@ use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, W
 use crate::now;
 
 /// Types a person can always write themselves, with no source connected.
-pub const OWN_TYPES: [&str; 5] = ["note", "task", "list_item", "reminder", "chore"];
+pub const OWN_TYPES: [&str; 6] = ["note", "task", "list_item", "reminder", "chore", "goal"];
 /// Of those, the ones whose coming due, and whose changes, are events
 /// a workflow can start from.
-pub const OWN_EVENTS: [&str; 3] = ["reminder", "chore", "task"];
+pub const OWN_EVENTS: [&str; 4] = ["reminder", "chore", "task", "goal"];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);

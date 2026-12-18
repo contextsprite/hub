@@ -123,7 +123,7 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "save",
-            "Create a note, task, list item, reminder or chore in the person's own store. A reminder is one line the person wants to be reminded of: its `title`, and in `fields` a `due_at` if it is for a day or time; it shows in their daily report until its `status` is `done`. A chore is something to do again and again, such as putting the bins out: its `title`, and in `fields` a `due_at` for the next time and `every` for how often (a length: 7d, 2w, 28d), with `from_done`: true when the next time counts from when it was done, as a haircut does. Setting a chore's, or a repeating reminder's, `status` to `done` (with `update`) makes it open again and due the next time; `done_at` and `times` say when and how often it was done. The text is simple Markdown: headings, lists, `- [ ]` tasks, quotes, code. To change an existing item use `update`, never `save`.",
+            "Create a note, task, list item, reminder or chore in the person's own store. A reminder is one line the person wants to be reminded of: its `title`, and in `fields` a `due_at` if it is for a day or time; it shows in their daily report until its `status` is `done`. A chore is something to do again and again, such as putting the bins out: its `title`, and in `fields` a `due_at` for the next time and `every` for how often (a length: 7d, 2w, 28d), with `from_done`: true when the next time counts from when it was done, as a haircut does. Setting a chore's, or a repeating reminder's, `status` to `done` (with `update`) makes it open again and due the next time; `done_at` and `times` say when and how often it was done. A goal is something they want to hold to, counted by the box: its `title`, and in `fields` `per` (day, week or month), a number as `at_least` or `at_most`, and `counts`: one SQL question giving one number for a period, with {from} and {to} where the period's first day and the day after its last go, as in `SELECT count(DISTINCT date(at)) FROM workout WHERE at >= '{from}' AND at < '{to}'` (try it with `query` first, with real days). The box keeps `value` and `state` (met, on_track, behind, over) in the goal; a workflow can start on `{item: goal, where: state is behind}`. The text is simple Markdown: headings, lists, `- [ ]` tasks, quotes, code. To change an existing item use `update`, never `save`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1578,6 +1578,8 @@ pub async fn chat(
          and when they want something to happen by itself later, write a workflow with `workflow_propose`. \
          Something to do again and again is a chore: keep it with `save`, mark it done with `update` when they say they did it, \
          and when they want to be nudged about chores or reminders, propose a workflow that starts when one comes due. \
+         Something they want to hold to, such as training four times a week or spending at most so much on takeaway a month, is a goal: \
+         keep it with `save`, and propose a workflow on its `state` when they want to hear that they are behind or over. \
          When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \
          to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
          When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \

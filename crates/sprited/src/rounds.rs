@@ -207,6 +207,15 @@ pub fn spawn(hub: Arc<Hub>) {
         loop {
             tokio::time::sleep(Duration::from_secs(tick)).await;
             for (person_id, store) in hub.open_people() {
+                if crate::goals::due(&store) {
+                    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i32>().ok()).unwrap_or(0);
+                    let zone = chrono::FixedOffset::east_opt(offset * 60).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+                    match crate::goals::count(&hub, &person_id, &store, chrono::Utc::now().with_timezone(&zone)) {
+                        Ok(0) => {}
+                        Ok(_) => hub.bump(),
+                        Err(e) => eprintln!("sprited: the goals could not be counted ({e})"),
+                    }
+                }
                 if let Some(why) = due(&store) {
                     if let Err(e) = run(hub.clone(), person_id, store, why).await {
                         eprintln!("sprited: a round could not be made ({e})");
