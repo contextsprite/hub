@@ -131,6 +131,14 @@ async fn reminders_and_chores_start_workflows() {
     assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", open[0].id), Some(json!({}))).await.0, 200);
     assert!(phone.get::<Vec<Todo>>("/v1/todo").await.is_empty());
 
+    // An assistant can write such a workflow too: what the person keeps needs no source to start one.
+    let simple = json!({
+        "name": "Chore done", "events": { "DONE": { "item": "chore", "where": { "field": "status", "value": "done", "op": "eq" } } },
+        "start": { "on": ["DONE"] }, "initial": "END", "states": { "END": { "final": true } },
+    });
+    let said = agent.call("workflow_propose", json!({ "workflow": simple })).await;
+    assert!(said.to_string().contains("Chore done"), "{said}");
+
     // A chore every week, due an hour ago. Done, it is open again and due
     // a week after it was due; when and how often it was done is kept.
     let was_due = now() - 3600;

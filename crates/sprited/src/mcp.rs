@@ -892,7 +892,8 @@ impl SpriteMcp {
                 .list()
                 .iter()
                 .any(|p| p.writes.iter().any(|k| k == kind) && sources.iter().any(|s| s.connector == p.id));
-            if !connected && !kept.iter().any(|k| k == kind) {
+            // What the person keeps themselves needs no source.
+            if !connected && !kept.iter().any(|k| k == kind) && !crate::store::OWN_EVENTS.contains(&kind) {
                 return Err(format!("no source of this person brings in `{kind}`, so nothing would ever start this"));
             }
         }
