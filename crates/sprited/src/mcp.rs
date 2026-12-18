@@ -1476,6 +1476,33 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 "radius_m": { "type": "number", "description": "How far around it counts as there: 100 to 2000, 150 if left out." } } },
         }));
     }
+    // What came in since is in the graph before it is asked.
+    // Only where the person talks with the box or the box looks around by
+    // itself: a question asked for a workflow keeps its short, fixed list.
+    let graph = talk.writes || talk.tell.is_some();
+    if graph {
+        let _ = crate::graph::grow(&store, 2000);
+    }
+    offered.extend(graph.then(|| json!({
+        "name": "about",
+        "description": "What the box knows about someone or something the person deals with: a person, an organisation or a place, by a name, part of one, or an email address. \
+                        For each match: how often and when they turn up in mail, bank transactions and the calendar and as what, the latest items (read one with `get`), \
+                        who or what they often come with, and what the person said about them. Use it before answering who someone is, what a company is to them, \
+                        or when something arrives from a name you want to place. Drawn by fixed rules from what the sources brought in; nothing here is a guess by a model.",
+        "input_schema": { "type": "object", "required": ["who"], "properties": { "who": { "type": "string" } } },
+    })));
+    if talk.writes {
+        offered.push(json!({
+            "name": "fact_save",
+            "description": "Keep something the person tells you about someone or something, so it is known later: \"Anna is my sister\" is about Anna, relation `is my`, value `sister`; \
+                            \"Jordan works at Supabase\" is relation `works at`, value `Supabase`. Use the name as `about` gives it when they are known. \
+                            The same relation again replaces the value; an empty value forgets it. Only what the person said, never what you infer.",
+            "input_schema": { "type": "object", "required": ["about", "relation", "value"], "properties": {
+                "about": { "type": "string", "description": "Their name, or their email address." },
+                "kind": { "type": "string", "enum": ["person", "organisation", "place"] },
+                "relation": { "type": "string" }, "value": { "type": "string" } } },
+        }));
+    }
     if store.contacts_info().is_ok_and(|c| c.count > 0) {
         offered.push(json!({
             "name": "who_is",
@@ -1528,7 +1555,14 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
             let name = block["name"].as_str().unwrap_or("").to_string();
             let args = block["input"].as_object().cloned().unwrap_or_default();
-            let result: ToolResult = if name == "who_is" {
+            let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let result: ToolResult = if graph && name == "about" {
+                crate::graph::about(&store, &word("who")).map_err(|e| e.to_string())
+            } else if talk.writes && name == "fact_save" {
+                crate::graph::fact(&store, &word("about"), &word("kind"), &word("relation"), &word("value"))
+                    .map(Value::String)
+                    .map_err(|e| e.to_string())
+            } else if name == "who_is" {
                 who_is(&store, &args)
             } else if talk.writes && name == "place_save" {
                 let saved = place_save(&hub, &store, &args);
@@ -1644,6 +1678,7 @@ pub async fn chat(
          and when they want something to happen by itself later, write a workflow with `workflow_propose`. \
          Something to do again and again is a chore: keep it with `save`, mark it done with `update` when they say they did it, \
          and when they want to be nudged about chores or reminders, propose a workflow that starts when one comes due. \
+         When they tell you who someone is to them or what a company is for, keep it with `fact_save`; ask `about` to place a name. \
          Something they want to hold to, such as training four times a week or spending at most so much on takeaway a month, is a goal: \
          keep it with `save`, and propose a workflow on its `state` when they want to hear that they are behind or over. \
          When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \

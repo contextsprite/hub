@@ -207,6 +207,9 @@ pub fn spawn(hub: Arc<Hub>) {
         loop {
             tokio::time::sleep(Duration::from_secs(tick)).await;
             for (person_id, store) in hub.open_people() {
+                if let Err(e) = crate::graph::grow(&store, 2000) {
+                    eprintln!("sprited: the graph could not take in what is new ({e})");
+                }
                 if crate::goals::due(&store) {
                     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i32>().ok()).unwrap_or(0);
                     let zone = chrono::FixedOffset::east_opt(offset * 60).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());

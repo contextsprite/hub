@@ -298,6 +298,14 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
                state TEXT NOT NULL, tokens INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS graph_entity (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
+             CREATE TABLE IF NOT EXISTS graph_link (
+               entity INTEGER NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL, role TEXT NOT NULL, at INTEGER NOT NULL,
+               PRIMARY KEY (entity, item, role));
+             CREATE INDEX IF NOT EXISTS graph_link_item ON graph_link(item);
+             CREATE TABLE IF NOT EXISTS graph_fact (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, subject INTEGER NOT NULL, relation TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS contacts (
                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, org TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS contact_ways (way TEXT NOT NULL, contact INTEGER NOT NULL);
