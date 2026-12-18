@@ -258,14 +258,17 @@ struct Caller {
     info: AgentInfo,
     store: Arc<Store>,
     /// The person's own model on their own box: it may read everything,
-    /// and change nothing.
+    /// and change nothing,
     own: bool,
+    /// unless it is in conversation with the person: then it also writes
+    /// for them. What leaves the box still waits for their yes.
+    writes: bool,
 }
 
 impl Caller {
     fn granted(&self, kind: &str, write: bool) -> bool {
         if self.own {
-            return !write;
+            return !write || self.writes;
         }
         self.info
             .grants
@@ -836,6 +839,7 @@ impl SpriteMcp {
             info,
             store,
             own: false,
+            writes: false,
         })
     }
 }
@@ -922,6 +926,7 @@ impl ServerHandler for SpriteMcp {
             info,
             store,
             own: false,
+            writes: false,
         };
         if !built_in {
             // A tool from one of the person's plugins: the connector answers.
@@ -956,20 +961,7 @@ impl ServerHandler for SpriteMcp {
         let (tool_name, call_args) = (name.clone(), args.clone());
         // Database work is blocking; keep it off the async workers.
         let (caller, result) = tokio::task::spawn_blocking(move || {
-            let result = match tool_name.as_str() {
-                "schema" => hub.schema(&caller),
-                "search" => hub.search(&caller, &call_args),
-                "get" => hub.get(&caller, &call_args),
-                "save" => hub.save(&caller, &call_args),
-                "update" => hub.update(&caller, &call_args),
-                "sources" => hub.sources(&caller),
-                "refresh" => hub.refresh(&caller, &call_args),
-                "send_email" => hub.send_email(&caller, &call_args),
-                "request_status" => hub.request_status(&caller, &call_args),
-                "workflows" => hub.workflows(&caller),
-                "workflow_propose" => hub.workflow_propose(&caller, &call_args),
-                _ => Err("unknown tool".to_string()),
-            };
+            let result = hub.built_in(&caller, &tool_name, &call_args);
             (caller, result)
         })
         .await
@@ -1024,22 +1016,69 @@ async fn act(
     }
 }
 
-/// The tools the person's own model may use to answer them: reading only.
+impl SpriteMcp {
+    /// Run one of the box's own tools for whoever calls.
+    fn built_in(&self, caller: &Caller, tool: &str, args: &Map<String, Value>) -> ToolResult {
+        match tool {
+            "schema" => self.schema(caller),
+            "search" => self.search(caller, args),
+            "get" => self.get(caller, args),
+            "save" => self.save(caller, args),
+            "update" => self.update(caller, args),
+            "sources" => self.sources(caller),
+            "refresh" => self.refresh(caller, args),
+            "send_email" => self.send_email(caller, args),
+            "request_status" => self.request_status(caller, args),
+            "workflows" => self.workflows(caller),
+            "workflow_propose" => self.workflow_propose(caller, args),
+            _ => Err("unknown tool".to_string()),
+        }
+    }
+}
+
+/// The tools the person's own model may use to answer a spoken question:
+/// reading only.
 const ASK_TOOLS: [&str; 4] = ["schema", "search", "get", "sources"];
 /// The most turns one question may take, and the most of one tool's
 /// answer that goes to the model, in characters.
 const ASK_TURNS: usize = 8;
+const CHAT_TURNS: usize = 16;
 const ASK_MOST: usize = 20_000;
 
-/// Answer a question the person asks their box, by voice or in the app:
-/// the model on the box reads what it needs with the tools an assistant
-/// has, reading only, and answers in a sentence or two. The question and
-/// every tool's answer that goes to the model is kept in the access log.
-pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &str) -> Result<String, String> {
-    let question = question.trim();
-    if question.is_empty() {
-        return Err("ask something".into());
-    }
+/// One use of a tool while the box's model worked on an answer.
+pub struct Step {
+    pub tool: String,
+    pub ok: bool,
+    /// What the tool gave, as the model got it.
+    pub gave: String,
+}
+
+/// How the box's own model is asked.
+struct Talk<'a> {
+    /// What asks, for the access log: `ask` or `chat`.
+    by: &'a str,
+    system: String,
+    messages: Vec<Value>,
+    /// Which of the box's own tools it gets; `None` is all of them.
+    only: Option<&'a [&'a str]>,
+    /// Whether it may also write and do things for the person.
+    writes: bool,
+    turns: usize,
+    effort: &'a str,
+    /// Told after each tool it used, with all of them so far.
+    seen: Option<&'a (dyn Fn(&[Step]) + Send + Sync)>,
+}
+
+/// The person's local time now, written as if UTC, without the Z.
+fn local_now(store: &Store) -> String {
+    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+    iso((crate::now() as i64 + offset * 60).max(0) as u64).trim_end_matches('Z').to_string()
+}
+
+/// The box's model works on an answer for its person: it uses the tools
+/// an assistant has until it has something to say. Everything that goes
+/// to the model is kept in the access log.
+async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>) -> Result<(String, Vec<Step>), String> {
     if !crate::model::has(&store) {
         return Err("this box has no model key yet. Add one under Settings, Model.".into());
     }
@@ -1056,10 +1095,16 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         },
         store: store.clone(),
         own: true,
+        writes: talk.writes,
     };
+    let own: Vec<String> = tools()
+        .into_iter()
+        .filter(|t| talk.only.is_none_or(|only| only.contains(&t.name.as_ref())))
+        .map(|t| t.name.to_string())
+        .collect();
     let mut offered: Vec<Value> = tools()
         .into_iter()
-        .filter(|t| ASK_TOOLS.contains(&t.name.as_ref()))
+        .filter(|t| own.iter().any(|name| name == t.name.as_ref()))
         .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": Value::Object((*t.input_schema).clone()) }))
         .collect();
     let plugin_tools = caller.plugin_tools();
@@ -1073,36 +1118,17 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
             json!({ "name": name, "description": format!("{} From the person's {} source.{}", action.about, plugin.name, waits(action)), "input_schema": schema }),
         );
     }
-    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-    let local = iso((crate::now() as i64 + offset * 60).max(0) as u64);
-    let system = format!(
-        "You answer a question from the person this Sprite box belongs to, out of their own data on it. \
-         Look things up with the tools before answering; call `schema` first if you do not know what is here. \
-         The answer is spoken aloud: one to three plain sentences, no lists, no markup, no links. \
-         If the box does not hold the answer, say so in a sentence. You change nothing on the box itself. \
-         A tool that does something, such as switching a light, is for when they ask for just that; \
-         if its answer says it is waiting, tell them it waits for their yes in the Sprite app. \
-         Their local time now is {} (written as if UTC).",
-        local.trim_end_matches('Z')
-    );
-    let _ = store.log_access(
-        "model",
-        &model,
-        "ask",
-        &question.chars().take(120).collect::<String>(),
-        true,
-        &format!("{system}\n\n{question}"),
-    );
-    let mut messages = vec![json!({ "role": "user", "content": question })];
+    let mut messages = talk.messages;
     let sprite = SpriteMcp { hub: hub.clone() };
     let caller = Arc::new(caller);
-    for _ in 0..ASK_TURNS {
+    let mut steps = Vec::new();
+    for _ in 0..talk.turns {
         let body = json!({
-            "max_tokens": 4000,
-            "system": system,
+            "max_tokens": if talk.writes { 8000 } else { 4000 },
+            "system": talk.system,
             "messages": messages,
             "tools": offered,
-            "output_config": { "effort": "low" },
+            "output_config": { "effort": talk.effort },
         });
         let answer = hub.model_turn(&store, body).await?;
         let blocks = answer["content"].as_array().cloned().unwrap_or_default();
@@ -1111,9 +1137,13 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
             Some("tool_use") => {}
             _ => {
                 let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-                let text = text.join(" ").trim().to_string();
+                let text = text.join(if talk.writes { "\n\n" } else { " " }).trim().to_string();
                 hub.bump();
-                return if text.is_empty() { Err("the model gave no answer".into()) } else { Ok(text) };
+                return if text.is_empty() {
+                    Err("the model gave no answer".into())
+                } else {
+                    Ok((text, steps))
+                };
             }
         }
         let mut results = Vec::new();
@@ -1122,16 +1152,11 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
             let args = block["input"].as_object().cloned().unwrap_or_default();
             let result: ToolResult = if let Some((_, plugin, action, source)) = plugin_tools.iter().find(|(tool, ..)| *tool == name) {
                 act(&hub, &caller, plugin, source, action, &args).await.map(Value::String)
-            } else if ASK_TOOLS.contains(&name.as_str()) {
+            } else if own.iter().any(|tool| *tool == name) {
                 let (sprite, caller, tool, call_args) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
-                tokio::task::spawn_blocking(move || match tool.as_str() {
-                    "schema" => sprite.schema(&caller),
-                    "search" => sprite.search(&caller, &call_args),
-                    "get" => sprite.get(&caller, &call_args),
-                    _ => sprite.sources(&caller),
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || sprite.built_in(&caller, &tool, &call_args))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
             } else {
                 Err(format!("there is no tool `{name}`"))
             };
@@ -1142,12 +1167,129 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
                 Err(text) => text,
             };
             let sent: String = sent.chars().take(ASK_MOST).collect();
-            let _ = store.log_access("model", &model, &format!("ask:{name}"), &detail(&name, &args), ok, &sent);
+            let _ = store.log_access("model", &model, &format!("{}:{name}", talk.by), &detail(&name, &args), ok, &sent);
             results.push(json!({ "type": "tool_result", "tool_use_id": block["id"], "content": sent, "is_error": !ok }));
+            steps.push(Step { tool: name, ok, gave: sent });
+            if let Some(seen) = talk.seen {
+                seen(&steps);
+            }
         }
         messages.push(json!({ "role": "assistant", "content": blocks }));
         messages.push(json!({ "role": "user", "content": results }));
+        // What a tool changed shows in the app while the answer is still on its way.
+        hub.bump();
     }
     hub.bump();
     Err("that took too many steps to answer; ask something narrower".into())
+}
+
+/// Answer a question the person asks their box by voice: the model on
+/// the box reads what it needs with the tools an assistant has, reading
+/// only, and answers in a sentence or two. The question and every tool's
+/// answer that goes to the model is kept in the access log.
+pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &str) -> Result<String, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("ask something".into());
+    }
+    if !crate::model::has(&store) {
+        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+    }
+    let system = format!(
+        "You answer a question from the person this Sprite box belongs to, out of their own data on it. \
+         Look things up with the tools before answering; call `schema` first if you do not know what is here. \
+         The answer is spoken aloud: one to three plain sentences, no lists, no markup, no links. \
+         If the box does not hold the answer, say so in a sentence. You change nothing on the box itself. \
+         A tool that does something, such as switching a light, is for when they ask for just that; \
+         if its answer says it is waiting, tell them it waits for their yes in the Sprite app. \
+         Their local time now is {} (written as if UTC).",
+        local_now(&store)
+    );
+    let _ = store.log_access(
+        "model",
+        &hub.model_name(&store),
+        "ask",
+        &question.chars().take(120).collect::<String>(),
+        true,
+        &format!("{system}\n\n{question}"),
+    );
+    let asked = Talk {
+        by: "ask",
+        system,
+        messages: vec![json!({ "role": "user", "content": question })],
+        only: Some(&ASK_TOOLS),
+        writes: false,
+        turns: ASK_TURNS,
+        effort: "low",
+        seen: None,
+    };
+    talk(hub, person_id, store, asked).await.map(|(text, _)| text)
+}
+
+/// Answer the person in their conversation with the box. `said` is the
+/// conversation so far, oldest first, as (whether the person said it,
+/// the words); it ends with what the person said last. Here the model
+/// has every tool an assistant has and may write for the person; what
+/// leaves the box still waits for their yes.
+pub async fn chat(
+    hub: Arc<Hub>,
+    person_id: &str,
+    store: Arc<Store>,
+    said: &[(bool, String)],
+    seen: impl Fn(&[Step]) + Send + Sync,
+) -> Result<(String, Vec<Step>), String> {
+    let system = format!(
+        "You are Sprite, the assistant that lives on this person's own box, talking with them in the Sprite app. \
+         The box holds their data: their notes, tasks, lists and reminders, and what their connected sources bring in, such as mail and calendar. \
+         Look things up with the tools before you answer about their data; call `schema` first if you do not know what is here, \
+         and say so plainly when the box does not hold something. \
+         Do what they ask with the tools: keep a note, a task or a reminder with `save`, change one with `update`, \
+         and when they want something to happen by itself later, write a workflow with `workflow_propose`. \
+         A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
+         the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
+         Write as in a chat: short and plain, the answer first. Simple Markdown is shown (bold, lists, links); no headings, no tables. \
+         Never show ids or raw tool output unless they ask. \
+         Their local time now is {} (written as if UTC).",
+        local_now(&store)
+    );
+    // The model's service wants the turns to alternate and to start with the person.
+    let mut messages: Vec<(bool, String)> = Vec::new();
+    for (person, words) in said.iter().skip_while(|(person, _)| !person) {
+        match messages.last_mut() {
+            Some((last, text)) if last == person => {
+                text.push_str("\n\n");
+                text.push_str(words);
+            }
+            _ => messages.push((*person, words.clone())),
+        }
+    }
+    let Some((true, last)) = messages.last() else {
+        return Err("say something".into());
+    };
+    let whole: Vec<String> = messages
+        .iter()
+        .map(|(person, words)| format!("{}: {words}", if *person { "They" } else { "You" }))
+        .collect();
+    let _ = store.log_access(
+        "model",
+        &hub.model_name(&store),
+        "chat",
+        &last.chars().take(120).collect::<String>(),
+        true,
+        &format!("{system}\n\n{}", whole.join("\n\n")),
+    );
+    let asked = Talk {
+        by: "chat",
+        system,
+        messages: messages
+            .iter()
+            .map(|(person, words)| json!({ "role": if *person { "user" } else { "assistant" }, "content": words }))
+            .collect(),
+        only: None,
+        writes: true,
+        turns: CHAT_TURNS,
+        effort: "medium",
+        seen: Some(&seen),
+    };
+    talk(hub, person_id, store, asked).await
 }

@@ -77,6 +77,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/model", get(model).put(model_set).delete(model_clear))
         .route("/v1/records", get(records))
         .route("/v1/ask", post(ask))
+        .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
@@ -690,6 +691,46 @@ async fn ask(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: Hea
         .await
         .map_err(ApiErr::bad)?;
     Ok(Json(Answer { answer }))
+}
+
+#[derive(Deserialize)]
+struct ChatQuery {
+    /// Only messages before this one; none: the latest.
+    #[serde(default)]
+    before: u64,
+    limit: Option<usize>,
+}
+
+/// The person's conversation with their box, oldest first.
+async fn chat(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(Chat {
+        messages: store.chat(q.before, q.limit.unwrap_or(50).min(200))?,
+        model: crate::model::has(&store),
+    }))
+}
+
+/// The person says something: it comes back as kept, with the place
+/// where the box's answer will go. The answer arrives as a change.
+async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Chat> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let said: ChatSay = parse(&body)?;
+    let messages = crate::chat::say(&hub, &device.person_id, &store, &said.text).map_err(ApiErr::bad)?;
+    Ok(Json(Chat { messages, model: true }))
+}
+
+/// Forget the conversation.
+async fn chat_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    store.chat_clear()?;
+    hub.bump();
+    Ok(Json(Chat {
+        messages: Vec::new(),
+        model: crate::model::has(&store),
+    }))
 }
 
 /// Give the box a model key, tried first, or choose the model.

@@ -1,0 +1,111 @@
+//! The conversation between a person and their box. What they say is
+//! kept; the box's model answers with the tools an assistant has, and
+//! the answer is kept beside it. The conversation lives in the person's
+//! store, encrypted with everything else, and nowhere but there.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use sprite_proto::{ChatMessage, ChatWait};
+
+use crate::hub::Hub;
+use crate::mcp::Step;
+use crate::store::Store;
+
+/// The most of one message, in characters, and how much of the
+/// conversation the model is given to answer the next.
+const MOST: usize = 8000;
+const RECALLED: usize = 40;
+
+/// The person says something. It is kept at once and comes back with
+/// the place where the answer will go, unless an answer is already
+/// being worked on: then this is answered after it.
+pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, text: &str) -> Result<Vec<ChatMessage>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("say something".into());
+    }
+    if text.chars().count() > MOST {
+        return Err("that is too long for one message".into());
+    }
+    if !crate::model::has(store) {
+        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+    }
+    let mut out = vec![store.chat_say(text).map_err(|e| e.to_string())?];
+    if let Some(place) = store.chat_begin().map_err(|e| e.to_string())? {
+        out.push(place.clone());
+        tokio::spawn(answer(hub.clone(), person_id.to_string(), store.clone(), place));
+    }
+    hub.bump();
+    Ok(out)
+}
+
+/// Work on answers until the person has said nothing that waits for one.
+async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: ChatMessage) {
+    loop {
+        let said: Vec<(bool, String)> = store
+            .chat(place.seq, RECALLED)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.state.is_empty())
+            .map(|m| (m.from == "you", m.text))
+            .collect();
+        let seen = {
+            let (hub, store, seq) = (hub.clone(), store.clone(), place.seq);
+            move |steps: &[Step]| {
+                let _ = store.chat_steps(seq, &names(steps));
+                hub.bump();
+            }
+        };
+        let kept = match crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, seen).await {
+            Ok((text, steps)) => store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps)),
+            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[]),
+        };
+        if let Err(e) = kept {
+            eprintln!("sprited: an answer could not be kept ({e})");
+        }
+        hub.bump();
+        match store.chat_begin() {
+            Ok(Some(next)) => place = next,
+            _ => return,
+        }
+    }
+}
+
+fn names(steps: &[Step]) -> Vec<String> {
+    steps.iter().map(|s| s.tool.clone()).collect()
+}
+
+/// What now waits for the person's yes because of the tools an answer used.
+fn waits(steps: &[Step]) -> Vec<ChatWait> {
+    let mut out: Vec<ChatWait> = Vec::new();
+    for step in steps.iter().filter(|s| s.ok) {
+        let Ok(gave) = serde_json::from_str::<Value>(&step.gave) else {
+            continue;
+        };
+        let wait = if step.tool == "workflow_propose" {
+            gave["id"].as_str().map(|id| ("workflow", id))
+        } else if gave["state"] == "waiting" {
+            gave["request_id"].as_str().map(|id| ("approval", id))
+        } else {
+            None
+        };
+        if let Some((kind, id)) = wait {
+            if !out.iter().any(|w| w.id == id) {
+                out.push(ChatWait {
+                    kind: kind.into(),
+                    id: id.into(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A reason, as a sentence of its own.
+fn sentence(why: &str) -> String {
+    let mut chars = why.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    let rest = chars.as_str();
+    format!("{first}{rest}{}", if rest.ends_with(['.', '?', '!']) { "" } else { "." })
+}

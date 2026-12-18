@@ -1,0 +1,187 @@
+//! Talking with the box: what the person says is kept, the box's model
+//! answers with every tool an assistant has, writing included, and the
+//! answer is kept beside it with what now waits for the person's yes.
+//! The conversation so far goes along with the next thing said. The
+//! model is a stand-in.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use axum::{Json, Router, extract::State, routing::get, routing::post};
+use serde_json::{Value, json};
+use sprite_proto::*;
+use sprite_testkit::*;
+
+const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
+
+type Asked = Arc<Mutex<Vec<Value>>>;
+
+fn uses(name: &str, input: Value) -> Value {
+    json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": name, "input": input }] })
+}
+
+fn says(text: &str) -> Value {
+    json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] })
+}
+
+/// A model that keeps a reminder when asked to remind, writes a workflow
+/// when asked for every morning, is down when asked to break, and
+/// otherwise says how many things were said to it.
+async fn model(asked: Asked) -> std::net::SocketAddr {
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
+                asked.lock().unwrap().push(body.clone());
+                let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                let last = messages.last().cloned().unwrap_or_default();
+                // A tool's answer came back: say what it led to.
+                if let Some(back) = last["content"][0]["content"].as_str() {
+                    let said = if back.contains("waiting for the person") {
+                        "I wrote that up. It waits for your yes."
+                    } else {
+                        "Done, I will remind you."
+                    };
+                    return (StatusCode::OK, Json(says(said)));
+                }
+                let words = last["content"].as_str().unwrap_or("");
+                if words.contains("break") {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": { "message": "down" } })));
+                }
+                if words.contains("Remind me") {
+                    return (StatusCode::OK, Json(uses("save", json!({ "type": "reminder", "title": "Call the dentist" }))));
+                }
+                if words.contains("every morning") {
+                    let workflow = json!({
+                        "name": "Morning hello",
+                        "start": { "every": { "freq": "daily", "at": "07:00" } },
+                        "initial": "HELLO",
+                        "states": { "HELLO": { "entry": [{ "tell": "Good morning" }], "final": true } },
+                    });
+                    return (StatusCode::OK, Json(uses("workflow_propose", json!({ "workflow": workflow }))));
+                }
+                (
+                    StatusCode::OK,
+                    Json(says(&format!(
+                        "That makes {} from you.",
+                        messages.iter().filter(|m| m["role"] == "user").count()
+                    ))),
+                )
+            }),
+        )
+        .with_state(asked);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+/// Say something and wait for the box's answer to it.
+async fn say(phone: &Phone, text: &str) -> ChatMessage {
+    let kept: Chat = phone.post("/v1/chat", json!({ "text": text })).await;
+    assert_eq!((kept.messages[0].from.as_str(), kept.messages[0].text.as_str()), ("you", text));
+    assert_eq!((kept.messages[1].from.as_str(), kept.messages[1].state.as_str()), ("sprite", "thinking"));
+    for _ in 0..200 {
+        let chat: Chat = phone.get("/v1/chat").await;
+        let last = chat.messages.last().unwrap().clone();
+        if last.from == "sprite" && last.state != "thinking" {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no answer to {text:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_talks_with_their_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Asked = Default::default();
+    let addr = model(asked.clone()).await;
+    let env = [("SPRITE_MODEL_URL", format!("http://{addr}"))];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+
+    // No key: nothing is kept or asked, and the answer says what is missing.
+    let empty: Chat = phone.get("/v1/chat").await;
+    assert!(empty.messages.is_empty() && !empty.model);
+    let (status, said) = phone.send("POST", "/v1/chat", Some(json!({ "text": "Hello" }))).await;
+    assert_eq!(status, 400);
+    assert!(said.to_string().contains("no model key"), "{said}");
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    assert_eq!(phone.send("POST", "/v1/chat", Some(json!({ "text": "  " }))).await.0, 400);
+
+    // The box does what was asked with a tool that writes, and says so.
+    let seq = phone.get::<Changes>("/v1/changes?since=0").await.seq;
+    let answer = say(&phone, "Remind me to call the dentist").await;
+    assert_eq!((answer.text.as_str(), answer.state.as_str()), ("Done, I will remind you.", ""));
+    assert_eq!(answer.steps, ["save"]);
+    assert!(answer.waits.is_empty());
+    let notes: NoteList = phone.get("/v1/notes").await;
+    assert_eq!(
+        notes.notes.iter().map(|n| (n.kind.as_str(), n.title.as_str())).collect::<Vec<_>>(),
+        [("reminder", "Call the dentist")]
+    );
+    // The app hears of each message as a change.
+    let changes: Changes = phone.get(&format!("/v1/changes?since={seq}")).await;
+    assert!(changes.changes.iter().filter(|c| c.kind == "chat").count() >= 3, "{changes:?}");
+
+    // It was offered every tool, the writing ones too.
+    let bodies = asked.lock().unwrap().clone();
+    let names: Vec<&str> = bodies[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for tool in ["schema", "search", "save", "update", "send_email", "workflow_propose"] {
+        assert!(names.contains(&tool), "{tool} is missing from {names:?}");
+    }
+
+    // What was said before goes along with what is said next.
+    let answer = say(&phone, "How many is that?").await;
+    assert_eq!(answer.text, "That makes 2 from you.");
+    let bodies = asked.lock().unwrap().clone();
+    let sent = &bodies.last().unwrap()["messages"];
+    assert_eq!(
+        sent.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("user", "Remind me to call the dentist"),
+            ("assistant", "Done, I will remind you."),
+            ("user", "How many is that?"),
+        ]
+    );
+
+    // A workflow it writes waits for the person; the answer names it.
+    let answer = say(&phone, "Say hello every morning").await;
+    assert_eq!(answer.text, "I wrote that up. It waits for your yes.");
+    let workflows: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    assert_eq!((workflows.len(), workflows[0].waiting), (1, true));
+    assert_eq!(
+        answer.waits,
+        [ChatWait {
+            kind: "workflow".into(),
+            id: workflows[0].id.clone()
+        }]
+    );
+
+    // When the model cannot be asked, the answer says why, and that
+    // exchange is left out of what the model hears next.
+    let answer = say(&phone, "Now break").await;
+    assert_eq!(answer.state, "failed");
+    assert!(answer.text.contains("busy or down"), "{}", answer.text);
+
+    // What went to the model is in the log, word for word.
+    let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
+    let tools: Vec<&str> = log.iter().map(|e| e.tool.as_str()).collect();
+    assert!(tools.contains(&"chat") && tools.contains(&"chat:save"), "{tools:?}");
+
+    // Older messages can be asked for, and the conversation forgotten.
+    let before: Chat = phone.get("/v1/chat").await;
+    assert_eq!(before.messages.len(), 8);
+    let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
+    assert_eq!(older.messages, before.messages[..2]);
+    assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);
+    assert!(phone.get::<Chat>("/v1/chat").await.messages.is_empty());
+}

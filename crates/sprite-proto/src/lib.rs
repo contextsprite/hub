@@ -945,6 +945,49 @@ pub struct Answer {
     pub answer: String,
 }
 
+/// What the person says to their box in their conversation with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSay {
+    pub text: String,
+}
+
+/// Something that waits for the person's yes because of what was said:
+/// a request to do something outside the box, or a workflow to switch on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWait {
+    /// `approval` or `workflow`.
+    pub kind: String,
+    pub id: String,
+}
+
+/// One message of the conversation between a person and their box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub seq: u64,
+    pub at: u64,
+    /// `you` or `sprite`.
+    pub from: String,
+    pub text: String,
+    /// Empty for a message that is whole; `thinking` while the box works
+    /// on its answer; `failed` when it could not answer, with why as text.
+    #[serde(default)]
+    pub state: String,
+    /// The tools the box used for this answer, in order.
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub waits: Vec<ChatWait>,
+}
+
+/// The conversation, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    pub messages: Vec<ChatMessage>,
+    /// Whether the box has a model key: without one it cannot answer.
+    #[serde(default)]
+    pub model: bool,
+}
+
 /// A kind of record the person's workflows keep, such as `bill`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordKind {

@@ -87,6 +87,13 @@ CREATE TABLE IF NOT EXISTS notices (
 -- What workflows show on the dashboard: one card a workflow.
 CREATE TABLE IF NOT EXISTS cards (workflow_id TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL, body TEXT NOT NULL);
 
+-- The conversation between this person and their box. `extra` is JSON:
+-- the tools an answer used and what waits for the person because of it.
+CREATE TABLE IF NOT EXISTS chat (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS devices_info (device_id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents_info (
   agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, grants TEXT NOT NULL,
@@ -214,6 +221,11 @@ impl Store {
                    id TEXT NOT NULL, version INTEGER NOT NULL, def TEXT NOT NULL, PRIMARY KEY (id, version));",
             )?;
         }
+        // An answer the box was working on when it stopped will never come.
+        conn.execute(
+            "UPDATE chat SET state = 'failed', text = 'I was stopped before I could answer. Say it again?' WHERE state = 'thinking'",
+            [],
+        )?;
         conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema_version', ?1)", [SCHEMA_VERSION])?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -827,6 +839,116 @@ impl Store {
             self.approval_changed(id, "update");
         }
         Ok(n > 0)
+    }
+
+    // ---- the conversation ----
+
+    fn chat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<sprite_proto::ChatMessage> {
+        let extra: serde_json::Value = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default();
+        Ok(sprite_proto::ChatMessage {
+            seq: r.get::<_, i64>(0)? as u64,
+            at: r.get::<_, i64>(1)? as u64,
+            from: r.get(2)?,
+            text: r.get(3)?,
+            state: r.get(4)?,
+            steps: serde_json::from_value(extra["steps"].clone()).unwrap_or_default(),
+            waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Keep what the person said.
+    pub fn chat_say(&self, text: &str) -> Result<sprite_proto::ChatMessage> {
+        let seq = {
+            let db = self.db();
+            db.execute(
+                "INSERT INTO chat (at, who, text) VALUES (?1, 'you', ?2)",
+                rusqlite::params![crate::now() as i64, text],
+            )?;
+            db.last_insert_rowid() as u64
+        };
+        self.changed("chat", &seq.to_string(), "create");
+        self.chat_one(seq)
+    }
+
+    /// Something the box says by itself, not in answer.
+    pub fn chat_tell(&self, text: &str) -> Result<sprite_proto::ChatMessage> {
+        let seq = {
+            let db = self.db();
+            db.execute(
+                "INSERT INTO chat (at, who, text) VALUES (?1, 'sprite', ?2)",
+                rusqlite::params![crate::now() as i64, text],
+            )?;
+            db.last_insert_rowid() as u64
+        };
+        self.changed("chat", &seq.to_string(), "create");
+        self.chat_one(seq)
+    }
+
+    /// Start an answer, if the person said something that has none yet
+    /// and none is being worked on: the place where the answer will go.
+    pub fn chat_begin(&self) -> Result<Option<sprite_proto::ChatMessage>> {
+        let seq = {
+            let db = self.db();
+            let last: Option<(String, String)> = db
+                .query_row("SELECT who, state FROM chat ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let thinking: i64 = db.query_row("SELECT count(*) FROM chat WHERE state = 'thinking'", [], |r| r.get(0))?;
+            if thinking > 0 || last.is_none_or(|(who, _)| who != "you") {
+                return Ok(None);
+            }
+            db.execute(
+                "INSERT INTO chat (at, who, text, state) VALUES (?1, 'sprite', '', 'thinking')",
+                [crate::now() as i64],
+            )?;
+            db.last_insert_rowid() as u64
+        };
+        self.changed("chat", &seq.to_string(), "create");
+        Ok(Some(self.chat_one(seq)?))
+    }
+
+    /// The answer, or why there is none.
+    pub fn chat_answer(&self, seq: u64, text: &str, state: &str, steps: &[String], waits: &[sprite_proto::ChatWait]) -> Result<()> {
+        let extra = serde_json::json!({ "steps": steps, "waits": waits }).to_string();
+        self.db().execute(
+            "UPDATE chat SET text = ?2, state = ?3, extra = ?4, at = ?5 WHERE seq = ?1",
+            rusqlite::params![seq as i64, text, state, extra, crate::now() as i64],
+        )?;
+        self.changed("chat", &seq.to_string(), "update");
+        Ok(())
+    }
+
+    /// Which tools the answer being worked on has used so far.
+    pub fn chat_steps(&self, seq: u64, steps: &[String]) -> Result<()> {
+        let extra = serde_json::json!({ "steps": steps, "waits": [] }).to_string();
+        self.db().execute(
+            "UPDATE chat SET extra = ?2 WHERE seq = ?1 AND state = 'thinking'",
+            rusqlite::params![seq as i64, extra],
+        )?;
+        self.changed("chat", &seq.to_string(), "update");
+        Ok(())
+    }
+
+    pub fn chat_one(&self, seq: u64) -> Result<sprite_proto::ChatMessage> {
+        Ok(self
+            .db()
+            .query_row("SELECT seq, at, who, text, state, extra FROM chat WHERE seq = ?1", [seq as i64], Self::chat_row)?)
+    }
+
+    /// The latest messages before `before` (0: the very latest), oldest first.
+    pub fn chat(&self, before: u64, limit: usize) -> Result<Vec<sprite_proto::ChatMessage>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT seq, at, who, text, state, extra FROM chat WHERE (?1 = 0 OR seq < ?1) ORDER BY seq DESC LIMIT ?2")?;
+        let rows = stmt.query_map(rusqlite::params![before as i64, limit as i64], Self::chat_row)?;
+        let mut all: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        all.reverse();
+        Ok(all)
+    }
+
+    /// Forget the conversation.
+    pub fn chat_clear(&self) -> Result<()> {
+        self.db().execute("DELETE FROM chat", [])?;
+        self.changed("chat", "", "delete");
+        Ok(())
     }
 
     // ---- workflows ----
