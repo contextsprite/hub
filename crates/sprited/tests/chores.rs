@@ -161,6 +161,24 @@ async fn reminders_and_chores_start_workflows() {
         (1, "Read", 3.0, false, "unknown")
     );
 
+    // The weekly review that ships is a workflow this box takes.
+    let review: WorkflowInfo = phone
+        .post(
+            "/v1/workflows",
+            serde_json::from_str::<Value>(include_str!("../../../workflows/weekly-review.json")).unwrap(),
+        )
+        .await;
+    assert!(
+        review.lines.iter().any(|l| l.text.contains("Sunday")),
+        "{:?}",
+        review.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+    );
+    // Each time something was done is a row to count: the reminder marked done above is one.
+    let grant = json!({ "grants": [{ "type": "done", "access": "read" }, { "type": "reminder", "access": "write" }, { "type": "chore", "access": "write" }, { "type": "task", "access": "write" }, { "type": "goal", "access": "write" }] });
+    assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grant)).await.0, 200);
+    let counted = agent.call("query", json!({ "sql": "SELECT title, what FROM done" })).await;
+    assert!(counted.to_string().contains("Old one") && counted.to_string().contains("reminder"), "{counted}");
+
     // An assistant can write such a workflow too: what the person keeps needs no source to start one.
     let simple = json!({
         "name": "Chore done", "events": { "DONE": { "item": "chore", "where": { "field": "status", "value": "done", "op": "eq" } } },

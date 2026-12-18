@@ -1,0 +1,24 @@
+{
+  "name": "Weekly review",
+  "start": { "every": { "freq": "weekly", "weekday": "sunday", "at": "20:00" } },
+  "connections": {
+    "goals": { "items": "goal", "where": { "field": "status", "op": "ne", "value": "done" }, "limit": 20 },
+    "met": { "items": "goal", "where": { "all": [{ "field": "status", "op": "ne", "value": "done" }, { "field": "state", "op": "in", "value": ["met", "on_track"] }] }, "limit": 20 },
+    "open": { "items": "reminder", "where": { "field": "status", "op": "ne", "value": "done" }, "until": "tomorrow", "limit": 20 }
+  },
+  "sections": {
+    "goals": { "title": "Goals", "from": "goals", "row": "{title}", "detail": "{state}", "figure": "{value}", "empty": "No goals yet." },
+    "open": { "title": "Still to do", "from": "open", "lead": "{day_short}", "row": "{title}" }
+  },
+  "initial": "REVIEW",
+  "states": {
+    "REVIEW": {
+      "entry": [
+        { "read": ["goals", "met", "open"] },
+        { "show": "Your week", "headline": "{met.count} of {goals.count} goals held", "sections": ["goals", "open"], "until": "36h" },
+        { "tell": "Your week", "text": "{met.count} of {goals.count} goals held, {open.count} still to do." }
+      ],
+      "final": true
+    }
+  }
+}

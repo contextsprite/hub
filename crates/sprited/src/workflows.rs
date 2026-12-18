@@ -1122,10 +1122,12 @@ impl<'a> Engine<'a> {
         let every = word("every");
         if every.is_empty() || seconds(&every).is_err() {
             if word("done_at").is_empty() {
+                self.done_kept(id, fields);
                 self.store.own_set(id, &[("done_at", now)], "box")?;
             }
             return Ok(());
         }
+        self.done_kept(id, fields);
         let from_done = word("from_done") == "true" || due == 0;
         let mut next = if from_done { self.moment() } else { moment(due, &self.zone) };
         for _ in 0..1000 {
@@ -1146,6 +1148,24 @@ impl<'a> Engine<'a> {
             "box",
         )?;
         Ok(())
+    }
+
+    /// Each time something is done is kept as a row of the table `done`,
+    /// so that it can be counted: a goal of doing a chore three times a
+    /// week asks there.
+    fn done_kept(&self, id: &str, fields: &Fields) {
+        let column = |name: &str| crate::store::TableColumn {
+            name: name.into(),
+            kind: "text".into(),
+        };
+        let about = "Each time a reminder, chore or task was done: `title` is its title, `at` when, `what` its type, `thing` its id.";
+        let Ok(table) = self.store.table_define("done", about, &[column("what"), column("thing")], "box") else {
+            return;
+        };
+        let word = |k: &str| fields.get(k).map(show).unwrap_or_default();
+        let at = iso(&self.moment());
+        let row = json!({ "key": format!("{id} {at}"), "title": word("title"), "at": at, "what": word("kind"), "thing": id });
+        let _ = crate::mcp::put_rows(&self.store, &table, &[row]);
     }
 
     /// Whether an item is one an event looks ahead for.
