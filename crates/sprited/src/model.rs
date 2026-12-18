@@ -16,10 +16,12 @@ use crate::store::Store;
 const API: &str = "https://api.anthropic.com";
 const VERSION: &str = "2026-10-21";
 /// The models a person can choose from; the first is the usual one.
-pub const MODELS: [&str; 5] = [
+pub const MODELS: [&str; 7] = [
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
+    "mistral-5-flash",
+    "mistral-5-nano",
     "mistral-large-latest",
     "mistral-small-latest",
 ];
@@ -252,7 +254,7 @@ impl Hub {
             }
             .into(),
             maker: if mistral(&name(store)) { "Mistral" } else { "Anthropic" }.into(),
-            makers: [("Anthropic", MODELS[0]), ("Mistral", "mistral-large-latest")]
+            makers: [("Anthropic", MODELS[0]), ("Mistral", "mistral-5-flash")]
                 .iter()
                 .map(|(maker, first)| sprite_proto::ModelMaker {
                     name: maker.to_string(),

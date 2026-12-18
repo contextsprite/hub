@@ -364,7 +364,7 @@ async fn a_person_talks_with_their_box() {
 
     // Another maker's model is chosen like any other; it needs that maker's
     // own key, and the conversation goes on in the same way, tools and all.
-    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-large-latest" }))).await;
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-5-flash" }))).await;
     assert_eq!(
         (status, info["set"].as_bool(), info["maker"].as_str()),
         (200, Some(false), Some("Mistral")),
@@ -372,7 +372,7 @@ async fn a_person_talks_with_their_box() {
     );
     assert_eq!(
         info["makers"],
-        json!([{ "name": "Anthropic", "first": "claude-opus-5-5", "set": true }, { "name": "Mistral", "first": "mistral-large-latest", "set": false }])
+        json!([{ "name": "Anthropic", "first": "claude-opus-5-5", "set": true }, { "name": "Mistral", "first": "mistral-5-flash", "set": false }])
     );
     let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": "m-key" }))).await;
     assert_eq!((status, info["set"].as_bool()), (200, Some(true)), "{info}");
@@ -381,7 +381,7 @@ async fn a_person_talks_with_their_box() {
     let sent = asked.lock().unwrap().last().cloned().unwrap();
     assert_eq!(
         (sent["model"].as_str(), sent["messages"][0]["role"].as_str()),
-        (Some("mistral-large-latest"), Some("system"))
+        (Some("mistral-5-flash"), Some("system"))
     );
     let tool = sent["messages"].as_array().unwrap().last().cloned().unwrap();
     assert_eq!(
