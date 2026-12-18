@@ -39,7 +39,11 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 let last = messages.last().cloned().unwrap_or_default();
                 // A tool's answer came back: say what it led to.
                 if let Some(back) = last["content"][0]["content"].as_str() {
-                    let said = if back.contains("waiting for the person") {
+                    let said = if back.contains("the person can open it") {
+                        "Here is your day."
+                    } else if back.contains("does not run") {
+                        "That view did not work."
+                    } else if back.contains("waiting for the person") {
                         "I wrote that up. It waits for your yes."
                     } else {
                         "Done, I will remind you."
@@ -52,6 +56,17 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 }
                 if words.contains("Remind me") {
                     return (StatusCode::OK, Json(uses("save", json!({ "type": "reminder", "title": "Call the dentist" }))));
+                }
+                if words.contains("my day") {
+                    let table = if words.contains("wrong") { "nothing_here" } else { "reminder" };
+                    return (
+                        StatusCode::OK,
+                        Json(uses(
+                            "view_save",
+                            json!({ "title": "My day", "about": "What to remember", "queries": { "reminders": format!("SELECT title FROM {table}") },
+                                    "html": "<h1>Today</h1><div id=\"list\"></div><script>list.textContent = sprite.data.reminders.length</script>" }),
+                        )),
+                    );
                 }
                 if words.contains("every morning") {
                     let workflow = json!({
@@ -166,6 +181,37 @@ async fn a_person_talks_with_their_box() {
         }]
     );
 
+    // Asked to lay something out, the model writes a view: a page with
+    // its questions, kept on the box and opened from under the answer.
+    let answer = say(&phone, "Show me my day").await;
+    assert_eq!(
+        (answer.text.as_str(), answer.steps.clone()),
+        ("Here is your day.", vec!["view_save".to_string()])
+    );
+    let views: Vec<ViewInfo> = phone.get("/v1/views").await;
+    assert_eq!((views.len(), views[0].title.as_str(), views[0].by.as_str()), (1, "My day", "model"));
+    assert_eq!(
+        answer.waits,
+        [ChatWait {
+            kind: "view".into(),
+            id: views[0].id.clone()
+        }]
+    );
+    // Opened, it is a whole page that can fetch nothing, with the answers inside.
+    let shown: ViewPage = phone.get(&format!("/v1/views/{}", views[0].id)).await;
+    assert!(
+        shown.page.contains("default-src 'none'") && shown.page.contains("<h1>Today</h1>"),
+        "{}",
+        shown.page
+    );
+    assert!(shown.page.contains(r#""reminders":[{"title":"Call the dentist"}]"#), "{}", shown.page);
+    // A query that does not run is the model's to mend: nothing is kept.
+    assert_eq!(say(&phone, "Show me my day, wrong").await.text, "That view did not work.");
+    assert_eq!(phone.get::<Vec<ViewInfo>>("/v1/views").await.len(), 1);
+    assert_eq!(phone.send("GET", "/v1/views/view_none", None).await.0, 404);
+    assert_eq!(phone.send("DELETE", &format!("/v1/views/{}", views[0].id), None).await.0, 200);
+    assert!(phone.get::<Vec<ViewInfo>>("/v1/views").await.is_empty());
+
     // When the model cannot be asked, the answer says why, and that
     // exchange is left out of what the model hears next.
     let answer = say(&phone, "Now break").await;
@@ -221,7 +267,7 @@ async fn a_person_talks_with_their_box() {
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
-    assert_eq!(before.messages.len(), 8);
+    assert_eq!(before.messages.len(), 12);
     let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);

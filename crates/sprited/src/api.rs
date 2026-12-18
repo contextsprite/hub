@@ -88,6 +88,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
+        .route("/v1/views", get(views))
+        .route("/v1/views/{id}", get(view).delete(view_remove))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
@@ -803,6 +805,31 @@ async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
 async fn decisions(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Decision>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(store_for(&hub, &device)?.decisions(q.limit.unwrap_or(50).min(500))?))
+}
+
+/// The views the person can open.
+async fn views(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ViewInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::views::list(store_for(&hub, &device)?.as_ref()).map_err(ApiErr::bad)?))
+}
+
+/// One view, drawn now.
+async fn view(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<ViewPage> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let (hub2, person) = (hub.clone(), device.person_id.clone());
+    let page = tokio::task::spawn_blocking(move || crate::views::page(&hub2, &person, &store, &id))
+        .await
+        .map_err(|e| ApiErr::bad(e.to_string()))?
+        .map_err(ApiErr::bad)?;
+    page.map(Json).ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such view"))
+}
+
+async fn view_remove(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let removed = store_for(&hub, &device)?.view_remove(&id)?;
+    hub.bump();
+    Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
 /// Give the box a model key, tried first, or choose the model.

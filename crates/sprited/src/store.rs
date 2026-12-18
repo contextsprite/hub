@@ -278,7 +278,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS decisions (
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
-               state TEXT NOT NULL, tokens INTEGER NOT NULL);",
+               state TEXT NOT NULL, tokens INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS views (
+               id TEXT PRIMARY KEY, title TEXT NOT NULL, about TEXT NOT NULL, queries TEXT NOT NULL,
+               html TEXT NOT NULL, by TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         )?;
         // An answer the box was working on when it stopped will never come.
         conn.execute(
@@ -1284,6 +1287,54 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- views ----
+
+    pub fn view_put(&self, id: &str, title: &str, about: &str, queries: &str, html: &str, by: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO views (id, title, about, queries, html, by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET title = ?2, about = ?3, queries = ?4, html = ?5, by = ?6, updated_at = ?7",
+            rusqlite::params![id, title, about, queries, html, by, crate::now() as i64],
+        )?;
+        self.changed("view", id, "update");
+        Ok(())
+    }
+
+    fn view_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<sprite_proto::ViewInfo> {
+        Ok(sprite_proto::ViewInfo {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            about: r.get(2)?,
+            by: r.get(3)?,
+            updated_at: r.get::<_, i64>(4)? as u64,
+        })
+    }
+
+    /// The views, by title.
+    pub fn views(&self) -> Result<Vec<sprite_proto::ViewInfo>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, title, about, by, updated_at FROM views ORDER BY title COLLATE NOCASE")?;
+        let rows = stmt.query_map([], Self::view_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One view: what it is, its queries as JSON, and its template.
+    pub fn view(&self, id: &str) -> Result<Option<(sprite_proto::ViewInfo, String, String)>> {
+        Ok(self
+            .db()
+            .query_row("SELECT id, title, about, by, updated_at, queries, html FROM views WHERE id = ?1", [id], |r| {
+                Ok((Self::view_row(r)?, r.get(5)?, r.get(6)?))
+            })
+            .optional()?)
+    }
+
+    pub fn view_remove(&self, id: &str) -> Result<bool> {
+        let n = self.db().execute("DELETE FROM views WHERE id = ?1", [id])?;
+        if n > 0 {
+            self.changed("view", id, "delete");
+        }
+        Ok(n > 0)
     }
 
     // ---- what the box did by itself ----

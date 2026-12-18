@@ -1008,6 +1008,27 @@ pub struct ThreadNew {
     pub title: String,
 }
 
+/// A page the person looks at, drawn from what the box holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewInfo {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub about: String,
+    /// Who wrote it, such as `model`.
+    #[serde(default)]
+    pub by: String,
+    pub updated_at: u64,
+}
+
+/// A view ready to show: a whole HTML document with its data inside.
+/// It fetches nothing; show it where it cannot reach the network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewPage {
+    pub info: ViewInfo,
+    pub page: String,
+}
+
 /// How the box works by itself: it looks at what came in, from time to
 /// time and when something of the kinds in `wake` arrives, and tells the
 /// person only what matters. Rounds cost model use, so they are counted.

@@ -113,6 +113,8 @@ fn waits(steps: &[Step]) -> Vec<ChatWait> {
         };
         let wait = if step.tool == "workflow_propose" {
             gave["id"].as_str().map(|id| ("workflow", id))
+        } else if step.tool == "view_save" {
+            gave["id"].as_str().map(|id| ("view", id))
         } else if gave["state"] == "waiting" {
             gave["request_id"].as_str().map(|id| ("approval", id))
         } else {

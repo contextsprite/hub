@@ -1279,6 +1279,30 @@ pub struct Step {
     pub gave: String,
 }
 
+/// A question in SQL asked by the box itself, for the person: over
+/// everything they keep here.
+pub(crate) fn own_sql(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, sql: &str) -> anyhow::Result<crate::store::SqlAnswer> {
+    let caller = Caller {
+        plugins: hub.connectors.list(),
+        person_id: person_id.to_string(),
+        info: AgentInfo {
+            agent_id: "box".into(),
+            name: "box".into(),
+            grants: Vec::new(),
+            created_at: 0,
+            revoked: false,
+        },
+        store: store.clone(),
+        own: true,
+        writes: false,
+    };
+    let mut kinds = caller.readable_items(hub);
+    kinds.extend(caller.tables().into_iter().map(|t| t.kind));
+    kinds.sort();
+    kinds.dedup();
+    store.ask_sql(sql, &kinds, &caller.readable())
+}
+
 /// How the box's own model is asked.
 struct Talk<'a> {
     /// What asks, for the access log: `ask` or `chat`.
@@ -1352,6 +1376,25 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             json!({ "name": name, "description": format!("{} From the person's {} source.{}", action.about, plugin.name, waits(action)), "input_schema": schema }),
         );
     }
+    if talk.writes {
+        offered.push(json!({
+            "name": "view_save",
+            "description": "Make or change a view: a page the person opens in the app, drawn from their data, for anything that reads better laid out than said \
+                            (a day at a glance, spending by month, a list with figures). You write the page's body in HTML with inline CSS and JavaScript; \
+                            the box runs the named queries each time the page is opened and gives the answers as `sprite.data.<name>`: an array of rows, \
+                            each an object by column name (or `{error}`), beside `sprite.now` (seconds, UTC) and `sprite.utc_offset_min`. \
+                            The page cannot fetch anything: no network, no images or fonts or scripts from elsewhere; draw with HTML, CSS and inline SVG. \
+                            It is shown on a phone, light or dark: use the given classes `card`, `soft`, `figure` and the CSS variables \
+                            `--ink`, `--soft`, `--card`, `--line`, `--navy`, `--amber`, `--cream`; write no <html>, <head> or <body>. \
+                            Build the page from `sprite.data` in a script and escape text you put into HTML. Try each query with `query` first.",
+            "input_schema": { "type": "object", "required": ["title", "html"], "properties": {
+                "id": { "type": "string", "description": "Only to change a view that exists: its id." },
+                "title": { "type": "string" },
+                "about": { "type": "string", "description": "One line on what it shows." },
+                "queries": { "type": "object", "description": "A name for each query and its one SELECT, as for `query`.", "additionalProperties": { "type": "string" } },
+                "html": { "type": "string", "description": "The body of the page." } } },
+        }));
+    }
     if talk.tell.is_some() {
         offered.push(json!({
             "name": "tell",
@@ -1394,7 +1437,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
             let name = block["name"].as_str().unwrap_or("").to_string();
             let args = block["input"].as_object().cloned().unwrap_or_default();
-            let result: ToolResult = if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
+            let result: ToolResult = if talk.writes && name == "view_save" {
+                crate::views::save(&hub, person_id, &store, &args, "model")
+            } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
                 let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if word("text").is_empty() {
                     Err("say what to tell them in `text`".to_string())
@@ -1500,6 +1545,8 @@ pub async fn chat(
          and when they want something to happen by itself later, write a workflow with `workflow_propose`. \
          When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \
          to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
+         When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \
+         and say in a few words what it shows; the app puts a button to open it under your message. \
          A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
          the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
          Write as in a chat: short and plain, the answer first. Simple Markdown is shown (bold, lists, links); no headings, no tables. \
