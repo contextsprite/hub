@@ -124,6 +124,13 @@ async fn reminders_and_chores_start_workflows() {
     assert_eq!(read["fields"]["status"], "done", "{read}");
     assert!(read["fields"]["done_at"].as_str().is_some_and(|d| !d.is_empty()), "{read}");
 
+    // What is still to do, as the phone lists it: done things are not in it.
+    let open: Vec<Todo> = phone.get("/v1/todo").await;
+    assert_eq!(open.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Old one"]);
+    assert_eq!(phone.send("POST", "/v1/todo/nothing/done", Some(json!({}))).await.0, 404);
+    assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", open[0].id), Some(json!({}))).await.0, 200);
+    assert!(phone.get::<Vec<Todo>>("/v1/todo").await.is_empty());
+
     // A chore every week, due an hour ago. Done, it is open again and due
     // a week after it was due; when and how often it was done is kept.
     let was_due = now() - 3600;

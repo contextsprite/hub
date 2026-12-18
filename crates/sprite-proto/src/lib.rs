@@ -1008,6 +1008,20 @@ pub struct ThreadNew {
     pub title: String,
 }
 
+/// A reminder or chore that is still to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub id: String,
+    /// `reminder` or `chore`.
+    pub kind: String,
+    pub title: String,
+    /// When it is due; 0: no day in particular.
+    pub due_at: u64,
+    /// How often it comes back, such as `7d`; empty: it does not.
+    #[serde(default)]
+    pub every: String,
+}
+
 /// Someone in the person's address book, as their phone gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
