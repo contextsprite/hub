@@ -12,7 +12,10 @@ use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, W
 use crate::now;
 
 /// Types a person can always write themselves, with no source connected.
-pub const OWN_TYPES: [&str; 4] = ["note", "task", "list_item", "reminder"];
+pub const OWN_TYPES: [&str; 5] = ["note", "task", "list_item", "reminder", "chore"];
+/// Of those, the ones whose coming due, and whose changes, are events
+/// a workflow can start from.
+pub const OWN_EVENTS: [&str; 3] = ["reminder", "chore", "task"];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -1287,6 +1290,35 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One thing the person keeps, not archived: its kind, title, text
+    /// and fields as JSON.
+    pub fn own(&self, id: &str) -> Result<Option<(String, String, String, String)>> {
+        let kind: Option<String> = self
+            .db()
+            .query_row("SELECT kind FROM notes WHERE id = ?1 AND archived = 0", [id], |r| r.get(0))
+            .optional()?;
+        let Some(kind) = kind else { return Ok(None) };
+        Ok(self
+            .notes_of(&kind)?
+            .into_iter()
+            .find(|(found, ..)| found == id)
+            .map(|(_, title, text, fields)| (kind, title, text, fields)))
+    }
+
+    /// Set fields of one thing the person keeps, as someone other than them.
+    pub fn own_set(&self, id: &str, fields: &[(&str, String)], by: &str) -> Result<()> {
+        let version = self.note(id)?.ok_or_else(|| anyhow!("no item with id {id}"))?.note.version();
+        let edits: Vec<Edit> = fields
+            .iter()
+            .map(|(key, value)| Edit::SetField {
+                key: key.to_string(),
+                value: value.clone(),
+            })
+            .collect();
+        self.note_edit(id, &version, &edits, None, by)?;
+        Ok(())
     }
 
     // ---- views ----

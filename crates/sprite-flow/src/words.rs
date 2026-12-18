@@ -93,6 +93,9 @@ pub fn action_words(a: &Action) -> String {
     if let Some(s) = &a.snooze {
         return format!("put this step's reminders off by {}", span_words(s));
     }
+    if a.done.is_some() {
+        return "mark it done".to_string();
+    }
     if let Some(kind) = &a.record {
         let fields = a
             .fields

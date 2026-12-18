@@ -1,0 +1,164 @@
+//! What the person keeps themselves starts workflows: a reminder coming
+//! due starts a run, the run marks it done when the person says so, and
+//! its being done is an event in turn; a chore that repeats comes due
+//! again once it is done.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sprite_proto::*;
+use sprite_testkit::*;
+
+const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
+
+async fn until<T, F: AsyncFnMut() -> T>(what: &str, mut ask: F, done: impl Fn(&T) -> bool) -> T {
+    for _ in 0..200 {
+        let answer = ask().await;
+        if done(&answer) {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("waited 20 seconds for {what}");
+}
+
+fn iso(at: u64) -> String {
+    chrono::DateTime::from_timestamp(at as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+async fn titles(phone: &Phone) -> Vec<String> {
+    phone.get::<Vec<Notice>>("/v1/notices").await.into_iter().map(|n| n.title).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_and_chores_start_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, &dir.path().join("data")).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let grants = ["reminder", "chore", "task"]
+        .map(|kind| Grant {
+            kind: kind.into(),
+            access: "write".into(),
+        })
+        .to_vec();
+    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+
+    // A reminder from before the workflow that is already due starts nothing.
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Old one", "fields": { "due_at": iso(now() - 60) } }),
+        )
+        .await;
+
+    // When a reminder comes due the person is told; saying "did" marks it
+    // done, and its being done ends the run.
+    let due = json!({
+        "name": "A reminder is due",
+        "events": {
+            "DUE": { "item": "reminder", "ahead": "0m" },
+            "DID": { "reply": "did" },
+            "DONE": { "item": "reminder", "where": [{ "field": "id", "value": "{rid}" }, { "field": "status", "value": "done" }] },
+        },
+        "start": { "on": ["DUE"] },
+        "capture": { "rid": { "field": "id" }, "what": { "field": "title" } },
+        "initial": "TOLD",
+        "states": {
+            "TOLD": {
+                "entry": [{ "tell": "Due: {what}", "choices": ["did"] }],
+                "on": [{ "event": "DID", "do": [{ "done": "{rid}" }] }, { "event": "DONE", "target": "END" }],
+                "stale": { "after": "1h", "target": "END" },
+            },
+            "END": { "entry": [{ "tell": "Ticked off: {what}" }], "final": true },
+        },
+    });
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(due)).await;
+    assert_eq!(status, 200, "{said}");
+    // And whenever a chore is done, whoever marked it.
+    let chored = json!({
+        "name": "A chore was done",
+        "events": { "CHORED": { "item": "chore", "where": { "field": "status", "value": "done" } } },
+        "start": { "on": ["CHORED"] },
+        "capture": { "what": { "field": "title" } },
+        "initial": "SAID",
+        "states": { "SAID": { "entry": [{ "tell": "Chore done: {what}" }], "final": true } },
+    });
+    let (status, said) = phone.send("POST", "/v1/workflows", Some(chored)).await;
+    assert_eq!(status, 200, "{said}");
+    // An event on something nobody keeps is still refused.
+    let wrong = json!({ "name": "x", "events": { "E": { "item": "fax" } }, "start": { "on": ["E"] }, "initial": "S", "states": { "S": { "final": true } } });
+    assert_eq!(phone.send("POST", "/v1/workflows", Some(wrong)).await.0, 400);
+
+    let kept = agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Call mum", "fields": { "due_at": iso(now() + 3) } }),
+        )
+        .await;
+    let reminder = kept["id"].as_str().unwrap().to_string();
+    assert!(titles(&phone).await.is_empty());
+    until(
+        "the reminder to come due",
+        async || titles(&phone).await,
+        |t| t.contains(&"Due: Call mum".to_string()),
+    )
+    .await;
+    assert!(!titles(&phone).await.contains(&"Due: Old one".to_string()));
+    let runs: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    let id = runs.iter().find(|w| w.name == "A reminder is due").unwrap().id.clone();
+    let run = phone.get::<WorkflowInfo>(&format!("/v1/workflows/{id}")).await.recent[0].clone();
+    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", run.id), json!({ "word": "did" })).await;
+    until(
+        "the run to end on the reminder being done",
+        async || titles(&phone).await,
+        |t| t.contains(&"Ticked off: Call mum".to_string()),
+    )
+    .await;
+    let read = agent.call("get", json!({ "id": reminder })).await;
+    assert_eq!(read["fields"]["status"], "done", "{read}");
+    assert!(read["fields"]["done_at"].as_str().is_some_and(|d| !d.is_empty()), "{read}");
+
+    // A chore every week, due an hour ago. Done, it is open again and due
+    // a week after it was due; when and how often it was done is kept.
+    let was_due = now() - 3600;
+    let kept = agent
+        .call(
+            "save",
+            json!({ "type": "chore", "title": "Bins out", "fields": { "every": "7d", "due_at": iso(was_due) } }),
+        )
+        .await;
+    let chore = kept["id"].as_str().unwrap().to_string();
+    let read = agent.call("get", json!({ "id": chore })).await;
+    agent
+        .call(
+            "update",
+            json!({ "id": chore, "version": read["version"], "edits": [{ "op": "set_field", "key": "status", "value": "done" }] }),
+        )
+        .await;
+    until(
+        "the chore's being done to be told",
+        async || titles(&phone).await,
+        |t| t.contains(&"Chore done: Bins out".to_string()),
+    )
+    .await;
+    let again: Value = until(
+        "the chore to come due again",
+        async || agent.call("get", json!({ "id": chore })).await,
+        |c| c["fields"]["status"] == "open",
+    )
+    .await;
+    let next = chrono::DateTime::parse_from_rfc3339(again["fields"]["due_at"].as_str().unwrap())
+        .unwrap()
+        .timestamp() as u64;
+    assert_eq!(next, was_due + 7 * 86_400, "{again}");
+    assert_eq!(again["fields"]["times"], "1", "{again}");
+    // Done once is told once: coming due again is not being done again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(titles(&phone).await.iter().filter(|t| t.as_str() == "Chore done: Bins out").count(), 1);
+}

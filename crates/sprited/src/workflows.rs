@@ -149,7 +149,9 @@ struct BoxCatalog<'a>(&'a Hub, &'a Store);
 impl Catalog for BoxCatalog<'_> {
     fn fields(&self, kind: &str) -> Option<Vec<String>> {
         // Any field may be named: sources do not declare theirs yet.
-        self.0.connectors.list().iter().any(|p| p.writes.iter().any(|k| k == kind)).then(Vec::new)
+        // What the person keeps themselves can be an event too: a reminder
+        // coming due, a chore done.
+        (crate::store::OWN_EVENTS.contains(&kind) || self.0.connectors.list().iter().any(|p| p.writes.iter().any(|k| k == kind))).then(Vec::new)
     }
     fn tool(&self, name: &str) -> Option<bool> {
         // A tool that needs the person's approval changes things; one that
@@ -200,6 +202,11 @@ fn plain(sections: &[sprite_proto::CardSection]) -> String {
 }
 
 /// An item as conditions see it: `title`, `text`, `kind`, `at` and its fields.
+/// Whether something of the person's own is still to do.
+fn open(fields: &Fields) -> bool {
+    fields.get("status").map(show).as_deref() != Some("done")
+}
+
 fn item_fields(kind: &str, title: &str, at: u64, payload: &str, zone: &FixedOffset) -> Fields {
     let mut fields: Fields = serde_json::from_str(payload).unwrap_or_default();
     fields.insert("title".into(), title.into());
@@ -768,6 +775,17 @@ impl<'a> Engine<'a> {
                         format!("Added to the {kind} record: {title}")
                     });
                 }
+                if let Some(id) = &a.done {
+                    let id = fill(id, &run.vars, "");
+                    let Some((kind, title, _, _)) = self.store.own(&id)? else {
+                        bail!("there is nothing of the person's own with that id")
+                    };
+                    if !crate::store::OWN_EVENTS.contains(&kind.as_str()) {
+                        bail!("only a reminder, a chore or a task can be marked done")
+                    }
+                    self.store.own_set(&id, &[("status", "done".to_string())], &by)?;
+                    return Ok(format!("Marked done: {title}"));
+                }
                 if let Some(snooze) = &a.snooze {
                     let by = seconds(snooze).map_err(|e| anyhow!(e))?;
                     for timer in data.timers.iter_mut().filter(|t| !t.done && t.at > 0) {
@@ -1059,13 +1077,84 @@ impl<'a> Engine<'a> {
 
     /// Offer a new item to a run. True if the run took it.
     #[allow(clippy::too_many_arguments)]
+    /// One thing the person keeps, as an item: its kind, title, fields
+    /// (with its `id`, and `status` open unless marked) and when it is due.
+    fn own_item(&self, id: &str) -> Result<Option<(String, String, Fields, u64)>> {
+        let Some((kind, title, text, fields)) = self.store.own(id)? else {
+            return Ok(None);
+        };
+        let mut fields: Fields = serde_json::from_str(&fields).unwrap_or_default();
+        let due = fields.get("due_at").map(show).unwrap_or_default();
+        let now = self.moment();
+        let at = day_moment(&due, &now)
+            .or_else(|| parse_moment(&due, &now))
+            .map_or(0, |m| m.timestamp().max(1) as u64);
+        fields.insert("id".into(), id.into());
+        fields.insert("title".into(), title.clone().into());
+        fields.insert("kind".into(), kind.clone().into());
+        fields.insert("text".into(), text.into());
+        fields.entry("status").or_insert("open".into());
+        if at > 0 {
+            fields.insert("at".into(), iso(&moment(at, &self.zone)).into());
+        }
+        Ok(Some((kind, title, fields, at)))
+    }
+
+    /// Whether this coming due has not started a run of this workflow yet.
+    fn due_once(&self, workflow: &str, event: &str, id: &str, at: u64) -> Result<bool> {
+        let key = format!("wf_due:{workflow}:{event}:{id}");
+        if self.store.meta(&key)?.as_deref() == Some(&at.to_string()) {
+            return Ok(false);
+        }
+        self.store.set_meta(&key, &at.to_string())?;
+        Ok(true)
+    }
+
+    /// Something of the person's own was marked done. If it repeats
+    /// (`every`: a length such as 1w or 28d), it is open again and due
+    /// the next time: counted from when it was due, or with `from_done`
+    /// from now, as a haircut is. When it was done is kept.
+    fn again(&self, id: &str, fields: &Fields, due: u64) -> Result<()> {
+        let word = |k: &str| fields.get(k).map(show).unwrap_or_default();
+        let now = iso(&self.moment());
+        let every = word("every");
+        if every.is_empty() || seconds(&every).is_err() {
+            if word("done_at").is_empty() {
+                self.store.own_set(id, &[("done_at", now)], "box")?;
+            }
+            return Ok(());
+        }
+        let from_done = word("from_done") == "true" || due == 0;
+        let mut next = if from_done { self.moment() } else { moment(due, &self.zone) };
+        for _ in 0..1000 {
+            next = add(next, &every, 1).map_err(|e| anyhow!(e))?;
+            if next.timestamp() as u64 > self.now {
+                break;
+            }
+        }
+        let times = word("times").parse::<u64>().unwrap_or(0) + 1;
+        self.store.own_set(
+            id,
+            &[
+                ("status", "open".to_string()),
+                ("due_at", iso(&next)),
+                ("done_at", now),
+                ("times", times.to_string()),
+            ],
+            "box",
+        )?;
+        Ok(())
+    }
+
     /// Whether an item is one an event looks ahead for.
     fn is_ahead(&self, event: &Event, kind: &str, fields: &Fields) -> bool {
         event.item.as_deref() == Some(kind) && event.where_.as_ref().is_none_or(|c| c.holds(fields, &Fields::new(), &self.moment()))
     }
 
     fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, id: &str, kind: &str, title: &str, fields: &Fields) -> bool {
-        if data.item_id == id || data.calling.is_some() {
+        // What started a run is not news to it, unless it is something of
+        // the person's own that has changed since.
+        if (data.item_id == id && !crate::store::OWN_EVENTS.contains(&kind)) || data.calling.is_some() {
             return false;
         }
         data.calls = 0;
@@ -1387,6 +1476,60 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            // What the person keeps themselves, made or changed by anyone.
+            let mut seen: Vec<&str> = Vec::new();
+            for change in changes.iter().filter(|c| c.op == "put" && crate::store::OWN_EVENTS.contains(&c.kind.as_str())) {
+                // Many small edits to one thing are one change to look at.
+                if seen.contains(&change.id.as_str()) {
+                    continue;
+                }
+                seen.push(&change.id);
+                let Some((kind, title, fields, at)) = self.own_item(&change.id)? else {
+                    continue;
+                };
+                for (mut run, data) in self.store.runs_active()? {
+                    let (true, Some(w)) = (live(&run.workflow_id), self.def(&run.workflow_id, run.version)) else {
+                        continue;
+                    };
+                    let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+                    if self.on_item(&w, &mut run, &mut data, &change.id, &kind, &title, &fields) {
+                        self.save(&run, &data)?;
+                    }
+                }
+                for (info, w) in &on {
+                    for name in &w.start.on {
+                        let Some(event) = w.events.get(name).filter(|e| e.item.as_deref() == Some(kind.as_str())) else {
+                            continue;
+                        };
+                        if event.ahead.is_some() {
+                            // Its time was moved to inside what the look ahead has passed by.
+                            let looked = self.store.meta(&format!("wf_ahead:{}:{name}", info.id))?.and_then(|t| t.parse::<u64>().ok());
+                            if looked.is_some_and(|looked| at > self.now && at <= looked)
+                                && self.due_once(&info.id, name, &change.id, at)?
+                                && open(&fields)
+                                && self.is_ahead(event, &kind, &fields)
+                            {
+                                self.start(info, w, &title, &change.id, &fields)?;
+                            }
+                            continue;
+                        }
+                        // The event is its becoming so: made, or changed to what the event asks.
+                        let holds = self.is_event(event, &kind, &fields, &Fields::new());
+                        let key = format!("wf_own:{}:{name}:{}", info.id, change.id);
+                        let before = self.store.meta(&key)?;
+                        if before.as_deref() != Some(if holds { "1" } else { "0" }) {
+                            self.store.set_meta(&key, if holds { "1" } else { "0" })?;
+                            if holds {
+                                self.start(info, w, &title, &change.id, &fields)?;
+                            }
+                        }
+                    }
+                }
+                // Done, and it repeats: it comes due again.
+                if fields.get("status").map(show).as_deref() == Some("done") {
+                    self.again(&change.id, &fields, at)?;
+                }
+            }
             let done = changes.is_empty();
             seq = upto;
             self.store.set_meta("workflow_seq", &seq.to_string())?;
@@ -1438,6 +1581,20 @@ impl<'a> Engine<'a> {
                 let looked = self.store.meta(&key)?.and_then(|t| t.parse::<u64>().ok()).unwrap_or(self.now);
                 let upto = self.now + ahead;
                 let kind = event.item.clone().unwrap_or_default();
+                if crate::store::OWN_EVENTS.contains(&kind.as_str()) {
+                    // The person's own: dated by `due_at`, and only while open.
+                    for (id, ..) in self.store.notes_of(&kind)? {
+                        let Some((kind, title, fields, at)) = self.own_item(&id)? else { continue };
+                        if at > 0 {
+                            self.soon(at.saturating_sub(ahead));
+                        }
+                        if at > looked && at <= upto && open(&fields) && self.due_once(&info.id, name, &id, at)? && self.is_ahead(event, &kind, &fields) {
+                            self.start(info, w, &title, &id, &fields)?;
+                        }
+                    }
+                    self.store.set_meta(&key, &upto.to_string())?;
+                    continue;
+                }
                 for hit in self.store.items_search("", std::slice::from_ref(&kind), looked.max(self.now), upto, 200)? {
                     let Some((kind, title, at, _, payload)) = self.store.item(&hit.id)? else {
                         continue;

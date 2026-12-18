@@ -224,7 +224,7 @@ pub struct MapSpec {
     pub marks: Vec<String>,
 }
 
-/// One thing done. Exactly one of `tell`, `note`, `show`, `hide`, `set`, `snooze`, `call`, `read`, `record`.
+/// One thing done. Exactly one of `tell`, `note`, `show`, `hide`, `set`, `snooze`, `call`, `read`, `record`, `done`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -292,6 +292,11 @@ pub struct Action {
     /// are items: connections read them, and a new one can start a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<String>,
+    /// Mark one of the person's own things done, a reminder, a chore or
+    /// a task: its id, such as "{id}" captured from the item that
+    /// started the run. One that repeats comes due again by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
     /// With `record`: what makes it this record and not another, such as
     /// "{reference}". Recording the same key again adds to that record:
     /// fields given are replaced, the others stay.
@@ -1065,6 +1070,7 @@ impl Workflow {
             a.show.is_some(),
             a.hide,
             a.record.is_some(),
+            a.done.is_some(),
         ]
         .iter()
         .filter(|x| **x)
