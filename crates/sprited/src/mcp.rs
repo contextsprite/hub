@@ -156,6 +156,63 @@ fn tools() -> Vec<Tool> {
             }),
         ),
         tool(
+            "query",
+            "Ask a question in SQL (SQLite, one SELECT) over what this person keeps here. Each type that `schema` lists is a table by that name, with the columns `schema` shows for it: always `id` and `title`; for what sources bring in and for records also `at` (its own day and time, UTC, as text) and one column a field. Use it for anything that counts, sums, groups, sorts or compares, such as what was spent where since a day; use `search` to find words. At most 200 rows come back: aggregate, or ask with LIMIT. Nothing can be changed this way.",
+            json!({
+                "type": "object",
+                "properties": { "sql": { "type": "string", "description": "One SELECT statement. Dates are text as YYYY-MM-DD HH:MM:SS; compare them as text or with date()." } },
+                "required": ["sql"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "table_define",
+            "Make a table in the person's own store for rows of one kind that they want kept and asked about later, such as `transaction` or `book`, or add columns to one. Every row also has a `key` it is known by, a `title` and optionally `at`, its own day or time. Fill it with `table_put`, ask it with `query`. To have it filled by itself from what sources bring in, write a workflow that keeps a `record` of this kind.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The kind of row, singular, in lower case: letters, digits and _." },
+                    "about": { "type": "string", "description": "In a sentence, what a row is." },
+                    "columns": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" }, "type": { "type": "string", "enum": ["text", "number", "date"] } },
+                            "required": ["name", "type"]
+                        }
+                    }
+                },
+                "required": ["name", "columns"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "table_put",
+            "Add rows to a table made with `table_define`, or change them: a row whose `key` is already there takes the values given and keeps its others. Up to 500 rows a call.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "table": { "type": "string" },
+                    "rows": {
+                        "type": "array",
+                        "maxItems": 500,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "What this row is known by; the same key again changes the row." },
+                                "title": { "type": "string", "description": "The row in a few words, as a person would name it." },
+                                "at": { "type": "string", "description": "Its own day or time, as YYYY-MM-DD or ISO 8601." }
+                            },
+                            "required": ["key"],
+                            "description": "And one value a column."
+                        }
+                    }
+                },
+                "required": ["table", "rows"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "sources",
             "List the sources this person connected, such as a mail account: what each brings in, whether it is working, and when it last did. A type with no source has no data here.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
@@ -332,6 +389,7 @@ impl Caller {
                 .map(|(kind, _)| kind)
                 .filter(|k| self.can(k, false)),
         );
+        kinds.extend(self.tables().into_iter().map(|t| t.kind));
         kinds.sort();
         kinds.dedup();
         kinds
@@ -340,6 +398,75 @@ impl Caller {
     fn by(&self) -> String {
         format!("agent:{}", self.info.name)
     }
+
+    /// The tables the person asked for that this agent may read.
+    fn tables(&self) -> Vec<crate::store::TableInfo> {
+        self.store
+            .tables()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| self.can(&t.kind, false))
+            .collect()
+    }
+}
+
+/// A day or a moment, as a person or a model writes it, in seconds since 1970.
+fn moment(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(text) {
+        return u64::try_from(at.timestamp()).ok();
+    }
+    if let Ok(at) =
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
+    {
+        return u64::try_from(at.and_utc().timestamp()).ok();
+    }
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    u64::try_from(day.and_hms_opt(12, 0, 0)?.and_utc().timestamp()).ok()
+}
+
+/// Write rows into a table: how many were new, and how many were there
+/// already. All are checked before any is kept.
+pub fn put_rows(store: &Store, table: &crate::store::TableInfo, rows: &[Value]) -> Result<(usize, usize), String> {
+    let mut ready = Vec::new();
+    for (n, row) in rows.iter().enumerate() {
+        let row = row.as_object().ok_or(format!("row {}: not an object", n + 1))?;
+        let key = row
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or(format!("row {}: `key` is required", n + 1))?;
+        let at = match row.get("at").and_then(Value::as_str).filter(|a| !a.is_empty()) {
+            Some(text) => Some(moment(text).ok_or(format!("row {}: `at` is a day as YYYY-MM-DD or a moment as ISO 8601", n + 1))?),
+            None => None,
+        };
+        let title = row.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let mut fields = Map::new();
+        for (name, value) in row.iter().filter(|(name, _)| !["key", "at", "title"].contains(&name.as_str())) {
+            let Some(column) = table.columns.iter().find(|c| c.name == *name) else {
+                return Err(format!("row {}: the table has no column `{name}`; add it with `table_define`", n + 1));
+            };
+            let value = match (column.kind.as_str(), value) {
+                (_, Value::Null) => continue,
+                ("number", Value::Number(_)) => value.clone(),
+                ("number", Value::String(text)) => json!(text.trim().parse::<f64>().map_err(|_| format!("row {}: `{name}` is a number", n + 1))?),
+                (_, Value::String(_)) | (_, Value::Number(_)) | (_, Value::Bool(_)) => value.clone(),
+                _ => return Err(format!("row {}: `{name}` is one value, not a list or an object", n + 1)),
+            };
+            fields.insert(name.clone(), value);
+        }
+        ready.push((key.to_string(), at, title, fields));
+    }
+    let (mut added, mut changed) = (0, 0);
+    for (key, at, title, fields) in ready {
+        match store.record_put(&table.kind, &key, at, &title, &fields, false) {
+            Ok(true) => added += 1,
+            Ok(false) => changed += 1,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok((added, changed))
 }
 
 type ToolResult = Result<Value, String>;
@@ -397,11 +524,40 @@ impl SpriteMcp {
                 }));
             }
         }
+        let tables = caller.tables();
         for (kind, count) in caller.store.record_counts().map_err(|e| e.to_string())? {
-            if caller.can(&kind, false) {
+            if caller.can(&kind, false) && !tables.iter().any(|t| t.kind == kind) {
                 connected.push(kind.clone());
                 types.push(json!({ "type": kind, "access": "read", "count": count, "source": "records the person's workflows keep" }));
             }
+        }
+        for table in &tables {
+            connected.push(table.kind.clone());
+            types.push(json!({
+                "type": table.kind,
+                "access": if caller.can(&table.kind, true) { "read, and write with `table_put`" } else { "read" },
+                "count": table.rows,
+                "source": "a table the person asked to have kept",
+                "about": table.about,
+            }));
+        }
+        // What `query` can ask each type for.
+        for entry in types.iter_mut() {
+            let kind = entry["type"].as_str().unwrap_or("").to_string();
+            let columns: Vec<String> = if OWN_TYPES.contains(&kind.as_str()) {
+                ["id", "title", "text", "status", "due_at", "list", "created", "updated"]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect()
+            } else {
+                let mut all = vec!["id".to_string(), "title".into(), "at".into()];
+                all.extend(caller.store.kind_columns(&kind).unwrap_or_default().into_iter().map(|c| match c.kind.as_str() {
+                    "" => c.name,
+                    kind => format!("{} ({kind})", c.name),
+                }));
+                all
+            };
+            entry["columns"] = json!(columns);
         }
         let note = if connected.is_empty() {
             "Only the types listed exist on this Sprite. No source (mail, calendar, money, health) is connected or shared with you, so there is no such data to query.".to_string()
@@ -423,6 +579,68 @@ impl SpriteMcp {
             );
         }
         Ok(out)
+    }
+
+    fn query(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let sql = arg_str(args, "sql")?;
+        let mut kinds = caller.readable_items(&self.hub);
+        kinds.extend(caller.tables().into_iter().map(|t| t.kind));
+        kinds.sort();
+        kinds.dedup();
+        let answer = caller.store.ask_sql(sql, &kinds, &caller.readable()).map_err(|e| e.to_string())?;
+        let mut out = json!({ "columns": answer.columns, "rows": answer.rows });
+        if answer.more {
+            out["note"] = json!(format!(
+                "Only the first {} rows; there are more. Aggregate, or ask with LIMIT and OFFSET.",
+                crate::store::MOST_ROWS
+            ));
+        }
+        Ok(out)
+    }
+
+    fn table_define(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let name = arg_str(args, "name")?;
+        if !crate::store::column_name(name) {
+            return Err("a table's name is lower-case letters, digits and _, and starts with a letter".into());
+        }
+        if OWN_TYPES.contains(&name) || self.hub.connectors.list().iter().any(|p| p.writes.iter().any(|k| k == name)) {
+            return Err(format!("`{name}` is already a type here that is not a table of this kind; choose another name"));
+        }
+        if !caller.can(name, true) {
+            return Err("the person has not let you keep tables here".into());
+        }
+        let columns: Vec<crate::store::TableColumn> =
+            serde_json::from_value(args.get("columns").cloned().unwrap_or_default()).map_err(|e| format!("`columns`: {e}"))?;
+        for column in &columns {
+            if !crate::store::column_name(&column.name) || ["id", "title", "at", "key"].contains(&column.name.as_str()) {
+                return Err(format!(
+                    "{:?} cannot be a column: a name is lower-case letters, digits and _, and id, key, title and at are there already",
+                    column.name
+                ));
+            }
+            if !["text", "number", "date"].contains(&column.kind.as_str()) {
+                return Err(format!("the type of {} is one of text, number, date", column.name));
+            }
+        }
+        let about = args.get("about").and_then(Value::as_str).unwrap_or("");
+        let table = caller.store.table_define(name, about, &columns, &caller.by()).map_err(|e| e.to_string())?;
+        Ok(json!({ "table": table.kind, "about": table.about, "columns": table.columns, "rows": table.rows }))
+    }
+
+    fn table_put(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let name = arg_str(args, "table")?;
+        let Some(table) = caller.store.table(name).map_err(|e| e.to_string())? else {
+            return Err(format!("there is no table `{name}`; make it with `table_define`"));
+        };
+        if !caller.can(name, true) {
+            return Err("the person has not let you write to this table".into());
+        }
+        let rows = args.get("rows").and_then(Value::as_array).ok_or("`rows` is required")?;
+        if rows.len() > 500 {
+            return Err("at most 500 rows a call".into());
+        }
+        let (added, changed) = put_rows(&caller.store, &table, rows)?;
+        Ok(json!({ "table": name, "added": added, "changed": changed, "rows": caller.store.table(name).ok().flatten().map_or(0, |t| t.rows) }))
     }
 
     fn search(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
@@ -661,6 +879,7 @@ impl SpriteMcp {
             .iter()
             .filter_map(|info| serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()).ok())
             .flat_map(|w| w.records())
+            .chain(caller.store.tables().unwrap_or_default().into_iter().map(|t| t.kind))
             .collect();
         for kind in w.start.on.iter().filter_map(|n| w.events.get(n)).filter_map(|e| e.item.as_deref()) {
             let connected = self
@@ -1026,6 +1245,9 @@ impl SpriteMcp {
             "save" => self.save(caller, args),
             "update" => self.update(caller, args),
             "sources" => self.sources(caller),
+            "query" => self.query(caller, args),
+            "table_define" => self.table_define(caller, args),
+            "table_put" => self.table_put(caller, args),
             "refresh" => self.refresh(caller, args),
             "send_email" => self.send_email(caller, args),
             "request_status" => self.request_status(caller, args),
@@ -1243,8 +1465,11 @@ pub async fn chat(
          The box holds their data: their notes, tasks, lists and reminders, and what their connected sources bring in, such as mail and calendar. \
          Look things up with the tools before you answer about their data; call `schema` first if you do not know what is here, \
          and say so plainly when the box does not hold something. \
+         For anything that counts, sums or compares, such as what was spent where, ask in SQL with `query`. \
          Do what they ask with the tools: keep a note, a task or a reminder with `save`, change one with `update`, \
          and when they want something to happen by itself later, write a workflow with `workflow_propose`. \
+         When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \
+         to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
          A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
          the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
          Write as in a chat: short and plain, the answer first. Simple Markdown is shown (bold, lists, links); no headings, no tables. \

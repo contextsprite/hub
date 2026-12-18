@@ -87,6 +87,13 @@ CREATE TABLE IF NOT EXISTS notices (
 -- What workflows show on the dashboard: one card a workflow.
 CREATE TABLE IF NOT EXISTS cards (workflow_id TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL, body TEXT NOT NULL);
 
+-- Tables the person asked their box to keep: a kind of record with
+-- named columns. `columns` is JSON: [{name, type}].
+CREATE TABLE IF NOT EXISTS tables (
+  kind TEXT PRIMARY KEY, about TEXT NOT NULL DEFAULT '', columns TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL, by TEXT NOT NULL DEFAULT ''
+);
+
 -- The conversation between this person and their box. `extra` is JSON:
 -- the tools an answer used and what waits for the person because of it.
 CREATE TABLE IF NOT EXISTS chat (
@@ -157,6 +164,43 @@ pub struct SearchHit {
 
 /// The source that records kept by workflows are filed under.
 pub const RECORDS: &str = "records";
+
+/// The most rows one question in SQL gets back.
+pub const MOST_ROWS: usize = 200;
+
+/// A column of a table the person asked for. `kind` is `text`, `number`
+/// or `date`; empty when it was never said.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableColumn {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableInfo {
+    pub kind: String,
+    pub about: String,
+    pub columns: Vec<TableColumn>,
+    pub rows: u64,
+}
+
+/// What a question in SQL gave.
+#[derive(Debug, Clone)]
+pub struct SqlAnswer {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// There were more rows than came back.
+    pub more: bool,
+}
+
+/// A name that can stand in SQL as it is: a table's or a column's.
+pub fn column_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+}
 
 impl Store {
     /// Open (or create) an encrypted database with a 32-byte key. Fails when
@@ -610,7 +654,11 @@ impl Store {
         };
         all.extend(fields.clone());
         all.insert("key".into(), key.into());
-        let title = if title.is_empty() { old_title } else { title.to_string() };
+        let title = match (title.is_empty(), old_title.is_empty()) {
+            (false, _) => title.to_string(),
+            (true, false) => old_title,
+            (true, true) => key.to_string(),
+        };
         let text = all.values().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
         self.item_put(
             RECORDS,
@@ -839,6 +887,181 @@ impl Store {
             self.approval_changed(id, "update");
         }
         Ok(n > 0)
+    }
+
+    // ---- tables and questions in SQL ----
+
+    /// Keep a table's description, or add to it: columns named again
+    /// take the new type, the others stay.
+    pub fn table_define(&self, kind: &str, about: &str, columns: &[TableColumn], by: &str) -> Result<TableInfo> {
+        let mut all = self.table(kind)?.map(|t| t.columns).unwrap_or_default();
+        for column in columns {
+            match all.iter_mut().find(|c| c.name == column.name) {
+                Some(old) => old.kind = column.kind.clone(),
+                None => all.push(column.clone()),
+            }
+        }
+        self.db().execute(
+            "INSERT INTO tables (kind, about, columns, created_at, by) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (kind) DO UPDATE SET columns = ?3, about = CASE WHEN ?2 = '' THEN about ELSE ?2 END",
+            rusqlite::params![kind, about, serde_json::to_string(&all)?, crate::now() as i64, by],
+        )?;
+        self.changed("table", kind, "update");
+        self.table(kind)?.ok_or_else(|| anyhow!("the table was not kept"))
+    }
+
+    pub fn table(&self, kind: &str) -> Result<Option<TableInfo>> {
+        Ok(self.tables()?.into_iter().find(|t| t.kind == kind))
+    }
+
+    /// The tables the person asked for, with how many rows each has.
+    pub fn tables(&self) -> Result<Vec<TableInfo>> {
+        let db = self.db();
+        let mut stmt =
+            db.prepare("SELECT kind, about, columns, (SELECT count(*) FROM items WHERE type = tables.kind AND deleted = 0) FROM tables ORDER BY kind")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TableInfo {
+                kind: r.get(0)?,
+                about: r.get(1)?,
+                columns: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                rows: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The columns a kind of item can be asked about in SQL, besides
+    /// `id`, `title` and `at`: those its table names, and the fields its
+    /// latest items carry.
+    pub fn kind_columns(&self, kind: &str) -> Result<Vec<TableColumn>> {
+        let mut all = self.table(kind)?.map(|t| t.columns).unwrap_or_default();
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT f.key FROM (SELECT payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY ingested_at DESC LIMIT 200) i,
+             json_each(i.payload) f WHERE f.type NOT IN ('object', 'array') ORDER BY f.key",
+        )?;
+        let found = stmt.query_map([kind], |r| r.get::<_, String>(0))?;
+        for name in found.flatten().filter(|n| column_name(n) && !["id", "title", "at"].contains(&n.as_str())) {
+            if !all.iter().any(|c| c.name == name) {
+                all.push(TableColumn { name, kind: String::new() });
+            }
+        }
+        Ok(all)
+    }
+
+    /// Answer a question asked in SQL. Each of `kinds` (kinds of item
+    /// from sources and records) and `own` (kinds the person writes) is
+    /// a table for the length of the question; nothing else in the store
+    /// can be read, nothing can be written, and a question that takes
+    /// too long is stopped. At most `MOST_ROWS` rows come back.
+    pub fn ask_sql(&self, sql: &str, kinds: &[String], own: &[String]) -> Result<SqlAnswer> {
+        let mut views: Vec<(String, String)> = Vec::new();
+        for kind in kinds.iter().filter(|k| column_name(k)) {
+            let mut select = "SELECT id, title, CASE WHEN occurred_at > 0 THEN datetime(occurred_at, 'unixepoch') END AS at".to_string();
+            for column in self.kind_columns(kind)? {
+                let field = format!("json_extract(payload, '$.\"{}\"')", column.name);
+                select.push_str(&match column.kind.as_str() {
+                    "number" => format!(", CAST({field} AS REAL) AS \"{}\"", column.name),
+                    _ => format!(", {field} AS \"{}\"", column.name),
+                });
+            }
+            views.push((kind.clone(), format!("{select} FROM items WHERE type = '{kind}' AND deleted = 0")));
+        }
+        for kind in own.iter().filter(|k| column_name(k)) {
+            views.push((
+                kind.clone(),
+                format!(
+                    "SELECT id, title, body AS text, json_extract(fields, '$.status') AS status, json_extract(fields, '$.due_at') AS due_at, \
+                     json_extract(fields, '$.list') AS list, datetime(created_at, 'unixepoch') AS created, datetime(updated_at, 'unixepoch') AS updated \
+                     FROM notes WHERE kind = '{kind}' AND archived = 0"
+                ),
+            ));
+        }
+        let mut db = self.db();
+        // A table of the store's own by that name would be hidden behind
+        // the view for as long as it is there: such a kind gets none.
+        let taken: Vec<String> = {
+            let mut stmt = db.prepare("SELECT name FROM main.sqlite_master")?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        views.retain(|(name, _)| !taken.contains(name));
+        let names: Vec<String> = views.iter().map(|(name, _)| name.clone()).collect();
+        for (name, select) in &views {
+            db.execute_batch(&format!("DROP VIEW IF EXISTS temp.\"{name}\"; CREATE TEMP VIEW \"{name}\" AS {select};"))?;
+        }
+        let allowed = names.clone();
+        let real = taken;
+        db.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match ctx.action {
+                AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+                AuthAction::Function { function_name } if !["load_extension", "sqlcipher_export", "fts3_tokenizer"].contains(&function_name) => {
+                    Authorization::Allow
+                }
+                AuthAction::Read { table_name, .. } => {
+                    let view = |name: &str| allowed.iter().any(|v| v == name);
+                    // The store's own tables are read only through a view.
+                    // A name that is no table of the store is one the
+                    // question made for itself, such as a WITH.
+                    let own = real.iter().any(|t| t == table_name) || table_name.starts_with("sqlite_") || table_name == "dbstat";
+                    if view(table_name) || !own || (["items", "notes"].contains(&table_name) && ctx.accessor.is_some_and(view)) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                _ => Authorization::Deny,
+            }
+        }))?;
+        let started = std::time::Instant::now();
+        db.progress_handler(1000, Some(move || started.elapsed() > std::time::Duration::from_secs(3)))?;
+        let answer = (|| -> Result<SqlAnswer> {
+            let mut stmt = db.prepare(sql)?;
+            if !stmt.readonly() {
+                bail!("only a SELECT can be asked");
+            }
+            let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            let mut more = false;
+            while let Some(row) = rows.next()? {
+                if out.len() == MOST_ROWS {
+                    more = true;
+                    break;
+                }
+                let mut cells = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    cells.push(match row.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                        rusqlite::types::ValueRef::Integer(n) => n.into(),
+                        rusqlite::types::ValueRef::Real(n) => serde_json::json!(n),
+                        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).chars().take(500).collect::<String>().into(),
+                        rusqlite::types::ValueRef::Blob(_) => "(not text)".into(),
+                    });
+                }
+                out.push(cells);
+            }
+            Ok(SqlAnswer { columns, rows: out, more })
+        })();
+        let none: Option<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization> = None;
+        db.authorizer(none)?;
+        db.progress_handler(0, None::<fn() -> bool>)?;
+        for name in &names {
+            let _ = db.execute_batch(&format!("DROP VIEW IF EXISTS temp.\"{name}\";"));
+        }
+        answer.map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::OperationInterrupted => {
+                anyhow!("that took too long; ask for less at a time")
+            }
+            Some(rusqlite::Error::SqliteFailure(code, said)) if code.code == rusqlite::ErrorCode::AuthorizationForStatementDenied => {
+                anyhow!(
+                    "{}. Only SELECT over these tables can be asked: {}",
+                    said.clone().unwrap_or_default(),
+                    names.join(", ")
+                )
+            }
+            _ => e,
+        })
     }
 
     // ---- the conversation ----

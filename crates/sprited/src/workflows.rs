@@ -163,7 +163,7 @@ impl Catalog for BoxCatalog<'_> {
     }
     fn records(&self, kind: &str) -> bool {
         let kept = |info: WorkflowInfo| parse(&info.def).is_ok_and(|w| w.records().iter().any(|k| k == kind));
-        self.1.workflows().unwrap_or_default().into_iter().any(kept)
+        self.1.workflows().unwrap_or_default().into_iter().any(kept) || self.1.table(kind).ok().flatten().is_some()
     }
 }
 

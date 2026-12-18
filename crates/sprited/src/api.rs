@@ -705,9 +705,12 @@ struct ChatQuery {
 async fn chat(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Chat> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
+    // The number first: a message that lands meanwhile is then asked for again.
+    let seq = store.last_seq()?;
     Ok(Json(Chat {
         messages: store.chat(q.before, q.limit.unwrap_or(50).min(200))?,
         model: crate::model::has(&store),
+        seq,
     }))
 }
 
@@ -718,7 +721,7 @@ async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let store = store_for(&hub, &device)?;
     let said: ChatSay = parse(&body)?;
     let messages = crate::chat::say(&hub, &device.person_id, &store, &said.text).map_err(ApiErr::bad)?;
-    Ok(Json(Chat { messages, model: true }))
+    Ok(Json(Chat { messages, model: true, seq: 0 }))
 }
 
 /// Forget the conversation.
@@ -730,6 +733,7 @@ async fn chat_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, heade
     Ok(Json(Chat {
         messages: Vec::new(),
         model: crate::model::has(&store),
+        seq: store.last_seq()?,
     }))
 }
 

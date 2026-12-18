@@ -506,6 +506,8 @@ impl Hub {
     /// came of it is printed, without the settings. A file that holds
     /// `model_key` instead gives that person's box its model key, tried
     /// first as the app's would be.
+    /// A file that holds `table` (with `columns` and `rows`, and `about`
+    /// if wanted) adds those rows to that table of the person's.
     async fn imports(self: &Arc<Self>) {
         let Ok(files) = std::fs::read_dir(self.dir.join("import")) else { return };
         let open = self.open_people();
@@ -530,6 +532,27 @@ impl Hub {
                     Err(said) => println!("sprited: import/{name}: the model key is not kept: {said}"),
                 }
                 let _ = std::fs::remove_file(&file);
+                continue;
+            }
+            // Rows for a table, moved from another program: the table is
+            // made if it is not there, and the rows are added to it.
+            if let Some(kind) = asked["table"].as_str() {
+                let outcome = (|| -> Result<(usize, usize), String> {
+                    if !crate::store::column_name(kind) {
+                        return Err("a table's name is lower-case letters, digits and _".into());
+                    }
+                    let columns: Vec<crate::store::TableColumn> = serde_json::from_value(asked["columns"].clone()).map_err(|e| format!("`columns`: {e}"))?;
+                    let table = store
+                        .table_define(kind, asked["about"].as_str().unwrap_or(""), &columns, "import")
+                        .map_err(|e| e.to_string())?;
+                    crate::mcp::put_rows(store, &table, asked["rows"].as_array().map_or(&[][..], Vec::as_slice))
+                })();
+                let _ = std::fs::remove_file(&file);
+                match outcome {
+                    Ok((added, changed)) => println!("sprited: import/{name}: {added} new and {changed} known rows in the table {kind}"),
+                    Err(said) => println!("sprited: import/{name}: no rows kept: {said}"),
+                }
+                self.bump();
                 continue;
             }
             let outcome = async {

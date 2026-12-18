@@ -986,6 +986,9 @@ pub struct Chat {
     /// Whether the box has a model key: without one it cannot answer.
     #[serde(default)]
     pub model: bool,
+    /// The box's latest change: where to wait for changes from.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// A kind of record the person's workflows keep, such as `bill`.
