@@ -1284,3 +1284,6 @@ mod room_tests {
         assert_eq!(Room::default().given(&small), small);
     }
 }
+
+pub mod browser;
+pub use browser::*;

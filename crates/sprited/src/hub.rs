@@ -45,6 +45,7 @@ pub enum ClaimError {
 }
 
 pub struct Hub {
+    pub(crate) browser: crate::browser::Listeners,
     pub(crate) dir: PathBuf,
     pub box_id: String,
     pub cert_pem: String,
@@ -125,6 +126,7 @@ impl Hub {
         };
         let (boot_secret, boot_public) = sprite_proto::seal::sealing_keypair();
         let hub = Hub {
+            browser: Default::default(),
             dir: dir.to_path_buf(),
             box_id,
             cert_pem,

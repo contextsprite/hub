@@ -222,6 +222,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        crate::browser::migrate(&conn)?;
         // Stores made before items had a title.
         if conn.prepare("SELECT title FROM items LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")?;
@@ -274,7 +275,7 @@ impl Store {
         Ok(Store { conn: Mutex::new(conn) })
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 

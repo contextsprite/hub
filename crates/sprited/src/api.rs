@@ -77,6 +77,12 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/model", get(model).put(model_set).delete(model_clear))
         .route("/v1/records", get(records))
         .route("/v1/ask", post(ask))
+        .route("/v1/browser/next", get(browser_next))
+        .route("/v1/browser/done", post(browser_done))
+        .route("/v1/browser/session", post(browser_control))
+        .route("/v1/browser/sites", get(browser_sites).put(browser_sites_set))
+        .route("/v1/browser/steps", get(browser_steps))
+        .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
@@ -841,4 +847,73 @@ async fn connect_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, met
         Some(agent_id) => Ok(Json(ConnectDone { agent_id })),
         None => Err(ApiErr::new(StatusCode::NOT_FOUND, "that request is no longer waiting")),
     }
+}
+
+#[derive(Deserialize)]
+struct BrowserQuery {
+    #[serde(default)]
+    wait: u64,
+    executor: Option<String>,
+    session: Option<String>,
+    limit: Option<usize>,
+}
+async fn browser_next(
+    State(hub): State<Arc<Hub>>,
+    Query(q): Query<BrowserQuery>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Res<Option<BrowserDelivery>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(
+        crate::browser::next(
+            &hub,
+            &device.person_id,
+            &device.device_id,
+            &store,
+            q.executor.as_deref().unwrap_or("in_app"),
+            q.wait,
+        )
+        .await?,
+    ))
+}
+async fn browser_done(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    if body.len() > 128_000 {
+        return Err(ApiErr::bad("browser result is too large"));
+    }
+    crate::browser::done(store_for(&hub, &device)?.as_ref(), &device.device_id, parse(&body)?)?;
+    hub.bump();
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+async fn browser_control(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    crate::browser::control(store_for(&hub, &device)?.as_ref(), &device.device_id, parse(&body)?)?;
+    hub.bump();
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+async fn browser_sites(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<String>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::browser::sites(store_for(&hub, &device)?.as_ref())?))
+}
+async fn browser_sites_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Vec<String>> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    if body.len() > 32_000 {
+        return Err(ApiErr::bad("too many websites"));
+    }
+    Ok(Json(crate::browser::set_sites(store_for(&hub, &device)?.as_ref(), parse(&body)?)?))
+}
+async fn browser_steps(State(hub): State<Arc<Hub>>, Query(q): Query<BrowserQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<BrowserRecord>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::browser::history(
+        store_for(&hub, &device)?.as_ref(),
+        q.session.as_deref().unwrap_or(""),
+        q.limit.unwrap_or(100),
+    )?))
+}
+async fn browser_shot(State(hub): State<Arc<Hub>>, Path(_id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Result<Response, ApiErr> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    store_for(&hub, &device)?;
+    Err(ApiErr::new(StatusCode::NOT_FOUND, "pictures are not captured by this browser"))
 }

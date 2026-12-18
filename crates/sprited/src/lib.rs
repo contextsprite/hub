@@ -2,6 +2,7 @@
 //! memory, and serves the app API and the MCP server over one HTTPS port.
 
 pub mod api;
+pub mod browser;
 pub mod chat;
 pub mod hub;
 pub mod keeper;
