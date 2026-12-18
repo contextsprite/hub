@@ -1008,6 +1008,25 @@ pub struct ThreadNew {
     pub title: String,
 }
 
+/// Someone in the person's address book, as their phone gives it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub name: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub emails: Vec<String>,
+    #[serde(default)]
+    pub phones: Vec<String>,
+}
+
+/// How many contacts the box holds and when the phone last gave them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactsInfo {
+    pub count: u64,
+    pub updated_at: u64,
+}
+
 /// A page the person looks at, drawn from what the box holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewInfo {

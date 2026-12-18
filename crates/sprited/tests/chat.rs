@@ -39,7 +39,11 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 let last = messages.last().cloned().unwrap_or_default();
                 // A tool's answer came back: say what it led to.
                 if let Some(back) = last["content"][0]["content"].as_str() {
-                    let said = if back.contains("the person can open it") {
+                    let said = if back.contains("\"known\": true") && back.contains("Anna de Vries") {
+                        "That is Anna, from your contacts."
+                    } else if back.contains("\"known\": false") {
+                        "Nobody you know."
+                    } else if back.contains("the person can open it") {
                         "Here is your day."
                     } else if back.contains("does not run") {
                         "That view did not work."
@@ -56,6 +60,14 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 }
                 if words.contains("Remind me") {
                     return (StatusCode::OK, Json(uses("save", json!({ "type": "reminder", "title": "Call the dentist" }))));
+                }
+                if words.contains("Who is") {
+                    let who = if words.contains("stranger") {
+                        json!({ "email": "stranger@example.com" })
+                    } else {
+                        json!({ "phone": "06 1234 5678" })
+                    };
+                    return (StatusCode::OK, Json(uses("who_is", who)));
                 }
                 if words.contains("my day") {
                     let table = if words.contains("wrong") { "nothing_here" } else { "reminder" };
@@ -212,6 +224,27 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(phone.send("DELETE", &format!("/v1/views/{}", views[0].id), None).await.0, 200);
     assert!(phone.get::<Vec<ViewInfo>>("/v1/views").await.is_empty());
 
+    // Contacts: the phone gives them, the model can ask about one person
+    // and nothing more, and only once there are any.
+    let offered = |asked: &Asked| -> bool {
+        let last = asked.lock().unwrap().last().cloned().unwrap();
+        last["tools"].as_array().unwrap().iter().any(|t| t["name"] == "who_is")
+    };
+    assert!(!offered(&asked));
+    let book = json!([
+        { "name": "Anna de Vries", "org": "", "emails": ["anna@example.com"], "phones": ["+31 6 1234 5678"] },
+        { "name": "", "org": "", "emails": ["nobody@example.com"], "phones": [] },
+    ]);
+    let (status, kept) = phone.send("PUT", "/v1/contacts", Some(book)).await;
+    assert_eq!((status, kept["count"].as_u64()), (200, Some(1)), "{kept}");
+    assert_eq!(say(&phone, "Who is calling?").await.text, "That is Anna, from your contacts.");
+    assert!(offered(&asked));
+    assert_eq!(say(&phone, "Who is this stranger?").await.text, "Nobody you know.");
+    // Contacts are no type to read: not in the schema, not in SQL.
+    let schema = asked.lock().unwrap().iter().any(|b| b.to_string().contains("contact_ways"));
+    assert!(!schema);
+    assert_eq!(phone.send("PUT", "/v1/contacts", Some(json!([]))).await.1["count"], 0);
+
     // When the model cannot be asked, the answer says why, and that
     // exchange is left out of what the model hears next.
     let answer = say(&phone, "Now break").await;
@@ -267,7 +300,7 @@ async fn a_person_talks_with_their_box() {
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
-    assert_eq!(before.messages.len(), 12);
+    assert_eq!(before.messages.len(), 16);
     let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);

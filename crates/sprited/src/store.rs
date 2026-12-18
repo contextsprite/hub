@@ -197,6 +197,22 @@ pub struct SqlAnswer {
     pub more: bool,
 }
 
+/// An email address as contacts are looked up by it.
+fn email_way(email: &str) -> String {
+    let email = email.trim().to_lowercase();
+    if email.contains('@') { format!("e:{email}") } else { String::new() }
+}
+
+/// A phone number as contacts are looked up by it: its last nine digits,
+/// so +31 6 1234 5678 and 06 12345678 are the same.
+fn phone_way(phone: &str) -> String {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 7 {
+        return String::new();
+    }
+    format!("p:{}", &digits[digits.len().saturating_sub(9)..])
+}
+
 /// A name that can stand in SQL as it is: a table's or a column's.
 pub fn column_name(name: &str) -> bool {
     !name.is_empty()
@@ -282,6 +298,10 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
                state TEXT NOT NULL, tokens INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS contacts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, org TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS contact_ways (way TEXT NOT NULL, contact INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS contact_way ON contact_ways(way);
              CREATE TABLE IF NOT EXISTS views (
                id TEXT PRIMARY KEY, title TEXT NOT NULL, about TEXT NOT NULL, queries TEXT NOT NULL,
                html TEXT NOT NULL, by TEXT NOT NULL, updated_at INTEGER NOT NULL);",
@@ -1340,6 +1360,68 @@ impl Store {
         )?;
         let rows = stmt.query_map(rusqlite::params![kind, after as i64, upto as i64], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- contacts ----
+
+    /// The person's address book, whole, in place of what was held. It
+    /// is no type an assistant reads: only `contact_by` looks into it.
+    pub fn contacts_set(&self, contacts: &[sprite_proto::Contact]) -> Result<u64> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute_batch("DELETE FROM contacts; DELETE FROM contact_ways;")?;
+        let mut kept = 0;
+        for contact in contacts.iter().filter(|c| !c.name.trim().is_empty() || !c.org.trim().is_empty()) {
+            tx.execute("INSERT INTO contacts (name, org) VALUES (?1, ?2)", [contact.name.trim(), contact.org.trim()])?;
+            let id = tx.last_insert_rowid();
+            let ways = contact.emails.iter().map(|e| email_way(e)).chain(contact.phones.iter().map(|p| phone_way(p)));
+            for way in ways.filter(|w| w.len() > 4) {
+                tx.execute("INSERT INTO contact_ways (way, contact) VALUES (?1, ?2)", rusqlite::params![way, id])?;
+            }
+            kept += 1;
+        }
+        tx.execute(
+            "INSERT INTO meta (k, v) VALUES ('contacts_at', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1",
+            [crate::now().to_string()],
+        )?;
+        tx.commit()?;
+        Ok(kept)
+    }
+
+    pub fn contacts_info(&self) -> Result<sprite_proto::ContactsInfo> {
+        let count: i64 = self.db().query_row("SELECT count(*) FROM contacts", [], |r| r.get(0))?;
+        Ok(sprite_proto::ContactsInfo {
+            count: count as u64,
+            updated_at: self.meta("contacts_at")?.and_then(|t| t.parse().ok()).unwrap_or(0),
+        })
+    }
+
+    /// Who an address or a number belongs to, if they are in the
+    /// person's contacts: their name and organisation.
+    pub fn contact_by(&self, email: &str, phone: &str) -> Result<Option<(String, String)>> {
+        let db = self.db();
+        for way in [email_way(email), phone_way(phone)].into_iter().filter(|w| w.len() > 4) {
+            let found = db
+                .query_row(
+                    "SELECT c.name, c.org FROM contact_ways w JOIN contacts c ON c.id = w.contact WHERE w.way = ?1 LIMIT 1",
+                    [&way],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a name is one in the person's contacts, compared whole
+    /// and without regard to case: how many carry it.
+    pub fn contacts_named(&self, name: &str) -> Result<u64> {
+        let n: i64 = self
+            .db()
+            .query_row("SELECT count(*) FROM contacts WHERE name = ?1 COLLATE NOCASE", [name.trim()], |r| r.get(0))?;
+        Ok(n as u64)
     }
 
     // ---- views ----

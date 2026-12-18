@@ -1279,6 +1279,27 @@ pub struct Step {
     pub gave: String,
 }
 
+/// Whether one person is in the contacts: an answer about them alone.
+fn who_is(store: &Store, args: &Map<String, Value>) -> ToolResult {
+    let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (email, phone, name) = (word("email"), word("phone"), word("name"));
+    if email.is_empty() && phone.is_empty() && name.is_empty() {
+        return Err("give an `email`, a `phone` or a full `name`".into());
+    }
+    if let Some((name, org)) = store.contact_by(&email, &phone).map_err(|e| e.to_string())? {
+        return Ok(json!({ "known": true, "name": name, "organisation": org }));
+    }
+    if !name.is_empty() {
+        let n = store.contacts_named(&name).map_err(|e| e.to_string())?;
+        if n > 0 {
+            return Ok(
+                json!({ "known": true, "note": "someone in their contacts has this name; the address or number is not one the contacts have for them" }),
+            );
+        }
+    }
+    Ok(json!({ "known": false }))
+}
+
 /// A question in SQL asked by the box itself, for the person: over
 /// everything they keep here.
 pub(crate) fn own_sql(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, sql: &str) -> anyhow::Result<crate::store::SqlAnswer> {
@@ -1395,6 +1416,16 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 "html": { "type": "string", "description": "The body of the page." } } },
         }));
     }
+    if store.contacts_info().is_ok_and(|c| c.count > 0) {
+        offered.push(json!({
+            "name": "who_is",
+            "description": "Ask whether someone is in the person's contacts, by the email address or phone number they wrote or called from, or by their full name. \
+                            Answers for that one only: whether they are known, and if so under which name and organisation. The contacts cannot be listed or searched. \
+                            Use it to tell a mail from someone they know from one from a stranger or a company.",
+            "input_schema": { "type": "object", "properties": {
+                "email": { "type": "string" }, "phone": { "type": "string" }, "name": { "type": "string", "description": "A full name, as written." } } },
+        }));
+    }
     if talk.tell.is_some() {
         offered.push(json!({
             "name": "tell",
@@ -1437,7 +1468,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
             let name = block["name"].as_str().unwrap_or("").to_string();
             let args = block["input"].as_object().cloned().unwrap_or_default();
-            let result: ToolResult = if talk.writes && name == "view_save" {
+            let result: ToolResult = if name == "who_is" {
+                who_is(&store, &args)
+            } else if talk.writes && name == "view_save" {
                 crate::views::save(&hub, person_id, &store, &args, "model")
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
                 let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();

@@ -88,6 +88,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
+        .route("/v1/contacts", get(contacts).put(contacts_set))
         .route("/v1/views", get(views))
         .route("/v1/views/{id}", get(view).delete(view_remove))
         .route("/v1/notices", get(notices))
@@ -805,6 +806,25 @@ async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
 async fn decisions(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Decision>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(store_for(&hub, &device)?.decisions(q.limit.unwrap_or(50).min(500))?))
+}
+
+/// How many contacts the box holds.
+async fn contacts(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<ContactsInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.contacts_info()?))
+}
+
+/// The phone gives the person's address book, whole; an empty one takes
+/// it away again.
+async fn contacts_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ContactsInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let all: Vec<Contact> = parse(&body)?;
+    if all.len() > 20_000 {
+        return Err(ApiErr::bad("that is more contacts than a box takes"));
+    }
+    store.contacts_set(&all)?;
+    Ok(Json(store.contacts_info()?))
 }
 
 /// The views the person can open.
