@@ -31,6 +31,24 @@ fn says(text: &str) -> Value {
 async fn model(asked: Asked) -> std::net::SocketAddr {
     let app = Router::new()
         .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        // Mistral's side: one answer, after one use of a tool.
+        .route(
+            "/v1/chat/completions",
+            post(|State(asked): State<Asked>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                asked.lock().unwrap().push(body.clone());
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer m-key") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Unauthorized" })));
+                }
+                let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
+                let message = if last["role"] == "tool" {
+                    json!({ "role": "assistant", "content": "Bonjour.", "tool_calls": null })
+                } else {
+                    json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "D681PevKs", "type": "function", "function": { "name": "sources", "arguments": "{}" } }] })
+                };
+                let usage = json!({ "prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10 });
+                (StatusCode::OK, Json(json!({ "choices": [{ "index": 0, "finish_reason": "stop", "message": message }], "usage": usage })))
+            }),
+        )
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
@@ -143,6 +161,7 @@ async fn a_person_talks_with_their_box() {
     }
     let env = [
         ("SPRITE_MODEL_URL", format!("http://{addr}")),
+        ("SPRITE_MISTRAL_URL", format!("http://{addr}")),
         ("SPRITE_CONNECTORS", plugins.to_str().unwrap().to_string()),
     ];
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
@@ -342,4 +361,37 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);
     assert!(phone.get::<Chat>("/v1/chat").await.messages.is_empty());
+
+    // Another maker's model is chosen like any other; it needs that maker's
+    // own key, and the conversation goes on in the same way, tools and all.
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-large-latest" }))).await;
+    assert_eq!(
+        (status, info["set"].as_bool(), info["maker"].as_str()),
+        (200, Some(false), Some("Mistral")),
+        "{info}"
+    );
+    assert_eq!(
+        info["makers"],
+        json!([{ "name": "Anthropic", "first": "claude-opus-5-5", "set": true }, { "name": "Mistral", "first": "mistral-large-latest", "set": false }])
+    );
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": "m-key" }))).await;
+    assert_eq!((status, info["set"].as_bool()), (200, Some(true)), "{info}");
+    let used: RoundsInfo = phone.get("/v1/rounds").await;
+    assert_eq!(say(&phone, "Hello").await.text, "Bonjour.");
+    let sent = asked.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (sent["model"].as_str(), sent["messages"][0]["role"].as_str()),
+        (Some("mistral-large-latest"), Some("system"))
+    );
+    let tool = sent["messages"].as_array().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (tool["role"].as_str(), tool["tool_call_id"].as_str(), tool["name"].as_str()),
+        (Some("tool"), Some("D681PevKs"), Some("sources"))
+    );
+    assert!(sent["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "search"));
+    let _ = used;
+    // Removing the key removes this maker's; the other's is still there.
+    assert_eq!(phone.send("DELETE", "/v1/model", None).await.0, 200);
+    let (_, info) = phone.send("PUT", "/v1/model", Some(json!({ "model": "claude-sonnet-5-5" }))).await;
+    assert_eq!((info["set"].as_bool(), info["maker"].as_str()), (Some(true), Some("Anthropic")), "{info}");
 }

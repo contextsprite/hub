@@ -1178,9 +1178,26 @@ pub struct ModelInfo {
     /// Where a key is made.
     #[serde(default)]
     pub link: String,
+    /// Who makes the model asked, as a name: the key is theirs.
+    #[serde(default)]
+    pub maker: String,
+    /// The makers there are, each with the first of its models: choosing
+    /// that model is how the person changes maker.
+    #[serde(default)]
+    pub makers: Vec<ModelMaker>,
     /// What was last sent could not be asked, and why; empty when all is well.
     #[serde(default)]
     pub trouble: String,
+}
+
+/// Someone whose models the box can ask.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMaker {
+    pub name: String,
+    /// The model chosen when the person picks this maker.
+    pub first: String,
+    /// Whether the box keeps a key of theirs.
+    pub set: bool,
 }
 
 /// Give the box a model key, or choose the model. A key is tried before
