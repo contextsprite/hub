@@ -507,7 +507,9 @@ impl Hub {
     /// `model_key` instead gives that person's box its model key, tried
     /// first as the app's would be.
     /// A file that holds `table` (with `columns` and `rows`, and `about`
-    /// if wanted) adds those rows to that table of the person's.
+    /// if wanted) adds those rows to that table of the person's; with
+    /// `source`, a plugin's id, they become items of the person's source
+    /// of that plugin instead.
     async fn imports(self: &Arc<Self>) {
         let Ok(files) = std::fs::read_dir(self.dir.join("import")) else { return };
         let open = self.open_people();
@@ -537,7 +539,8 @@ impl Hub {
             // Rows for a table, moved from another program: the table is
             // made if it is not there, and the rows are added to it.
             if let Some(kind) = asked["table"].as_str() {
-                let outcome = (|| -> Result<(usize, usize), String> {
+                let rows = asked["rows"].as_array().cloned().unwrap_or_default();
+                let outcome = (|| -> Result<String, String> {
                     if !crate::store::column_name(kind) {
                         return Err("a table's name is lower-case letters, digits and _".into());
                     }
@@ -545,11 +548,48 @@ impl Hub {
                     let table = store
                         .table_define(kind, asked["about"].as_str().unwrap_or(""), &columns, "import")
                         .map_err(|e| e.to_string())?;
-                    crate::mcp::put_rows(store, &table, asked["rows"].as_array().map_or(&[][..], Vec::as_slice))
+                    let Some(plugin) = asked["source"].as_str() else {
+                        let (added, changed) = crate::mcp::put_rows(store, &table, &rows)?;
+                        return Ok(format!("{added} new and {changed} known rows in the table {kind}"));
+                    };
+                    // Rows that belong to a source the person has: they are
+                    // kept as that source's own items, under the ids it
+                    // gives them, so what it brings in later is the same
+                    // rows. Rows of the same keys kept before as plain rows
+                    // of the table go.
+                    let source = store
+                        .sources()
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|s| s.connector == plugin)
+                        .ok_or(format!("{plugin} is not connected for this person"))?;
+                    let (mut kept, mut keys) = (0, Vec::new());
+                    for row in &rows {
+                        let row = row.as_object().ok_or("a row is not an object")?;
+                        let key = row.get("key").and_then(Value::as_str).filter(|k| !k.is_empty()).ok_or("a row has no `key`")?;
+                        let at = row.get("at").and_then(Value::as_str).and_then(crate::mcp::moment).unwrap_or(0);
+                        let title = row.get("title").and_then(Value::as_str).unwrap_or(key);
+                        let fields: serde_json::Map<String, Value> = row
+                            .iter()
+                            .filter(|(name, _)| !["key", "at", "title"].contains(&name.as_str()))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let text = fields.values().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+                        let wrote = store
+                            .item_put(&source.id, "", kind, key, at, title, &text, &Value::Object(fields).to_string())
+                            .map_err(|e| e.to_string())?;
+                        kept += usize::from(wrote.is_some());
+                        keys.push(key.to_string());
+                    }
+                    let moved = store.records_drop(kind, &keys).map_err(|e| e.to_string())?;
+                    Ok(format!(
+                        "{kept} rows kept as items of {} ({moved} of them were plain rows of the table {kind} before)",
+                        source.name
+                    ))
                 })();
                 let _ = std::fs::remove_file(&file);
                 match outcome {
-                    Ok((added, changed)) => println!("sprited: import/{name}: {added} new and {changed} known rows in the table {kind}"),
+                    Ok(said) => println!("sprited: import/{name}: {said}"),
                     Err(said) => println!("sprited: import/{name}: no rows kept: {said}"),
                 }
                 self.bump();

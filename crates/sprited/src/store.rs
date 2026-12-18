@@ -673,6 +673,29 @@ impl Store {
         Ok(old.is_none())
     }
 
+    /// Take records of one kind out, by their keys: for rows that now
+    /// come from a source of their own. Returns how many went.
+    pub fn records_drop(&self, kind: &str, keys: &[String]) -> Result<usize> {
+        use sha2::Digest;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let now = crate::now() as i64;
+        let mut gone = 0;
+        for key in keys {
+            let id = format!("{kind}_{}", &hex::encode(sha2::Sha256::digest(format!("{RECORDS}\n{key}")))[..20]);
+            if tx.execute("DELETE FROM items WHERE id = ?1 AND source = ?2", [&id, RECORDS])? > 0 {
+                tx.execute("DELETE FROM items_fts WHERE id = ?1", [&id])?;
+                tx.execute(
+                    "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, 'delete', ?3, 'source')",
+                    rusqlite::params![kind, id, now],
+                )?;
+                gone += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(gone)
+    }
+
     /// The kinds of record kept, with how many of each.
     pub fn record_counts(&self) -> Result<Vec<(String, u64)>> {
         let db = self.db();

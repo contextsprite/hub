@@ -38,3 +38,5 @@ sprite-wasm = { path = "../sprite-wasm", features = ["standin"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
 tempfile = "3"
 flate2 = "1"
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+rand = "0.8"

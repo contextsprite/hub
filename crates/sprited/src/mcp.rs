@@ -411,7 +411,7 @@ impl Caller {
 }
 
 /// A day or a moment, as a person or a model writes it, in seconds since 1970.
-fn moment(text: &str) -> Option<u64> {
+pub(crate) fn moment(text: &str) -> Option<u64> {
     let text = text.trim();
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(text) {
         return u64::try_from(at.timestamp()).ok();
@@ -532,6 +532,10 @@ impl SpriteMcp {
             }
         }
         for table in &tables {
+            // A source brings this kind in itself: it is listed already.
+            if connected.contains(&table.kind) {
+                continue;
+            }
             connected.push(table.kind.clone());
             types.push(json!({
                 "type": table.kind,
