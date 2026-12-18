@@ -157,7 +157,7 @@ async fn transactions_and_balances_come_in_signed_for() {
     let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
     let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
 
-    let sessions = json!([{ "bank": "A Bank", "session_id": "s1", "valid_until": "2027-06-01T00:00:00+00:00",
+    let sessions = json!([{ "bank": "A Bank", "session_id": "s1", "valid_until": "2030-01-01T00:00:00+00:00",
         "accounts": [{ "uid": "acc-1", "name": "Current", "iban": "NL00BANK0000000001" }] }]);
     let with = |pem: String| {
         json!({ "connector": ID, "name": "", "settings": {
@@ -201,7 +201,7 @@ async fn transactions_and_balances_come_in_signed_for() {
     )
     .await;
     let balances = agent.call("query", json!({ "sql": "SELECT title, amount, access_until FROM balance" })).await["rows"].clone();
-    assert_eq!(balances, json!([["A Bank Current: 75.25 EUR", 75.25, "2027-06-01"]]));
+    assert_eq!(balances, json!([["A Bank Current: 75.25 EUR", 75.25, "2030-01-01"]]));
 
     // It asked once, from ninety days back, and does not ask again the same day.
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -213,7 +213,7 @@ async fn transactions_and_balances_come_in_signed_for() {
     // Asked to look now, it does, until the day's reads are used up.
     let status = agent.call(&format!("{ID}_status"), json!({})).await;
     assert_eq!(status["reads_left_today"], json!({ "transactions": 3, "balances": 3 }));
-    assert_eq!(status["banks"], json!([{ "bank": "A Bank", "accounts": 1, "lasts_until": "2027-06-01" }]));
+    assert_eq!(status["banks"], json!([{ "bank": "A Bank", "accounts": 1, "lasts_until": "2030-01-01" }]));
     for _ in 0..3 {
         let did = agent.call(&format!("{ID}_refresh"), json!({})).await;
         assert_eq!((did["transactions"].as_u64(), did["balances"].as_u64()), (Some(2), Some(1)), "{did}");

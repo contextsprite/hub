@@ -9,6 +9,15 @@
     "json_sha256": "1a8eeb2d29efbef04d2f14cd15d4bcfbc0138d3f02a1ca489abf1fcdf4672a57"
   },
   {
+    "id": "bank-enablebanking",
+    "name": "Bank accounts",
+    "about": "Brings in the booked transactions and balances of your bank accounts, read-only, through Enable Banking. Needs your own Enable Banking application.",
+    "repo": "contextsprite/plugin-bank-enablebanking",
+    "tag": "v0.1.0",
+    "wasm_sha256": "21d846e506d55e4df0bc5eb9710ca32706163fa307d318206b0c079740c91f61",
+    "json_sha256": "bdff176773c7888a5ef8d63dcad4b445d3757c2d612532d3440b0e3a7d6d5bd9"
+  },
+  {
     "id": "browser",
     "name": "Browser",
     "about": "Opens a public web page as a browser asks for it and reads what it says. It does not run a page's scripts. Other plugins use it for sites with no service of their own.",
