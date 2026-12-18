@@ -254,7 +254,7 @@ async fn a_person_talks_with_their_box() {
     assert!(tool(&asked, "place_save"));
     let places: Vec<FedItem> = phone.get(&format!("/v1/sources/{}/items?kind=place", source.id)).await;
     assert_eq!(
-        (places.len(), places[0].title.as_str(), places[0].fields["radius_m"].as_u64()),
+        (places.len(), places[0].title.as_str(), places[0].fields["radius_m"].as_f64()),
         (1, "Station", Some(100.0))
     );
     say(&phone, "Tell me when I am at the station").await;
