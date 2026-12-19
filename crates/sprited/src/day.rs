@@ -42,6 +42,8 @@ const QUERIES: &[(&str, &str)] = &[
 /// What is still to do: reminders and chores not done, the soonest first
 /// and those with no day last.
 pub fn todo(store: &Store) -> anyhow::Result<Vec<Todo>> {
+    // A due time is written as the person's clock shows it.
+    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
     let mut out = Vec::new();
     for kind in ["reminder", "chore"] {
         for (id, title, _, fields) in store.notes_of(kind)? {
@@ -54,7 +56,7 @@ pub fn todo(store: &Store) -> anyhow::Result<Vec<Todo>> {
                 id,
                 kind: kind.into(),
                 title,
-                due_at: crate::mcp::moment(due).unwrap_or(0),
+                due_at: crate::mcp::moment_local(due, offset).unwrap_or(0),
                 every: fields["every"].as_str().unwrap_or("").into(),
             });
         }
@@ -92,4 +94,20 @@ pub fn page(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>) -> Result<ViewP
         page: crate::views::document(store, &info.title, Value::Object(data), TEMPLATE),
         info,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mcp::moment_local;
+
+    #[test]
+    fn a_due_time_without_a_zone_is_on_the_persons_clock() {
+        // Nine in the morning, an hour ahead of UTC, is eight in UTC.
+        assert_eq!(moment_local("2026-12-21T09:00:00", 60), Some(1_797_840_000));
+        // In UTC it is nine; and a time that names its zone is that time wherever they are.
+        assert_eq!(moment_local("2026-12-21T09:00:00", 0), Some(1_797_843_600));
+        assert_eq!(moment_local("2026-12-21T09:00:00+01:00", -300), Some(1_797_840_000));
+        // A day alone is nine in the morning there.
+        assert_eq!(moment_local("2026-12-21", 60), Some(1_797_840_000));
+    }
 }

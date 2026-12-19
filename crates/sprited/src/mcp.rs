@@ -410,6 +410,23 @@ impl Caller {
     }
 }
 
+/// A day or a moment that is the person's own, such as when a reminder
+/// is due: written without a zone, it is on their clock, which is
+/// `offset_min` minutes ahead of UTC. Their phone says where that is, so
+/// nine in the morning is nine wherever they are.
+pub(crate) fn moment_local(text: &str, offset_min: i64) -> Option<u64> {
+    let text = text.trim();
+    if chrono::DateTime::parse_from_rfc3339(text).is_ok() {
+        return moment(text);
+    }
+    // A day alone is nine in the morning there, as a workflow reads it.
+    let on_their_clock = match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        Ok(day) => day.and_hms_opt(9, 0, 0)?.and_utc().timestamp(),
+        Err(_) => moment(text)? as i64,
+    };
+    u64::try_from(on_their_clock - offset_min * 60).ok()
+}
+
 /// A day or a moment, as a person or a model writes it, in seconds since 1970.
 pub(crate) fn moment(text: &str) -> Option<u64> {
     let text = text.trim();
