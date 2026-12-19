@@ -22,6 +22,11 @@ pub struct Mailbox {
     password: String,
     /// (uid, raw message)
     mails: Mutex<Vec<(u64, String)>>,
+    /// Mail that is in no folder the account watches: only in "All Mail",
+    /// which holds these and the inbox's, each under a number of its own.
+    archived: Mutex<Vec<String>>,
+    /// The searches asked of the server, as they were written.
+    pub searched: Mutex<Vec<String>>,
     /// The commands heard, without their arguments.
     pub heard: Mutex<Vec<String>>,
     pub sent: Mutex<Vec<Sent>>,
@@ -52,6 +57,11 @@ impl Mailbox {
         mails.push((uid, raw.to_string()));
         drop(mails);
         self.arrived.notify_one();
+    }
+
+    /// Put a message where only a search of all mail finds it.
+    pub fn archive(&self, raw: &str) {
+        self.archived.lock().unwrap().push(raw.to_string());
     }
 
     /// Stir an idling connection without anything new.
@@ -101,20 +111,50 @@ async fn serve_imap(listener: TcpListener, mailbox: Arc<Mailbox>) {
             let (read, mut write) = socket.into_split();
             let mut lines = BufReader::new(read).lines();
             write.write_all(b"* OK stand-in ready\r\n").await.ok();
+            // Which folder is open: the inbox, or all mail.
+            let mut all = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
                 let verb = rest.split(' ').next().unwrap_or("").to_string();
                 mailbox.heard.lock().unwrap().push(verb.clone());
-                let mails = mailbox.mails.lock().unwrap().clone();
+                if verb == "EXAMINE" || verb == "SELECT" {
+                    all = rest.contains("All Mail");
+                }
+                let mut mails = mailbox.mails.lock().unwrap().clone();
+                if all {
+                    // The archived first, as the older, then the inbox's.
+                    let both: Vec<String> = mailbox.archived.lock().unwrap().iter().cloned().chain(mails.into_iter().map(|m| m.1)).collect();
+                    mails = both.into_iter().enumerate().map(|(i, m)| (i as u64 + 101, m)).collect();
+                }
                 let answer: Vec<u8> = match verb.as_str() {
                     "LOGIN" if rest == format!("LOGIN {} {}", quoted(&mailbox.user), quoted(&mailbox.password)) => format!("{tag} OK hello\r\n").into(),
                     "LOGIN" => format!("{tag} NO wrong name or password\r\n").into(),
-                    "EXAMINE" | "SELECT" => format!("* {} EXISTS\r\n* OK [UIDVALIDITY 7] fine\r\n{tag} OK done\r\n", mails.len()).into(),
+                    "EXAMINE" | "SELECT" => format!(
+                        "* {} EXISTS\r\n* OK [UIDVALIDITY {}] fine\r\n{tag} OK done\r\n",
+                        mails.len(),
+                        if all { 9 } else { 7 }
+                    )
+                    .into(),
+                    "LIST" => {
+                        format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\All) \"/\" \"[Mail]/All Mail\"\r\n{tag} OK listed\r\n")
+                            .into()
+                    }
                     "UID" if rest.starts_with("UID SEARCH UID ") => {
                         let from: u64 = rest[15..].split(':').next().and_then(|n| n.parse().ok()).unwrap_or(1);
                         // Like a real server, `n:*` always includes the last message.
                         let last = mails.last().map(|m| m.0).unwrap_or(0);
                         let uids: Vec<String> = mails.iter().filter(|m| m.0 >= from || m.0 == last).map(|m| m.0.to_string()).collect();
+                        format!("* SEARCH {}\r\n{tag} OK searched\r\n", uids.join(" ")).into()
+                    }
+                    // Words to find: every quoted one must be somewhere in the message. Days are not looked at.
+                    "UID" if rest.starts_with("UID SEARCH ") => {
+                        mailbox.searched.lock().unwrap().push(rest[11..].to_string());
+                        let words: Vec<String> = rest.split('"').skip(1).step_by(2).map(str::to_lowercase).collect();
+                        let uids: Vec<String> = mails
+                            .iter()
+                            .filter(|m| words.iter().all(|w| m.1.to_lowercase().contains(w)))
+                            .map(|m| m.0.to_string())
+                            .collect();
                         format!("* SEARCH {}\r\n{tag} OK searched\r\n", uids.join(" ")).into()
                     }
                     "UID" if rest.starts_with("UID FETCH ") => {

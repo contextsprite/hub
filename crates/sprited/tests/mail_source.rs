@@ -306,3 +306,78 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MailServer::start(USER, PASSWORD, &[message("First", "Hello there.")]).await;
+    // Mail the box never brought in: it is in no folder the account watches.
+    server.mailbox.archive(&message("Dentist invoice", "Your invoice for the treatment in March."));
+    server.mailbox.archive(&message("Newsletter", "Nothing of note."));
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let grants = ["email", "found_email", "plugin:mail"]
+        .iter()
+        .map(|kind| Grant {
+            kind: kind.to_string(),
+            access: "read".into(),
+        })
+        .collect();
+    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let source: SourceInfo = phone
+        .post(
+            "/v1/sources",
+            json!({ "connector": "mail", "settings": { "user": USER, "password": PASSWORD, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" } }),
+        )
+        .await;
+    until(
+        "the inbox",
+        async || phone.get::<SourceInfo>(&format!("/v1/sources/{}", source.id)).await,
+        |s| s.items >= 1,
+    )
+    .await;
+    let count = async |table: &str| agent.call("query", json!({ "sql": format!("SELECT count(*) FROM {table}") })).await["rows"][0][0].clone();
+    assert_eq!(count("email").await, json!(1));
+
+    // Asked of the server, in all mail, between days: found, and kept apart from the inbox's.
+    let found = agent.call("mail_search", json!({ "text": "invoice", "since": "2026-01-01" })).await;
+    assert_eq!(
+        (found["matches"].as_u64(), found["folder"].as_str()),
+        (Some(1), Some("[Mail]/All Mail")),
+        "{found}"
+    );
+    assert_eq!(found["messages"][0]["subject"], "Dentist invoice");
+    assert!(found["messages"][0]["start"].as_str().unwrap().contains("treatment in March"), "{found}");
+    assert!(found["remembered"].is_null());
+    assert_eq!(server.mailbox.searched.lock().unwrap().clone(), ["TEXT \"invoice\" SINCE 1-Jan-2026"]);
+    let kept = agent.call("query", json!({ "sql": "SELECT title, folder FROM found_email" })).await["rows"].clone();
+    assert_eq!(kept, json!([["Dentist invoice", "[Mail]/All Mail"]]));
+    assert_eq!(count("email").await, json!(1));
+
+    // The same search again is answered from memory; asked to, it goes to the server again.
+    let again = agent.call("mail_search", json!({ "text": "invoice", "since": "2026-01-01" })).await;
+    assert_eq!(
+        (again["remembered"].as_bool(), again["messages"][0]["subject"].as_str()),
+        (Some(true), Some("Dentist invoice"))
+    );
+    assert_eq!(server.mailbox.searched.lock().unwrap().len(), 1);
+    agent
+        .call("mail_search", json!({ "text": "invoice", "since": "2026-01-01", "again": true }))
+        .await;
+    assert_eq!(server.mailbox.searched.lock().unwrap().len(), 2);
+    assert_eq!(count("found_email").await, json!(1));
+
+    // Only the folder the account watches, when asked so; and something to look for is needed.
+    let inbox = agent.call("mail_search", json!({ "subject": "first", "inbox_only": true })).await;
+    assert_eq!((inbox["matches"].as_u64(), inbox["folder"].as_str()), (Some(1), Some("INBOX")), "{inbox}");
+    let said = agent.refused("mail_search", json!({})).await;
+    assert!(said.contains("say what to look for"), "{said}");
+    let said = agent.refused("mail_search", json!({ "since": "March" })).await;
+    assert!(said.contains("not a day"), "{said}");
+}
