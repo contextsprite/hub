@@ -1,14 +1,30 @@
 name: ci
+# A push to main starts nothing. Pull requests are tested, and the tests
+# can be started by hand. A version tag (v1.2.3, equal to the version in
+# Cargo.toml) is a release: tested, then published as the image and as a
+# signed release that a running box finds by itself.
 on:
   push:
-    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # A release is named after the version it carries.
+  version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+
   leak-check:
     runs-on: ubuntu-latest
     steps:
@@ -47,12 +63,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: deploy/smoke.sh ${{ matrix.engine }}
 
-  # On main, once everything above passes: publish the image for both
-  # architectures, so nobody has to build it to run a box.
+  # On a version tag, once everything above passes: publish the image for
+  # both architectures, so nobody has to build it to run a box.
   image:
     name: image (${{ matrix.arch }})
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [leak-check, test, container]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, leak-check, test, container]
     permissions:
       contents: read
       packages: write
@@ -70,9 +86,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Which release this is
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v6
         with:
           context: .
+          # The image knows which release it is, so a box started from it
+          # does not offer itself the release it already runs.
+          build-args: |
+            SPRITE_RELEASE_VERSION=${{ env.version }}
+            SPRITE_RELEASE_COUNTER=${{ github.run_number }}
           platforms: linux/${{ matrix.arch }}
           push: true
           provenance: false
@@ -96,14 +119,15 @@ jobs:
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "$image:latest" -t "$image:sha-${GITHUB_SHA::7}" \
+            -t "$image:latest" -t "$image:${GITHUB_REF_NAME#v}" -t "$image:sha-${GITHUB_SHA::7}" \
             "$image:build-${GITHUB_SHA}-amd64" "$image:build-${GITHUB_SHA}-arm64"
           docker buildx imagetools inspect "$image:latest"
 
-  # The same two binaries as a signed release, which a running box finds by
-  # itself and its admin installs from the app. Skipped until the repository
-  # has the secret SPRITE_RELEASE_KEY; its public half goes in
-  # deploy/release.keys.
+  # The same two binaries as a signed release on the tag, which a running
+  # box finds by itself and its admin installs from the app. Its counter is
+  # this workflow's run number, the same the image was built with. Skipped
+  # when the repository has no secret SPRITE_RELEASE_KEY; its public half
+  # is in deploy/release.keys.
   release:
     needs: publish
     runs-on: ubuntu-latest
@@ -140,9 +164,9 @@ jobs:
       - name: Sign and publish
         if: env.SPRITE_RELEASE_KEY != ''
         run: |
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sprited") | .version')-${GITHUB_RUN_NUMBER}"
+          version="${GITHUB_REF_NAME#v}"
           cargo run --release --locked -p sprite-release -- sign release "$version" "$GITHUB_RUN_NUMBER"
           cargo run --release --locked -p sprite-release -- verify release deploy/release.keys
-          gh release create "release-${GITHUB_RUN_NUMBER}" release/* --latest --target "$GITHUB_SHA" \
+          gh release create "$GITHUB_REF_NAME" release/* --latest --verify-tag \
             --title "Sprite $version" --notes "Built from ${GITHUB_SHA}. A box finds this by itself; its admin installs it from the app."
 

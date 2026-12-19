@@ -144,7 +144,7 @@ fn decode(field: &str, value: &str) -> Result<Vec<u8>, ApiErr> {
 async fn info(State(hub): State<Arc<Hub>>) -> Json<Info> {
     Json(Info {
         product: "sprite".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::update::running_version(),
         api: API_VERSION,
         box_id: hub.box_id.clone(),
         claimed: hub.claimed(),
@@ -180,7 +180,7 @@ async fn status(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: 
     Ok(Json(Status {
         state: hub.state(&device.person_id),
         box_id: hub.box_id.clone(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::update::running_version(),
         role: hub.role(&device.person_id),
         person_id: device.person_id,
         person_name,

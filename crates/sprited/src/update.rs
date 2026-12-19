@@ -23,7 +23,10 @@ use crate::now;
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
 pub fn running_version() -> String {
-    std::env::var(RELEASE_VERSION_ENV).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+    std::env::var(RELEASE_VERSION_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 fn running_counter() -> u64 {

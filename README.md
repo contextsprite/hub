@@ -123,11 +123,17 @@ a network of your own, name that network's interface in place of
   hours after that. A release it has not mentioned before becomes a notice
   for the admin, with a push to their phone. It installs nothing by itself.
 - **Releases** are made with `sprite-release` (`keygen`, `sign`, `verify`).
-  On `main`, CI signs the two binaries from the published image and puts
-  them in a GitHub release, which is where the image looks
-  (`SPRITE_UPDATE_URL`). That job runs only when the repository has the
+  A release is a version tag: set the version in `Cargo.toml`, tag that
+  commit `v<version>` and push the tag. CI tests it, publishes the image
+  (`:latest`, `:<version>`), signs the two binaries from that image and
+  puts them in a GitHub release on the tag, which is where the image looks
+  (`SPRITE_UPDATE_URL`). A push to `main` starts nothing; pull requests
+  are tested. The signing job runs only when the repository has the
   secret `SPRITE_RELEASE_KEY`, and a box trusts only the public keys in
-  `deploy/release.keys`, which the image carries.
+  `deploy/release.keys`, which the image carries. An image built as a
+  release carries its version and counter (`SPRITE_RELEASE_VERSION`,
+  `SPRITE_RELEASE_COUNTER`, build arguments), so a box started from it
+  knows what it runs.
 
 Not here yet: the push relay itself and the pass-through relay (they live in
 `cloud`), full TUF metadata around releases, the sealed inbox for data that

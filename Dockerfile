@@ -20,8 +20,15 @@ COPY deploy/release.keys /usr/lib/sprite/release.keys
 # The data folder holds the encrypted databases, the box's certificate, and
 # the plugins installed while it runs. The image carries no plugins.
 COPY --from=build --chown=65532:65532 /out/data /data
+# Which release this image is, when it was built as one: its version and
+# its counter. A box started from it then knows a release it already runs,
+# and never swaps to an older one. Unset for an image built by hand.
+ARG SPRITE_RELEASE_VERSION=
+ARG SPRITE_RELEASE_COUNTER=0
 ENV SPRITE_DATA=/data SPRITE_LISTEN=0.0.0.0:8443 \
-    SPRITE_UPDATE_URL=https://github.com/contextsprite/hub/releases/latest/download
+    SPRITE_UPDATE_URL=https://github.com/contextsprite/hub/releases/latest/download \
+    SPRITE_RELEASE_VERSION=$SPRITE_RELEASE_VERSION \
+    SPRITE_RELEASE_COUNTER=$SPRITE_RELEASE_COUNTER
 VOLUME /data
 EXPOSE 8443
 USER 65532:65532

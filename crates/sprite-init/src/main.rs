@@ -108,7 +108,10 @@ fn main() -> ExitCode {
     let baseline = var("SPRITE_SPRITED", "/usr/lib/sprite/sprited");
     let release_keys = parse_keys(&std::fs::read_to_string(var("SPRITE_RELEASE_KEYS", "/usr/lib/sprite/release.keys")).unwrap_or_default());
     let mut init = Init {
-        baseline_counter: baseline_counter(Path::new(&baseline), &release_keys),
+        // The image says which release it is, by a manifest beside `sprited`
+        // or by the counter it was built with.
+        baseline_counter: baseline_counter(Path::new(&baseline), &release_keys)
+            .max(var("SPRITE_RELEASE_COUNTER", "0").parse().unwrap_or(0)),
         baseline,
         updates: PathBuf::from(var("SPRITE_DATA", "/data")).join("updates"),
         release_keys,
