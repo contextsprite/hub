@@ -444,8 +444,14 @@ mod tests {
         let subs = store.items_of("subscription", 10).unwrap();
         assert_eq!(subs.len(), 1, "{subs:?}");
         assert!(subs[0].1.contains("monthly"), "{subs:?}");
+        // A page for them is among the views, made once: deleted, it stays gone.
+        let page = crate::views::page(&hub, &person, &store, crate::money::PAGE).unwrap().unwrap();
+        assert_eq!((page.info.title.as_str(), page.info.by.as_str()), ("Subscriptions", "box"));
+        assert!(page.page.contains("\"per_month\":") && page.page.contains("Streaming BV"), "{}", page.page);
+        store.view_remove(crate::money::PAGE).unwrap();
         // The same warning is not given twice.
         assert!(crate::money::check(&store, &["t4".to_string()], chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap()).is_empty());
+        assert!(store.view(crate::money::PAGE).unwrap().is_none());
 
         // Read, it is no longer unread; forgotten, the thread is gone.
         store.thread_seen(&made.thread).unwrap();

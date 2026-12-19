@@ -13,7 +13,8 @@
   "start": {
     "on": [
       "mail"
-    ]
+    ],
+    "text_most": 1500
   },
   "capture": {
     "mail": {

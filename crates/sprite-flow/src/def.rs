@@ -147,6 +147,11 @@ pub struct Start {
     /// starts the run, so it can say which of them the item is about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>,
+    /// The most characters of the starting item's text the model is
+    /// shown, for a workflow that needs only its beginning; all of it
+    /// unless said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_most: Option<u32>,
 }
 
 /// The longest `start.fresh` may be.
@@ -836,6 +841,9 @@ impl Workflow {
         }
         if let Some(c) = &st.require {
             c.problems(None, "start require", &mut out);
+        }
+        if st.text_most.is_some_and(|n| !(200..=20_000).contains(&n)) {
+            out.push("start text_most: from 200 to 20000 characters".into());
         }
         if let Some(fresh) = &st.fresh {
             match crate::time::seconds(fresh) {

@@ -146,7 +146,9 @@ section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-tran
   // Parcels still on their way.
   var parcels = rows("parcels").filter(function (p) { return p.delivered !== "yes"; });
   if (parcels.length) section("Parcels", parcels.map(function (p) {
-    return row(null, p.item || p.shop || p.title || "A parcel", p.status || "", p.carrier && p.carrier !== "other" ? p.carrier : "");
+    // Past the day it was expected and not there: something to chase.
+    var due = stamp(p.at) || 0, late = due && day(due) < today;
+    return row(null, p.item || p.shop || p.title || "A parcel", late ? "Was expected " + near(due) : p.status || "", p.carrier && p.carrier !== "other" ? p.carrier : "", late ? "late" : "");
   }), "");
 
   // Waiting on: what others said would come and has not yet.

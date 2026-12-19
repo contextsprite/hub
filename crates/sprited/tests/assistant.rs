@@ -132,7 +132,11 @@ async fn mail_is_sorted_dates_wait_for_the_calendar_and_promised_money_is_waited
     }
 
     let inbox = &server.mailbox;
-    inbox.deliver(&mail("The Shop", "Half price this week", "Everything must go."));
+    inbox.deliver(&mail(
+        "The Shop",
+        "Half price this week",
+        &format!("Everything must go. {} THE-END", "More. ".repeat(400)),
+    ));
     inbox.deliver(&mail("Landlord", "Your lease", "Please sign the renewal and send it back this week."));
     inbox.deliver(&mail(
         "Dentist",
@@ -167,6 +171,9 @@ async fn mail_is_sorted_dates_wait_for_the_calendar_and_promised_money_is_waited
     // ones that looked like a date or like money for the other two.
     let prompts = asked.lock().unwrap().clone();
     assert_eq!(prompts.iter().filter(|p| p.contains("- sort:")).count(), 4);
+    // For sorting it is shown the beginning of a long mail, not all of it.
+    let long = prompts.iter().find(|p| p.contains("Half price")).unwrap();
+    assert!(long.contains("Everything must go.") && !long.contains("THE-END"), "{long}");
     assert_eq!(prompts.iter().filter(|p| p.contains("- start:")).count(), 1, "{prompts:?}");
     assert_eq!(prompts.iter().filter(|p| p.contains("- who:")).count(), 1, "{prompts:?}");
 

@@ -557,6 +557,18 @@ impl<'a> Engine<'a> {
     }
 
     /// An item as the model is shown it.
+    /// The item with its text cut to so many characters, when the
+    /// workflow asks for no more than its beginning.
+    fn cut(item: &Fields, most: Option<u32>) -> Fields {
+        let mut item = item.clone();
+        if let (Some(most), Some(Value::String(text))) = (most, item.get_mut("text")) {
+            if text.chars().count() > most as usize {
+                *text = text.chars().take(most as usize).collect::<String>() + "…";
+            }
+        }
+        item
+    }
+
     fn shown(kind: &str, item: &Fields) -> String {
         format!("The item ({kind}):\n{}", serde_json::to_string_pretty(item).unwrap_or_default())
     }
@@ -1436,7 +1448,7 @@ impl<'a> Engine<'a> {
                 &mut run,
                 &mut data,
                 question.trim_end(),
-                &Self::shown(&kind, item),
+                &Self::shown(&kind, &Self::cut(item, w.start.text_most)),
                 fits_shape(&reads),
                 &[],
                 then,

@@ -353,7 +353,30 @@ fn keep_subscriptions(store: &Store, subs: &[Subscription]) {
         .collect();
     let _ = store.records_drop("subscription", &gone);
     let _ = crate::mcp::put_rows(store, &table, &rows);
+    // The first time there is something to show, a page for it is put
+    // among the person's views. Once: if they delete it, it stays gone.
+    if !subs.is_empty() && store.meta(PAGE_MADE).ok().flatten().is_none() {
+        let queries = json!({ "subscriptions": "SELECT title, amount, currency, cadence, per_month, last, next_expected FROM subscription ORDER BY per_month DESC LIMIT 200" });
+        if store
+            .view_put(
+                PAGE,
+                "Subscriptions",
+                "What you pay for again and again, as found in your bank transactions.",
+                &queries.to_string(),
+                PAGE_HTML,
+                "box",
+            )
+            .is_ok()
+        {
+            let _ = store.set_meta(PAGE_MADE, "1");
+        }
+    }
 }
+
+/// The page that lists the subscriptions, by its id among the views.
+pub const PAGE: &str = "subscriptions";
+const PAGE_MADE: &str = "subscriptions_page";
+const PAGE_HTML: &str = include_str!("subscriptions.html");
 
 #[cfg(test)]
 mod tests {

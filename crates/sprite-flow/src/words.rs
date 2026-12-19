@@ -181,6 +181,9 @@ pub fn start_words(w: &Workflow) -> String {
     if let Some(c) = &st.require {
         out += &format!(", only if {}", c.words());
     }
+    if let Some(most) = st.text_most {
+        out += &format!(", reading the first {most} characters of its text");
+    }
     if let Some(fresh) = &st.fresh {
         out += &format!(", also for one up to {} old", span_words(fresh));
     }

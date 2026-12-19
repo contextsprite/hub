@@ -1,0 +1,59 @@
+<style>
+header { margin: 4px 4px 16px; }
+header .sum { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+header .per { font-size: 15px; color: var(--soft); margin-top: 2px; }
+.list { background: var(--card); border-radius: 16px; padding: 2px 14px; }
+.row { display: flex; gap: 12px; align-items: baseline; padding: 11px 0; border-bottom: 1px solid var(--line); }
+.row:last-child { border-bottom: 0; }
+.row .main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.row .main small { display: block; font-size: 13px; color: var(--soft); margin-top: 1px; }
+.row .end { flex: none; font-variant-numeric: tabular-nums; text-align: right; }
+.row .end small { display: block; font-size: 12px; color: var(--soft); }
+.row.late .main small { color: #d6453d; font-weight: 600; }
+.none { padding: 12px 4px; color: var(--soft); }
+h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: var(--soft); margin: 20px 4px 8px; }
+</style>
+<header><div class="sum" id="sum"></div><div class="per" id="per"></div></header>
+<div id="lists"></div>
+<script>
+(function () {
+  var s = window.sprite, rows = Array.isArray(s.data.subscriptions) ? s.data.subscriptions : [];
+  var today = new Date((s.now + s.utc_offset_min * 60) * 1000).toISOString().slice(0, 10);
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function money(x, currency) {
+    try { return x.toLocaleString("en-GB", { style: "currency", currency: currency || "EUR" }); } catch (e) { return x.toFixed(2) + " " + (currency || ""); }
+  }
+  function date(text) {
+    var t = Date.parse(text + "T00:00:00Z");
+    return isNaN(t) ? "" : new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  }
+  function days(a, b) { return Math.round((Date.parse(a + "T00:00:00Z") - Date.parse(b + "T00:00:00Z")) / 86400000); }
+  var lists = document.getElementById("lists");
+  if (!rows.length) { lists.appendChild(el("div", "none", "No payments that come back were found yet.")); return; }
+  // One currency for the sum: the one most of them are in.
+  var home = rows[0].currency || "EUR", month = 0;
+  rows.forEach(function (r) { if ((r.currency || "EUR") === home && typeof r.per_month === "number") month += r.per_month; });
+  document.getElementById("sum").textContent = money(month, home);
+  document.getElementById("per").textContent = "a month, " + money(month * 12, home) + " a year, over " + rows.length + (rows.length === 1 ? " subscription" : " subscriptions");
+  function list(title, some) {
+    if (!some.length) return;
+    lists.appendChild(el("h2", "", title));
+    var box = el("div", "list");
+    some.forEach(function (r) {
+      // A week past the day it was expected and not seen: it may have stopped.
+      var missed = r.next_expected && days(today, r.next_expected) > 7;
+      var row = el("div", "row" + (missed ? " late" : "")), main = el("div", "main", r.title || "Someone");
+      main.appendChild(el("small", "", missed ? "Not seen since " + date(r.last) : "Next around " + date(r.next_expected)));
+      row.appendChild(main);
+      var end = el("div", "end", typeof r.amount === "number" ? money(r.amount, r.currency) : "");
+      end.appendChild(el("small", "", r.cadence || ""));
+      row.appendChild(end);
+      box.appendChild(row);
+    });
+    lists.appendChild(box);
+  }
+  var stopped = function (r) { return r.next_expected && days(today, r.next_expected) > 7; };
+  list("Running", rows.filter(function (r) { return !stopped(r); }));
+  list("Not seen lately", rows.filter(stopped));
+})();
+</script>
