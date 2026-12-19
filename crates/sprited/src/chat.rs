@@ -81,7 +81,11 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             .iter()
             .map(|m| {
                 // A file is named to the model with what the box made of it; its text is read on asking.
-                let told = crate::files::told(&m.files, &shown);
+                let told = if m.from == "you" {
+                    crate::files::told(&m.files, &shown)
+                } else {
+                    fetched_words(&m.files)
+                };
                 // A card it showed earlier is recalled in plain lines.
                 let laid_out = m.cards.iter().map(card_words).collect::<Vec<_>>().join("\n\n");
                 let words = [m.text.as_str(), told.as_str(), laid_out.as_str()]
@@ -115,9 +119,9 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                 if crate::now() >= began + SLOW_SECS {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
                 }
-                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps), &cards(&steps))
+                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps), &cards(&steps), &fetched(&store, &steps))
             }
-            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[]),
+            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[], &[]),
         };
         if let Err(e) = kept {
             eprintln!("sprited: an answer could not be kept ({e})");
@@ -215,6 +219,37 @@ fn cards(steps: &[Step]) -> Vec<sprite_proto::ChatCard> {
         .filter_map(|gave| serde_json::from_value(gave["card"].clone()).ok())
         .take(MOST_CARDS)
         .collect()
+}
+
+/// The files the browser brought back while an answer was worked on.
+fn fetched(store: &Store, steps: &[Step]) -> Vec<sprite_proto::ChatFile> {
+    steps
+        .iter()
+        .filter(|s| s.ok && s.tool == "browse")
+        .filter_map(|s| serde_json::from_str::<Value>(&s.gave).ok())
+        .flat_map(|gave| gave["files"].as_array().cloned().unwrap_or_default())
+        .filter_map(|f| store.file(f["file"].as_str()?).ok().flatten())
+        .take(MOST_FETCHED)
+        .collect()
+}
+const MOST_FETCHED: usize = 40;
+
+/// The files under an answer of its own, for the model to recall them.
+fn fetched_words(files: &[sprite_proto::ChatFile]) -> String {
+    files
+        .iter()
+        .map(|f| {
+            format!(
+                "[You fetched a file with the browser, kept on the box: `{}` ({}, {} kB), id `{}`. {}]",
+                f.name,
+                f.kind,
+                f.size.div_ceil(1024),
+                f.id,
+                f.about
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A card in plain lines, for the model to recall what it showed.

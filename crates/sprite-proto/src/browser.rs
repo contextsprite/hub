@@ -35,6 +35,11 @@ pub enum BrowserOp {
     Ask {
         text: String,
     },
+    /// Ask the person whether Sprite may use a website it has not used
+    /// before. On their yes the phone adds it to the allowed websites.
+    Permit {
+        host: String,
+    },
     Close,
 }
 

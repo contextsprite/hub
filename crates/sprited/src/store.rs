@@ -1289,12 +1289,19 @@ impl Store {
         steps: &[String],
         waits: &[sprite_proto::ChatWait],
         cards: &[sprite_proto::ChatCard],
+        files: &[sprite_proto::ChatFile],
     ) -> Result<()> {
-        let extra = serde_json::json!({ "steps": steps, "waits": waits, "cards": cards }).to_string();
-        self.db().execute(
+        let extra = serde_json::json!({ "steps": steps, "waits": waits, "cards": cards, "files": files }).to_string();
+        let db = self.db();
+        db.execute(
             "UPDATE chat SET text = ?2, state = ?3, extra = ?4, at = ?5 WHERE seq = ?1",
             rusqlite::params![seq as i64, text, state, extra, crate::now() as i64],
         )?;
+        // A file the answer brought goes with it, and goes when its conversation does.
+        for file in files {
+            db.execute("UPDATE files SET seq = ?2 WHERE id = ?1", rusqlite::params![file.id, seq as i64])?;
+        }
+        drop(db);
         self.changed("chat", &seq.to_string(), "update");
         Ok(())
     }

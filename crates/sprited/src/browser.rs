@@ -72,6 +72,7 @@ fn validate(s: &BrowserStep) -> Result<()> {
         }
         BrowserOp::Wait { seconds } if *seconds > 10 => bail!("wait is at most 10 seconds"),
         BrowserOp::Ask { text } if !short(text, 300) => bail!("say in a line what the person should do"),
+        BrowserOp::Permit { host } if host_of(&format!("https://{host}/")).as_deref() != Some(host.as_str()) => bail!("name a website by its host"),
         _ => {}
     }
     if matches!(&s.action, BrowserOp::Type {text, ..} if text.len() > 8000) || matches!(&s.action, BrowserOp::Select {value, ..} if value.len() > 1000) {
@@ -86,6 +87,11 @@ pub fn allowed_url(raw: &str) -> Result<url::Url> {
         bail!("use an HTTPS website on its standard port");
     }
     Ok(u)
+}
+
+/// The website an address is on, as the allowed websites name it.
+pub fn host_of(raw: &str) -> Option<String> {
+    Some(allowed_url(raw).ok()?.host_str()?.trim_end_matches('.').to_lowercase())
 }
 
 /// Query strings and fragments are not needed to explain where an action ran.
@@ -123,7 +129,7 @@ pub fn set_sites(store: &Store, hosts: Vec<String>) -> Result<Vec<String>> {
 /// and longer to do something themselves, such as signing in.
 fn wait_of(s: &BrowserStep) -> u64 {
     match s.action {
-        BrowserOp::Ask { .. } => ASK_SECS,
+        BrowserOp::Ask { .. } | BrowserOp::Permit { .. } => ASK_SECS,
         _ if s.confirm => 180,
         // A tap may start a download that the phone hands over first.
         _ => 90,

@@ -1602,7 +1602,8 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                             A helper drives the browser for this one task; it sees the pages and nothing of what the box holds, so put in `task` all it needs to know. \
                             It asks the person in the browser to do what is theirs, such as signing in or a code, and waits for them. \
                             What it downloads is kept on the box as files: their ids come back, for `file_read`. \
-                            Only on a website the person allowed, and only while they have the app open; it can take minutes. One task at a time.",
+                            The first time for a website, the person is asked there whether Sprite may use it. \
+                            Only while they have the app open; it can take minutes. One task at a time.",
             "input_schema": { "type": "object", "required": ["url", "task"], "properties": {
                 "url": { "type": "string", "description": "The address to start at, starting with https://." },
                 "task": { "type": "string", "description": "What to do there and what to bring back, in full: which things, of which period, and when to stop." } } },
@@ -1702,7 +1703,12 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             } else if talk.card && name == "card_show" {
                 crate::chat::card(&args)
             } else if talk.card && talk.writes && name == "browse" {
-                crate::browse::task(&hub, person_id, &store, &args).await
+                let doing = |now: &str| {
+                    if let Some(seen) = talk.seen {
+                        seen(&steps, now);
+                    }
+                };
+                crate::browse::task(&hub, person_id, &store, &args, &doing).await
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
                 let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if word("text").is_empty() {

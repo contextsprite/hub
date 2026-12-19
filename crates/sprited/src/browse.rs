@@ -21,6 +21,7 @@ const SYSTEM: &str = "You drive a web browser on a person's phone to do one task
     a consent, a captcha, a payment, or a choice only they can make. Say in one line what to do; it waits until they say it is done, and then you see the page as they left it. \
     A field marked `person only` is always theirs. Never pay, order, cancel, send or delete anything yourself; \
     for a tap that sends a form or changes something of theirs, set `changes` so they are asked first. \
+    When a step is refused because the website is new, the person is asked whether you may use it; told they agreed, do the step again. \
     A tap on a download link saves the file to their box, and the answer says which file was saved: you cannot read files, only save them. \
     Each tool takes `why`: a few plain words for the person on what the step is for. \
     When the task is done, or cannot be done, call `finish` with a short report: what you did, what was saved, and what is left or stood in the way.";
@@ -179,11 +180,37 @@ struct Run<'a> {
     model: String,
     document: String,
     files: Vec<ChatFile>,
+    /// Told what is being done now, in a few words, for the conversation to show.
+    doing: &'a (dyn Fn(&str) + Send + Sync),
+}
+
+/// The website a refused step wanted, when it was refused for being new.
+fn wanted(seen: &BrowserSeen) -> Option<String> {
+    let host = seen.code.strip_prefix("site:")?;
+    (browser::host_of(&format!("https://{host}/")).as_deref() == Some(host)).then(|| host.to_string())
 }
 
 impl Run<'_> {
+    /// Ask the person whether Sprite may use a website; true on their yes.
+    async fn permit(&mut self, host: &str) -> Result<bool, String> {
+        let (seen, _) = self
+            .step(BrowserOp::Permit { host: host.to_string() }, false, &format!("Asking you about {host}"))
+            .await?;
+        if seen.ok {
+            return Ok(browser::sites(self.store).map_err(|e| e.to_string())?.iter().any(|h| h == host));
+        }
+        // An app from before this question: say where it is done by hand.
+        if seen.error.contains("unsupported") {
+            return Err(format!(
+                "{host} is not among the websites the person lets Sprite use. They can add it in the app under Settings, Browser; ask them to, then try again."
+            ));
+        }
+        Ok(false)
+    }
+
     async fn step(&mut self, action: BrowserOp, confirm: bool, why: &str) -> Result<(BrowserSeen, Vec<ChatFile>), String> {
         let why: String = why.chars().take(100).collect();
+        (self.doing)(why.trim());
         let step = BrowserStep {
             id: new_id("step"),
             session: self.session.clone(),
@@ -236,23 +263,26 @@ impl Run<'_> {
 
 /// The tool `browse`: have the helper do a task in the browser of the
 /// person's app, starting at an address on a website they allowed.
-pub async fn task(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, args: &Map<String, Value>) -> Result<Value, String> {
+pub async fn task(
+    hub: &Arc<Hub>,
+    person_id: &str,
+    store: &Arc<Store>,
+    args: &Map<String, Value>,
+    doing: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value, String> {
     let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let (url, task) = (word("url"), word("task"));
     if task.is_empty() {
         return Err("say in `task` what to do on the website".into());
     }
-    let host = browser::allowed_url(&url)
-        .map_err(|_| "give the whole address to start at in `url`, starting with https://".to_string())?
-        .host_str()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_lowercase();
-    if !browser::sites(store).map_err(|e| e.to_string())?.contains(&host) {
-        return Err(format!(
-            "{host} is not among the websites the person lets Sprite use. They can add it in the app under Settings, Browser; ask them to, then try again."
-        ));
-    }
+    let host = browser::host_of(&url).ok_or("give the whole address to start at in `url`, starting with https://".to_string())?;
+    let closed = |why: String| {
+        if why.contains("not open") {
+            "the browser is in the Sprite app, and the app is not open on their phone now. Ask them to keep the app open and try again.".to_string()
+        } else {
+            why
+        }
+    };
     let mut run = Run {
         hub,
         person_id,
@@ -261,17 +291,17 @@ pub async fn task(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, args: &Ma
         model: hub.model_name(store),
         document: String::new(),
         files: Vec::new(),
+        doing,
     };
+    // A website Sprite has not used before: the person is asked, and their yes is remembered.
+    if !browser::sites(store).map_err(|e| e.to_string())?.contains(&host) && !run.permit(&host).await.map_err(closed)? {
+        let _ = run.step(BrowserOp::Close, false, "Stopping").await;
+        return Err(format!("the person did not let Sprite use {host}"));
+    }
     let (first, _) = run
         .step(BrowserOp::Open { url: url.clone() }, false, "Opening the website")
         .await
-        .map_err(|why| {
-            if why.contains("not open") {
-                "the browser is in the Sprite app, and the app is not open on their phone now. Ask them to keep the app open and try again.".to_string()
-            } else {
-                why
-            }
-        })?;
+        .map_err(closed)?;
     if over(&first) {
         return Err(format!("the browser could not start: {}", first.error));
     }
@@ -355,6 +385,23 @@ pub async fn task(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, args: &Ma
             } else {
                 input.get("why").and_then(Value::as_str).unwrap_or(name).to_string()
             };
+            // An address on a website that is new: the person is asked before it opens.
+            if let BrowserOp::Open { url } = &op {
+                let new = browser::host_of(url).filter(|host| !browser::sites(store).unwrap_or_default().contains(host));
+                if let Some(host) = new {
+                    match run.permit(&host).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            result(format!("Not done: the person does not let Sprite use {host}."), true);
+                            continue;
+                        }
+                        Err(why) => {
+                            stopped = why;
+                            break 'turns;
+                        }
+                    }
+                }
+            }
             let mut outcome = run.step(op, confirm, &why).await;
             // The person took the browser over: wait for them, then look again.
             let taken = match &outcome {
@@ -371,6 +418,21 @@ pub async fn task(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, args: &Ma
                         .insert(0, "the person used the browser themselves for a while and handed it back".into());
                     (seen, saved)
                 });
+            }
+            // It led to a website Sprite has not used before: the person is asked.
+            if let Some(host) = outcome.as_ref().ok().and_then(|(seen, _)| wanted(seen)) {
+                match run.permit(&host).await {
+                    Ok(true) => result(
+                        format!("Not done yet: {host} was new. The person now lets Sprite use {host}. Read the page and do that step again."),
+                        true,
+                    ),
+                    Ok(false) => result(format!("Not done: the person does not let Sprite use {host}."), true),
+                    Err(why) => {
+                        stopped = why;
+                        break 'turns;
+                    }
+                }
+                continue;
             }
             match outcome {
                 Ok((seen, _)) if over(&seen) => {
