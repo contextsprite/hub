@@ -95,6 +95,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
         .route("/v1/goals", get(goals))
+        .route("/v1/calendar/adds", get(calendar_adds).post(calendar_added))
         .route("/v1/todo", get(todo))
         .route("/v1/todo/{id}/done", post(todo_done))
         .route("/v1/contacts", get(contacts).put(contacts_set))
@@ -884,6 +885,23 @@ async fn todo(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: He
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
     Ok(Json(crate::day::todo(&store)?))
+}
+
+/// What the box read out of the mail for the calendar and the phone has not put there yet.
+async fn calendar_adds(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<CalendarAdd>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(crate::calendar::waiting(&store)?))
+}
+
+/// The phone put one in the calendar, or left it out.
+async fn calendar_added(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let added: CalendarAdded = parse(&body)?;
+    crate::calendar::done(&store, &added).map_err(|_| ApiErr::new(StatusCode::NOT_FOUND, "there is no such thing waiting for the calendar"))?;
+    hub.bump();
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// The person did it. One that repeats comes due again by itself.

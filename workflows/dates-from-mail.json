@@ -1,0 +1,110 @@
+{
+  "name": "Dates from mail",
+  "events": {
+    "dated": {
+      "item": "email",
+      "where": {
+        "any": [
+          {
+            "field": "subject",
+            "op": "matches",
+            "value": "(?i)afspraak|appointment|bevestig|confirm|reserver|booking|boeking|geboekt|uitnodiging|invitation|invite|ticket|herinnering|reminder|ingepland|scheduled|gepland|deadline|inschrijving|registration"
+          },
+          {
+            "field": "text",
+            "op": "matches",
+            "value": "(?i)uw afspraak|je afspraak|your appointment|staat gepland|is scheduled|we verwachten (u|je)|we expect you|check-?in|aanvang|starts at|begint om|uiterlijk (op|voor|vóór)|no later than|before the deadline"
+          }
+        ]
+      },
+      "judge": "a message that tells this person of something at a set day they will want in their calendar: an appointment, a reservation or booking, an event they signed up or hold a ticket for, a visit, or a deadline that is theirs to meet. Not advertising or an offer, not a bill or payment request, not a parcel delivery, not a meeting invitation their calendar already takes in, and not something that is over."
+    }
+  },
+  "start": {
+    "on": [
+      "dated"
+    ]
+  },
+  "capture": {
+    "mail": {
+      "field": "message_id",
+      "default": ""
+    },
+    "subject": {
+      "field": "title",
+      "default": ""
+    },
+    "what": {
+      "extract": "what it is, as a calendar title of a few words, such as `Dentist` or `Dinner at De Kas`; for a deadline, start with what is due"
+    },
+    "start": {
+      "extract": "when it starts: the day, with the time if the mail gives one. For a deadline, the day it is due.",
+      "type": "date"
+    },
+    "end": {
+      "extract": "when it ends, if the mail says",
+      "type": "date"
+    },
+    "place": {
+      "extract": "where it is: the name and address as written, empty if it says none",
+      "default": ""
+    }
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {
+      "always": [
+        {
+          "if": {
+            "any": [
+              {
+                "field": "what",
+                "op": "exists",
+                "value": false
+              },
+              {
+                "field": "start",
+                "op": "exists",
+                "value": false
+              }
+            ]
+          },
+          "target": "NOT_CLEAR"
+        },
+        {
+          "if": {
+            "field": "start",
+            "op": "before",
+            "value": "{started}"
+          },
+          "target": "NOT_CLEAR"
+        },
+        {
+          "target": "KEEP"
+        }
+      ]
+    },
+    "KEEP": {
+      "entry": [
+        {
+          "record": "calendar_add",
+          "key": "{what} {start}",
+          "title": "{what}",
+          "at": "{start}",
+          "fields": {
+            "start": "{start}",
+            "end": "{end}",
+            "place": "{place}",
+            "mail": "{mail}",
+            "subject": "{subject}",
+            "what": "{what}"
+          }
+        }
+      ],
+      "final": true
+    },
+    "NOT_CLEAR": {
+      "final": true
+    }
+  }
+}

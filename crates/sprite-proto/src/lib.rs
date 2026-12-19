@@ -1075,6 +1075,35 @@ pub struct ThreadNew {
     pub title: String,
 }
 
+/// Something the box read out of a mail for the person's calendar, for
+/// their phone to put there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarAdd {
+    /// What the record is known by; given back when it is done.
+    pub key: String,
+    pub title: String,
+    /// A day as YYYY-MM-DD, or a moment on the person's own clock as
+    /// YYYY-MM-DDTHH:MM.
+    pub start: String,
+    /// As `start`; empty when the mail gave no end.
+    #[serde(default)]
+    pub end: String,
+    #[serde(default)]
+    pub place: String,
+    /// Where it comes from, in a line, for the event's notes.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// The phone's word on one of those: put in the calendar, or left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarAdded {
+    pub key: String,
+    /// The calendar's own id of the event; empty when it was left out.
+    #[serde(default)]
+    pub event_id: String,
+}
+
 /// A reminder or chore that is still to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Todo {

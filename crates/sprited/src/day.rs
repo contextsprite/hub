@@ -32,6 +32,17 @@ const QUERIES: &[(&str, &str)] = &[
         "parcels",
         "SELECT * FROM parcel WHERE at >= datetime('now', '-21 days') ORDER BY at DESC LIMIT 50",
     ),
+    // Mail the box sorted as asking something of the person: while it is unread, or for two days.
+    (
+        "needs",
+        "SELECT t.title, t.sender, t.what, t.urgent, t.by, t.at FROM triage t LEFT JOIN email e ON e.message_id = t.mail AND t.mail <> '' \
+         WHERE t.sort = 'needs_you' AND t.at >= datetime('now', '-7 days') AND (e.unread = 1 OR t.at >= datetime('now', '-2 days')) ORDER BY t.at DESC LIMIT 12",
+    ),
+    // What they wait for from others: money on its way, not arrived yet.
+    (
+        "waiting",
+        "SELECT title, who, amount, currency, about, status, at FROM waiting WHERE status IN ('open', 'late') AND at >= datetime('now', '-60 days') ORDER BY at LIMIT 12",
+    ),
     (
         "mail",
         "SELECT title, at FROM email WHERE unread = 1 AND folder = 'INBOX' AND at >= datetime('now', '-1 day') ORDER BY at DESC LIMIT 5",

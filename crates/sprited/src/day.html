@@ -122,6 +122,13 @@ section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-tran
     return row(null, t.title, every(t.every), over ? near(t.due_at) : clock(t.due_at), t.due_at < now ? "late" : "");
   }), "Nothing due today.");
 
+  // Mail that asks something of them, as the box sorted it.
+  var needs = rows("needs");
+  if (needs.length) section("Needs you", needs.map(function (n) {
+    var by = stamp(n.by);
+    return row(null, n.what || n.title || "A mail", n.sender || "", by ? "By " + near(by) : "", n.urgent === "yes" ? "late" : "");
+  }), "");
+
   // To pay: bills not paid yet, due within two weeks or already past.
   var bills = rows("bills").filter(function (b) { return b.paid !== "yes"; }).map(function (b) {
     return { title: b.payee || b.title || "A bill", t: stamp(b.at), amount: b.amount, currency: b.currency || "EUR", collected: b.collected === "yes" };
@@ -142,6 +149,16 @@ section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-tran
     return row(null, p.item || p.shop || p.title || "A parcel", p.status || "", p.carrier && p.carrier !== "other" ? p.carrier : "");
   }), "");
 
+  // Waiting on: what others said would come and has not yet.
+  var waiting = rows("waiting");
+  if (waiting.length) section("Waiting on", waiting.map(function (x) {
+    var t = stamp(x.at), late = x.status === "late", sum = "";
+    if (typeof x.amount === "number") {
+      try { sum = x.amount.toLocaleString("en-GB", { style: "currency", currency: x.currency || "EUR" }); } catch (e) { sum = x.amount.toFixed(2) + " " + (x.currency || ""); }
+    }
+    return row(null, x.who || x.title || "Something", (x.about ? x.about + ", " : "") + (t ? (late ? "was due " : "by ") + near(t) : ""), sum, late ? "late" : "");
+  }), "");
+
   // Mail: what came in the last day and is not read yet.
   var mail = rows("mail"), unread = rows("unread")[0] ? rows("unread")[0].n || 0 : mail.length;
   if (mail.length) section("Unread mail", mail.map(function (m) {
@@ -151,6 +168,7 @@ section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-tran
   count(on.length, "planned");
   count(due.length, "to do", late > 0);
   count(owed.length, "to pay", owed.some(function (b) { return day(b.t) < today; }));
+  if (needs.length) count(needs.length, "need you", needs.some(function (n) { return n.urgent === "yes"; }));
   count(unread, "unread");
 })();
 </script>

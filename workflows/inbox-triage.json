@@ -1,0 +1,133 @@
+{
+  "name": "Inbox triage",
+  "events": {
+    "mail": {
+      "item": "email",
+      "where": {
+        "field": "folder",
+        "op": "eq",
+        "value": "INBOX"
+      }
+    }
+  },
+  "start": {
+    "on": [
+      "mail"
+    ]
+  },
+  "capture": {
+    "mail": {
+      "field": "message_id",
+      "default": ""
+    },
+    "subject": {
+      "field": "title",
+      "default": ""
+    },
+    "sender": {
+      "extract": "who it is from, as a short name: the person, or the company or service",
+      "default": "Someone"
+    },
+    "sort": {
+      "extract": "needs_you if a person or an organisation they deal with asks this person to do, answer, decide, confirm, sign or pay something, or it changes something they must act on; good_to_know if it tells them something about their own affairs that asks nothing of them, such as a confirmation, a receipt, a notice or a personal message that needs no answer; noise for advertising, newsletters, offers, digests, social media notices and anything sent to many people alike",
+      "type": "choice",
+      "choices": [
+        "needs_you",
+        "good_to_know",
+        "noise"
+      ],
+      "default": "noise"
+    },
+    "what": {
+      "extract": "for needs_you: what they have to do, in a few words that start with a verb, such as `Confirm the appointment on Friday`. Otherwise: what it is, in a few words.",
+      "default": ""
+    },
+    "urgent": {
+      "extract": "yes only if it has to be done today or tomorrow and leaving it would cost them something",
+      "type": "choice",
+      "choices": [
+        "yes",
+        "no"
+      ],
+      "default": "no"
+    },
+    "by": {
+      "extract": "the day it has to be done by, if the mail names one",
+      "type": "date"
+    }
+  },
+  "initial": "SORT",
+  "states": {
+    "SORT": {
+      "always": [
+        {
+          "if": {
+            "field": "sort",
+            "op": "eq",
+            "value": "noise"
+          },
+          "target": "LEAVE"
+        },
+        {
+          "target": "KEEP"
+        }
+      ]
+    },
+    "KEEP": {
+      "entry": [
+        {
+          "record": "triage",
+          "key": "{mail} {subject}",
+          "title": "{sender}: {what}",
+          "fields": {
+            "sort": "{sort}",
+            "sender": "{sender}",
+            "what": "{what}",
+            "urgent": "{urgent}",
+            "by": "{by}",
+            "mail": "{mail}",
+            "subject": "{subject}"
+          },
+          "at": "{started}"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "all": [
+              {
+                "field": "sort",
+                "op": "eq",
+                "value": "needs_you"
+              },
+              {
+                "field": "urgent",
+                "op": "eq",
+                "value": "yes"
+              }
+            ]
+          },
+          "target": "TELL"
+        },
+        {
+          "target": "KEPT"
+        }
+      ]
+    },
+    "TELL": {
+      "entry": [
+        {
+          "tell": "{sender}",
+          "text": "{what}"
+        }
+      ],
+      "final": true
+    },
+    "KEPT": {
+      "final": true
+    },
+    "LEAVE": {
+      "final": true
+    }
+  }
+}

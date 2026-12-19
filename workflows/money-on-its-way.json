@@ -1,0 +1,225 @@
+{
+  "name": "Money on its way",
+  "events": {
+    "promise": {
+      "item": "email",
+      "where": {
+        "any": [
+          {
+            "field": "subject",
+            "op": "matches",
+            "value": "(?i)terugbetaling|terugstort|refund|vergoeding|vergoed|uitbetaling|uitbetaald|declaratie|creditnota|credit note|reimburse|restitutie|teruggave|payout"
+          },
+          {
+            "field": "text",
+            "op": "matches",
+            "value": "(?i)storten (wij|we) terug|wordt teruggestort|wordt uitbetaald|maken (wij|we) over|wordt overgemaakt|will be refunded|will be reimbursed|has been refunded|we have refunded|binnen \\d+ (werk)?dagen op (uw|je) rekening|to your (bank )?account within"
+          }
+        ]
+      },
+      "judge": "a message that tells this person an amount of money will be, or has just been, paid to them: a refund, a reimbursement of a claim, a payout or a credit. Not an offer, a cashback advertisement, a bill they have to pay, or a statement that only lists past payments."
+    },
+    "arrived": {
+      "item": "transaction",
+      "where": {
+        "field": "amount",
+        "op": "gt",
+        "value": 0
+      }
+    }
+  },
+  "start": {
+    "on": [
+      "promise"
+    ]
+  },
+  "capture": {
+    "mail": {
+      "field": "message_id",
+      "default": ""
+    },
+    "subject": {
+      "field": "title",
+      "default": ""
+    },
+    "who": {
+      "extract": "who pays, as a short name such as the company's"
+    },
+    "amount": {
+      "extract": "the amount they will pay, as a number",
+      "type": "number"
+    },
+    "currency": {
+      "extract": "the currency as a three-letter code such as EUR",
+      "default": "EUR"
+    },
+    "by": {
+      "extract": "the day it should have arrived by. If it says within so many days, count from the mail's date.",
+      "type": "date"
+    },
+    "about": {
+      "extract": "what it is for, in a few words",
+      "default": ""
+    }
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {
+      "always": [
+        {
+          "if": {
+            "any": [
+              {
+                "field": "who",
+                "op": "exists",
+                "value": false
+              },
+              {
+                "field": "amount",
+                "op": "exists",
+                "value": false
+              }
+            ]
+          },
+          "target": "NOT_CLEAR"
+        },
+        {
+          "if": {
+            "field": "by",
+            "op": "exists",
+            "value": false
+          },
+          "target": "NO_DAY"
+        },
+        {
+          "target": "WAIT"
+        }
+      ]
+    },
+    "NO_DAY": {
+      "entry": [
+        {
+          "set": {
+            "by": {
+              "from": "started",
+              "add": "10d"
+            }
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "WAIT"
+        }
+      ]
+    },
+    "WAIT": {
+      "entry": [
+        {
+          "set": {
+            "late": {
+              "from": "by",
+              "add": "3d"
+            }
+          }
+        },
+        {
+          "record": "waiting",
+          "key": "{who} {amount} {subject}",
+          "title": "{who} pays you {amount} {currency}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "amount": "{amount}",
+            "currency": "{currency}",
+            "about": "{about}",
+            "what": "money",
+            "status": "open",
+            "mail": "{mail}",
+            "subject": "{subject}"
+          }
+        }
+      ],
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "late",
+            "by": "1m"
+          },
+          "target": "LATE"
+        }
+      ]
+    },
+    "LATE": {
+      "entry": [
+        {
+          "record": "waiting",
+          "key": "{who} {amount} {subject}",
+          "title": "{who} pays you {amount} {currency}",
+          "fields": {
+            "status": "late"
+          }
+        },
+        {
+          "tell": "Not arrived yet: {amount} {currency} from {who}",
+          "text": "It was to be there by {by.day}."
+        }
+      ],
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        }
+      ],
+      "stale": {
+        "after": "45d",
+        "target": "GONE"
+      }
+    },
+    "ARRIVED": {
+      "entry": [
+        {
+          "record": "waiting",
+          "key": "{who} {amount} {subject}",
+          "title": "{who} paid you {amount} {currency}",
+          "fields": {
+            "status": "done"
+          }
+        }
+      ],
+      "final": true
+    },
+    "GONE": {
+      "entry": [
+        {
+          "record": "waiting",
+          "key": "{who} {amount} {subject}",
+          "title": "{who} pays you {amount} {currency}",
+          "fields": {
+            "status": "gone"
+          }
+        }
+      ],
+      "final": true
+    },
+    "NOT_CLEAR": {
+      "final": true
+    }
+  }
+}

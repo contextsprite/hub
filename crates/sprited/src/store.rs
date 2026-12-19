@@ -749,6 +749,14 @@ impl Store {
         Ok(gone)
     }
 
+    /// The titles of the items of a kind whose own time lies between two moments.
+    pub fn titles_between(&self, kind: &str, from: u64, to: u64) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT title FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at <= ?3 LIMIT 200")?;
+        let rows = stmt.query_map(rusqlite::params![kind, from as i64, to as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The kinds of record kept, with how many of each.
     pub fn record_counts(&self) -> Result<Vec<(String, u64)>> {
         let db = self.db();

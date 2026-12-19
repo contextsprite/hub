@@ -4,6 +4,7 @@
 pub mod api;
 pub mod browse;
 pub mod browser;
+pub mod calendar;
 pub mod chat;
 pub mod day;
 pub mod files;
