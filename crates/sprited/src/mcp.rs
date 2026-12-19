@@ -1043,6 +1043,7 @@ fn detail(name: &str, args: &Map<String, Value>) -> String {
         "get" => s("id"),
         "save" => format!("{} {}", s("type"), s("title")).trim().to_string(),
         "refresh" => s("source"),
+        "browse" => format!("{}: {}", s("url"), s("task").chars().take(120).collect::<String>()),
         "request_status" => s("id"),
         "workflow_propose" => args
             .get("workflow")
@@ -1593,6 +1594,20 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 "currency": { "type": "string", "description": "Three letters; EUR when left out." } } },
         }));
     }
+    if talk.card && talk.writes {
+        offered.push(json!({
+            "name": "browse",
+            "description": "Have something done on a website in the browser of the person's Sprite app, where they are signed in as themselves: \
+                            for a site that needs them signed in or that only works in a real browser, such as fetching their invoices from a portal. \
+                            A helper drives the browser for this one task; it sees the pages and nothing of what the box holds, so put in `task` all it needs to know. \
+                            It asks the person in the browser to do what is theirs, such as signing in or a code, and waits for them. \
+                            What it downloads is kept on the box as files: their ids come back, for `file_read`. \
+                            Only on a website the person allowed, and only while they have the app open; it can take minutes. One task at a time.",
+            "input_schema": { "type": "object", "required": ["url", "task"], "properties": {
+                "url": { "type": "string", "description": "The address to start at, starting with https://." },
+                "task": { "type": "string", "description": "What to do there and what to bring back, in full: which things, of which period, and when to stop." } } },
+        }));
+    }
     if talk.tell.is_some() {
         offered.push(json!({
             "name": "tell",
@@ -1686,6 +1701,8 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 crate::views::save(&hub, person_id, &store, &args, "model")
             } else if talk.card && name == "card_show" {
                 crate::chat::card(&args)
+            } else if talk.card && talk.writes && name == "browse" {
+                crate::browse::task(&hub, person_id, &store, &args).await
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
                 let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if word("text").is_empty() {
@@ -1847,6 +1864,8 @@ pub async fn chat(
          What they said in a voice note reaches you as words their phone wrote down: answer it as something they said, and ask when a name or a number looks misheard. \
          Each time you use tools, first write one short line saying what you are doing, such as \"Looking at Friday in your calendar\": \
          the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
+         For a website they have to be signed in to, such as a portal with their invoices, use `browse`: it works in the browser of this app while they have it open, \
+         asks them there to sign in, and brings back what it downloads as files for `file_read`. Say first in a line what you are going to fetch. \
          When the answer is a handful of things with times, days or figures, such as their open parcels, what is due or what was spent where, \
          show them with `card_show` and say only a line beside it: the app draws the card under your message. \
          When they ask to see something larger laid out, such as a summary with many figures or a chart, make a view with `view_save` \

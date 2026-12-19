@@ -71,6 +71,7 @@ fn validate(s: &BrowserStep) -> Result<()> {
             bail!("invalid scroll")
         }
         BrowserOp::Wait { seconds } if *seconds > 10 => bail!("wait is at most 10 seconds"),
+        BrowserOp::Ask { text } if !short(text, 300) => bail!("say in a line what the person should do"),
         _ => {}
     }
     if matches!(&s.action, BrowserOp::Type {text, ..} if text.len() > 8000) || matches!(&s.action, BrowserOp::Select {value, ..} if value.len() > 1000) {
@@ -116,6 +117,30 @@ pub fn set_sites(store: &Store, hosts: Vec<String>) -> Result<Vec<String>> {
     out.sort();
     store.set_meta("browser_sites", &serde_json::to_string(&out)?)?;
     Ok(out)
+}
+
+/// How long a step may take: the person gets time to answer a question,
+/// and longer to do something themselves, such as signing in.
+fn wait_of(s: &BrowserStep) -> u64 {
+    match s.action {
+        BrowserOp::Ask { .. } => ASK_SECS,
+        _ if s.confirm => 180,
+        // A tap may start a download that the phone hands over first.
+        _ => 90,
+    }
+}
+pub const ASK_SECS: u64 = 600;
+
+/// Whether a session goes on, waits while the person has taken over, or is over.
+pub fn state(store: &Store, session: &str) -> Result<String> {
+    let mut db = store.db();
+    let tx = db.transaction()?;
+    expire(&tx)?;
+    let state: Option<String> = tx
+        .query_row("SELECT state FROM browser_sessions WHERE id=?1", [session], |r| r.get(0))
+        .optional()?;
+    tx.commit()?;
+    Ok(state.unwrap_or_else(|| "ended".into()))
 }
 
 fn op(s: &BrowserStep) -> String {
@@ -252,11 +277,11 @@ fn queue(hub: &Hub, person: &str, store: &Store, s: &BrowserStep) -> Result<()> 
     let d = BrowserDelivery {
         step: s.clone(),
         delivery: new_id("delivery"),
-        expires_at: now() + if s.confirm { 180 } else { 60 },
+        expires_at: now() + wait_of(s),
     };
     tx.execute(
         "INSERT INTO browser_sessions VALUES (?1,?2,?3,'active',?4) ON CONFLICT(id) DO UPDATE SET until=excluded.until",
-        params![s.session, device, s.executor, (now() + 600) as i64],
+        params![s.session, device, s.executor, (now() + 600 + wait_of(s)) as i64],
     )?;
     tx.execute("INSERT INTO browser_steps (id,session,at,op,why,device,executor,model,hash,state,delivery,expires,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12)",
         params![s.id,s.session,now() as i64,op(s),s.why,device,s.executor,s.model,hash,d.delivery,d.expires_at as i64,serde_json::to_string(&d)?])?;
@@ -356,6 +381,14 @@ pub fn done(store: &Store, device: &str, mut seen: BrowserSeen) -> Result<()> {
     }
     if seen.ok && seen.execution != BrowserExecution::Executed {
         bail!("a successful step must have executed");
+    }
+    if seen.files.len() > 10 || !seen.ok && !seen.files.is_empty() {
+        bail!("browser result names files it cannot have");
+    }
+    for id in &seen.files {
+        if !valid_id(id) || store.file(id)?.is_none() {
+            bail!("browser result names a file the box does not hold");
+        }
     }
     seen.url = clean_url(&seen.url);
     let mut db = store.db();

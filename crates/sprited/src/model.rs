@@ -168,7 +168,11 @@ pub fn to_mistral(body: &Value) -> Value {
     if !tools.is_empty() {
         out["tools"] = json!(tools);
         // "Use no tools now" is said the same way to both makers.
-        out["tool_choice"] = json!(if body["tool_choice"]["type"] == "none" { "none" } else { "auto" });
+        out["tool_choice"] = json!(match body["tool_choice"]["type"].as_str() {
+            Some("none") => "none",
+            Some("any") => "any",
+            _ => "auto",
+        });
     }
     out
 }

@@ -1203,6 +1203,13 @@ impl Store {
         })
     }
 
+    /// Keep a file that came with no message, such as one the browser
+    /// downloaded: it is not cleared away after a day.
+    pub fn file_keep(&self, id: &str) -> Result<()> {
+        self.db().execute("UPDATE files SET seq = -1 WHERE id = ?1 AND seq = 0", [id])?;
+        Ok(())
+    }
+
     pub fn file(&self, id: &str) -> Result<Option<sprite_proto::ChatFile>> {
         Ok(self
             .db()

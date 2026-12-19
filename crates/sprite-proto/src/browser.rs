@@ -4,14 +4,37 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserOp {
-    Open { url: String },
+    Open {
+        url: String,
+    },
     Read,
-    Tap { document: String, reference: u32 },
-    Type { document: String, reference: u32, text: String },
-    Select { document: String, reference: u32, value: String },
-    Scroll { direction: String, amount: Option<u32> },
+    Tap {
+        document: String,
+        reference: u32,
+    },
+    Type {
+        document: String,
+        reference: u32,
+        text: String,
+    },
+    Select {
+        document: String,
+        reference: u32,
+        value: String,
+    },
+    Scroll {
+        direction: String,
+        amount: Option<u32>,
+    },
     Back,
-    Wait { seconds: u32 },
+    Wait {
+        seconds: u32,
+    },
+    /// Something only the person can do in the page, such as signing in:
+    /// the phone shows them the words and waits until they say it is done.
+    Ask {
+        text: String,
+    },
     Close,
 }
 
@@ -62,6 +85,10 @@ pub struct BrowserSeen {
     pub dialogs: Vec<String>,
     /// Reserved; the first executor deliberately does not capture pictures.
     pub shot: Option<String>,
+    /// The ids of the files this step downloaded, handed to the box by the
+    /// same phone before it answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl BrowserSeen {
@@ -81,6 +108,7 @@ impl BrowserSeen {
             truncated: false,
             dialogs: vec![],
             shot: None,
+            files: vec![],
         }
     }
 }
