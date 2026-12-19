@@ -75,34 +75,43 @@ pub fn save(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, args: &serde_js
 /// A view as the app shows it: the whole page, with the answers to its
 /// questions as they are now.
 pub fn page(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str) -> Result<Option<ViewPage>, String> {
+    // The day page is the box's own: it is always there.
+    if id == crate::day::ID {
+        return crate::day::page(hub, person_id, store).map(Some);
+    }
     let Some((info, queries, html)) = store.view(id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let queries: BTreeMap<String, String> = serde_json::from_str(&queries).unwrap_or_default();
     let mut data = serde_json::Map::new();
     for (name, sql) in &queries {
-        data.insert(
-            name.clone(),
-            match crate::mcp::own_sql(hub, person_id, store, sql) {
-                Ok(answer) => {
-                    // Rows as objects: a template reads `row.title`, not `row[1]`.
-                    let rows: Vec<Value> = answer
-                        .rows
-                        .iter()
-                        .map(|row| Value::Object(answer.columns.iter().cloned().zip(row.iter().cloned()).collect()))
-                        .collect();
-                    Value::Array(rows)
-                }
-                Err(e) => json!({ "error": e.to_string() }),
-            },
-        );
+        data.insert(name.clone(), rows(hub, person_id, store, sql).unwrap_or_else(|e| json!({ "error": e })));
     }
+    let page = document(store, &info.title, Value::Object(data), &html);
+    Ok(Some(ViewPage { info, page }))
+}
+
+/// The answer to one of a page's questions, each row an object: a
+/// template reads `row.title`, not `row[1]`.
+pub(crate) fn rows(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, sql: &str) -> Result<Value, String> {
+    let answer = crate::mcp::own_sql(hub, person_id, store, sql).map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        answer
+            .rows
+            .iter()
+            .map(|row| Value::Object(answer.columns.iter().cloned().zip(row.iter().cloned()).collect()))
+            .collect(),
+    ))
+}
+
+/// A whole page: the head every view starts with, the answers as
+/// `sprite.data`, and the template as its body.
+pub(crate) fn document(store: &Store, title: &str, data: Value, html: &str) -> String {
     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-    let given = json!({ "data": data, "now": crate::now(), "utc_offset_min": offset, "title": info.title });
+    let given = json!({ "data": data, "now": crate::now(), "utc_offset_min": offset, "title": title });
     // Inside a script, the only way out of the text is its closing tag.
     let given = serde_json::to_string(&given).unwrap_or_default().replace("</", "<\\/");
-    let page = format!("{HEAD}<script>window.sprite = {given};</script></head><body>{html}</body></html>");
-    Ok(Some(ViewPage { info, page }))
+    format!("{HEAD}<script>window.sprite = {given};</script></head><body>{html}</body></html>")
 }
 
 pub fn list(store: &Store) -> Result<Vec<ViewInfo>, String> {

@@ -4,6 +4,7 @@
 pub mod api;
 pub mod browser;
 pub mod chat;
+pub mod day;
 pub mod files;
 pub mod goals;
 pub mod graph;

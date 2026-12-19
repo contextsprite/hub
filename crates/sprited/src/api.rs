@@ -883,25 +883,7 @@ async fn goals(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: H
 async fn todo(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Todo>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
-    let mut out = Vec::new();
-    for kind in ["reminder", "chore"] {
-        for (id, title, _, fields) in store.notes_of(kind)? {
-            let fields: serde_json::Value = serde_json::from_str(&fields).unwrap_or_default();
-            if fields["status"] == "done" {
-                continue;
-            }
-            let due = fields["due_at"].as_str().unwrap_or("");
-            out.push(Todo {
-                id,
-                kind: kind.into(),
-                title,
-                due_at: crate::mcp::moment(due).unwrap_or(0),
-                every: fields["every"].as_str().unwrap_or("").into(),
-            });
-        }
-    }
-    out.sort_by_key(|t| if t.due_at == 0 { u64::MAX } else { t.due_at });
-    Ok(Json(out))
+    Ok(Json(crate::day::todo(&store)?))
 }
 
 /// The person did it. One that repeats comes due again by itself.

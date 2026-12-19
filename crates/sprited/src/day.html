@@ -1,0 +1,156 @@
+<style>
+:root { --navy: #2c3859; --amber: #ffc23d; --sky: #9dc4f2; --cream: #fff6dc; --red: #d6453d; --accent: var(--navy); --tile: var(--navy); --tile-ink: var(--cream); }
+@media (prefers-color-scheme: dark) { :root { --accent: var(--amber); --tile: #232b42; --red: #ff6b61; } }
+body { padding: 20px 16px 32px; }
+header { margin: 4px 4px 18px; }
+header .weekday { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; line-height: 1.1; }
+header .date { font-size: 17px; color: var(--soft); margin-top: 2px; }
+.weather { display: flex; gap: 12px; align-items: baseline; background: var(--tile); color: var(--tile-ink); border-radius: 18px; padding: 14px 16px; margin: 0 0 12px; }
+.weather .now { font-size: 22px; font-weight: 700; white-space: nowrap; }
+.weather .rest { font-size: 14px; opacity: 0.85; }
+.counts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 0 0 20px; }
+.count { background: var(--card); border-radius: 14px; padding: 10px 4px 9px; text-align: center; }
+.count b { display: block; font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--accent); }
+.count.alert b { color: var(--red); }
+.count span { font-size: 12px; color: var(--soft); }
+section { margin: 0 0 20px; }
+section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: var(--soft); margin: 0 4px 8px; }
+.list { background: var(--card); border-radius: 16px; padding: 2px 14px; }
+.row { display: flex; gap: 12px; align-items: baseline; padding: 11px 0; border-bottom: 1px solid var(--line); }
+.row:last-child { border-bottom: 0; }
+.row .lead { flex: none; width: 46px; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--accent); }
+.row .main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.row .main small { display: block; font-size: 13px; color: var(--soft); margin-top: 1px; }
+.row .end { flex: none; font-size: 15px; font-variant-numeric: tabular-nums; color: var(--soft); text-align: right; }
+.row.past { opacity: 0.45; }
+.row.now .main::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--amber); margin-right: 7px; vertical-align: 1px; }
+.row.late .end, .row.late .main small { color: var(--red); font-weight: 600; }
+.none { padding: 12px 0; color: var(--soft); font-size: 15px; }
+.more { margin: 8px 4px 0; font-size: 13px; color: var(--soft); }
+</style>
+<header><div class="weekday" id="weekday"></div><div class="date" id="date"></div></header>
+<div id="weather"></div>
+<div class="counts" id="counts"></div>
+<div id="sections"></div>
+<script>
+(function () {
+  var s = window.sprite, d = s.data, off = s.utc_offset_min * 60;
+  // A moment as the person's clock shows it: read with the UTC getters.
+  function local(t) { return new Date((t + off) * 1000); }
+  function day(t) { return Math.floor((t + off) / 86400); }
+  function stamp(text) {
+    if (!text) return 0;
+    // Written without a zone, it is UTC.
+    var written = String(text).replace(" ", "T");
+    if (!/(Z|[+-]\d\d:?\d\d)$/.test(written)) written += "Z";
+    var t = Date.parse(written);
+    return isNaN(t) ? 0 : Math.floor(t / 1000);
+  }
+  function clock(t) { var x = local(t); return ("0" + x.getUTCHours()).slice(-2) + ":" + ("0" + x.getUTCMinutes()).slice(-2); }
+  function words(t, how) { how.timeZone = "UTC"; return local(t).toLocaleDateString("en-GB", how); }
+  function near(t) {
+    var by = day(t) - today;
+    if (by === 0) return "today";
+    if (by === 1) return "tomorrow";
+    if (by === -1) return "yesterday";
+    return words(t, by > -7 && by < 7 ? { weekday: "long" } : { day: "numeric", month: "short" });
+  }
+  // How often something comes back, in words: "7d" is every week.
+  function every(text) {
+    var m = /^(\d+)\s*([hdwm])$/.exec(text || "");
+    if (!m) return text ? "Comes back every " + text : "";
+    var n = +m[1], unit = { h: "hour", d: "day", w: "week", m: "month" }[m[2]];
+    if (m[2] === "d" && n % 7 === 0) { n = n / 7; unit = "week"; }
+    return "Comes back every " + (n === 1 ? unit : n + " " + unit + "s");
+  }
+  function rows(name) { return Array.isArray(d[name]) ? d[name] : []; }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function row(lead, title, detail, end, cls) {
+    var r = el("div", "row" + (cls ? " " + cls : ""));
+    if (lead != null) r.appendChild(el("div", "lead", lead));
+    var main = el("div", "main", title);
+    if (detail) main.appendChild(el("small", "", detail));
+    r.appendChild(main);
+    if (end) r.appendChild(el("div", "end", end));
+    return r;
+  }
+  function section(title, made, none, more) {
+    var sec = el("section"), list = el("div", "list");
+    sec.appendChild(el("h2", "", title));
+    if (made.length) made.forEach(function (r) { list.appendChild(r); }); else list.appendChild(el("div", "none", none));
+    sec.appendChild(list);
+    if (more) sec.appendChild(el("div", "more", more));
+    document.getElementById("sections").appendChild(sec);
+  }
+  function count(n, label, alert) {
+    var c = el("div", "count" + (alert ? " alert" : ""));
+    c.appendChild(el("b", "", String(n))); c.appendChild(el("span", "", label));
+    document.getElementById("counts").appendChild(c);
+  }
+
+  var now = s.now, today = day(now);
+  document.getElementById("weekday").textContent = words(now, { weekday: "long" });
+  document.getElementById("date").textContent = words(now, { day: "numeric", month: "long" });
+
+  var w = d.weather;
+  if (w && w.headline) {
+    var box = el("div", "weather");
+    box.appendChild(el("div", "now", w.headline));
+    if (w.text) box.appendChild(el("div", "rest", w.text));
+    document.getElementById("weather").appendChild(box);
+  }
+
+  // Calendar: what is on today, and the first thing tomorrow.
+  var events = rows("events").map(function (e) {
+    var whole = e.all_day == 1, from = stamp(e.start) || stamp(e.at), to = stamp(e.end) || from;
+    // A whole day is written as its date: it belongs to that day wherever the person is.
+    if (whole && /^\d{4}-\d{2}-\d{2}$/.test(e.start || "")) { from = stamp(e.start + "T00:00:00") - off; to = from + 86399; }
+    return { title: e.title || "Something planned", where: e.location || "", whole: whole, from: from, to: to };
+  }).filter(function (e) { return e.from; }).sort(function (a, b) { return a.from - b.from; });
+  var on = events.filter(function (e) { return day(e.from) <= today && day(Math.max(e.from, e.to - 1)) >= today; });
+  var next = events.filter(function (e) { return day(e.from) === today + 1; })[0];
+  section("Calendar", on.map(function (e) {
+    var cls = e.whole ? "" : e.to <= now ? "past" : e.from <= now ? "now" : "";
+    return row(e.whole ? "All day" : clock(e.from), e.title, e.where, e.whole || e.to === e.from ? "" : "to " + clock(e.to), cls);
+  }), "Nothing planned today.", next ? "Tomorrow starts with " + next.title + (next.whole ? "" : " at " + clock(next.from)) + "." : "");
+
+  // To do: what is due today or was due before.
+  var due = rows("todo").filter(function (t) { return t.due_at && day(t.due_at) <= today; });
+  var late = due.filter(function (t) { return t.due_at < now; }).length;
+  section("To do", due.map(function (t) {
+    var over = day(t.due_at) < today;
+    return row(null, t.title, every(t.every), over ? near(t.due_at) : clock(t.due_at), t.due_at < now ? "late" : "");
+  }), "Nothing due today.");
+
+  // To pay: bills not paid yet, due within two weeks or already past.
+  var bills = rows("bills").filter(function (b) { return b.paid !== "yes"; }).map(function (b) {
+    return { title: b.payee || b.title || "A bill", t: stamp(b.at), amount: b.amount, currency: b.currency || "EUR", collected: b.collected === "yes" };
+  }).filter(function (b) { return b.t && day(b.t) <= today + 14; }).sort(function (a, b) { return a.t - b.t; });
+  var owed = bills.filter(function (b) { return !b.collected; });
+  section("To pay", bills.map(function (b) {
+    var over = !b.collected && day(b.t) < today, sum = "";
+    if (typeof b.amount === "number") {
+      try { sum = b.amount.toLocaleString("en-GB", { style: "currency", currency: b.currency }); } catch (e) { sum = b.amount.toFixed(2) + " " + b.currency; }
+    }
+    var when = b.collected ? "Collected by itself " + near(b.t) : over ? "Was due " + near(b.t) : "Due " + near(b.t);
+    return row(null, b.title, when, sum, over ? "late" : "");
+  }), "Nothing to pay in the next two weeks.");
+
+  // Parcels still on their way.
+  var parcels = rows("parcels").filter(function (p) { return p.delivered !== "yes"; });
+  if (parcels.length) section("Parcels", parcels.map(function (p) {
+    return row(null, p.item || p.shop || p.title || "A parcel", p.status || "", p.carrier && p.carrier !== "other" ? p.carrier : "");
+  }), "");
+
+  // Mail: what came in the last day and is not read yet.
+  var mail = rows("mail"), unread = rows("unread")[0] ? rows("unread")[0].n || 0 : mail.length;
+  if (mail.length) section("Unread mail", mail.map(function (m) {
+    return row(null, m.title || "No subject", "", day(stamp(m.at)) === today ? clock(stamp(m.at)) : near(stamp(m.at)));
+  }), "", unread > mail.length ? "And " + (unread - mail.length) + " more since yesterday." : "");
+
+  count(on.length, "planned");
+  count(due.length, "to do", late > 0);
+  count(owed.length, "to pay", owed.some(function (b) { return day(b.t) < today; }));
+  count(unread, "unread");
+})();
+</script>

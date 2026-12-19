@@ -1750,6 +1750,8 @@ pub async fn chat(
          the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
          When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
+         The app already has a page for their day, under Today, with their calendar, what is due, what is to pay, parcels and unread mail: \
+         point them to it when they ask for their day, and make a view of the day only when they want something that page does not show. \
          A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
          the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
          Write as in a chat: short and plain, the answer first. Simple Markdown is shown (bold, lists, links); no headings, no tables. \

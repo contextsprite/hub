@@ -261,6 +261,15 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(phone.send("DELETE", &format!("/v1/views/{}", views[0].id), None).await.0, 200);
     assert!(phone.get::<Vec<ViewInfo>>("/v1/views").await.is_empty());
 
+    // ---- the day page is the box's own: always there, not in the list, drawn from what it holds ----
+    let day: ViewPage = phone.get("/v1/views/day").await;
+    assert_eq!((day.info.id.as_str(), day.info.title.as_str(), day.info.by.as_str()), ("day", "Today", "box"));
+    assert!(day.page.contains("default-src 'none'") && day.page.contains("window.sprite = {"), "{}", &day.page[..400]);
+    // A box with no calendar, bills or mail still draws it: those are no rows.
+    for part in ["\"events\":[]", "\"bills\":[]", "\"mail\":[]", "\"todo\":["] {
+        assert!(day.page.contains(part), "{part} is not in the day page");
+    }
+
     // A place named from chat is among the places the phone watches; the
     // tool is there only once the phone shares where it is.
     let tool = |asked: &Asked, name: &str| -> bool {
