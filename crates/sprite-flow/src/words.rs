@@ -105,7 +105,11 @@ pub fn action_words(a: &Action) -> String {
         let with = if fields.is_empty() { String::new() } else { format!(", with {fields}") };
         return match a.title.as_deref().filter(|t| !t.is_empty()) {
             Some(title) => format!("keep a {} record “{}”{with}", var_words(kind), text_words(title)),
-            None => format!("add to the {} record known by {}{with}", var_words(kind), text_words(a.key.as_deref().unwrap_or(""))),
+            None => format!(
+                "add to the {} record known by {}{with}",
+                var_words(kind),
+                text_words(a.key.as_deref().unwrap_or(""))
+            ),
         };
     }
     if let (Some(tool), Some(save)) = (&a.call, &a.save) {

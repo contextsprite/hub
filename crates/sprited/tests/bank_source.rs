@@ -195,7 +195,10 @@ async fn transactions_and_balances_come_in_signed_for() {
         ])
     );
     // What the bank only holds is not a transaction yet: it is kept apart, as what is reserved now.
-    let held = agent.call("query", json!({ "sql": "SELECT title, day, amount FROM reserved_transaction" })).await["rows"].clone();
+    let held = agent
+        .call("query", json!({ "sql": "SELECT title, day, amount FROM reserved_transaction" }))
+        .await["rows"]
+        .clone();
     assert_eq!(held, json!([["Hotel: -40.00 EUR", "2026-11-04", -40.0]]));
     until(
         "the balance",

@@ -1005,6 +1005,21 @@ pub struct ChatWait {
     pub id: String,
 }
 
+/// Something the box lays out under what it says in a conversation: a
+/// few things with their times or figures, such as the parcels on the way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCard {
+    pub title: String,
+    /// Its main line, such as a total; may be empty.
+    #[serde(default)]
+    pub headline: String,
+    /// A line or two under that; may be empty.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub sections: Vec<CardSection>,
+}
+
 /// One message of the conversation between a person and their box.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -1032,6 +1047,9 @@ pub struct ChatMessage {
     /// The files the person handed over with it.
     #[serde(default)]
     pub files: Vec<ChatFile>,
+    /// What the box laid out under its answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<ChatCard>,
 }
 
 /// A conversation of its own beside the main one: the person opened it,
@@ -1380,7 +1398,7 @@ pub struct CardMap {
 }
 
 /// One line of a card's section: "09:30", "Dentist", "Main street", "€40".
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardRow {
     /// What stands in front, such as a time or a day.
     #[serde(default)]
@@ -1394,7 +1412,7 @@ pub struct CardRow {
 }
 
 /// A part of a card with a heading and its lines, such as "This week".
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardSection {
     pub title: String,
     #[serde(default)]

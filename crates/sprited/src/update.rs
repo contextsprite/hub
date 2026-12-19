@@ -192,7 +192,11 @@ impl Hub {
             if store.meta(PLUGINS_TOLD).ok().flatten().as_deref() == Some(all.as_str()) {
                 continue;
             }
-            let title = if updates.len() == 1 { "A plugin update is ready" } else { "Plugin updates are ready" };
+            let title = if updates.len() == 1 {
+                "A plugin update is ready"
+            } else {
+                "Plugin updates are ready"
+            };
             let text = format!("{all}. Start {} under Box, Updates.", if updates.len() == 1 { "it" } else { "them" });
             if let Ok(notice) = store.notice_add(title, &text, "update") {
                 let _ = store.set_meta(PLUGINS_TOLD, &all);

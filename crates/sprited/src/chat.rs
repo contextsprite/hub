@@ -82,7 +82,9 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             .map(|m| {
                 // A file is named to the model with what the box made of it; its text is read on asking.
                 let told = crate::files::told(&m.files, &shown);
-                let words = [m.text.as_str(), told.as_str()]
+                // A card it showed earlier is recalled in plain lines.
+                let laid_out = m.cards.iter().map(card_words).collect::<Vec<_>>().join("\n\n");
+                let words = [m.text.as_str(), told.as_str(), laid_out.as_str()]
                     .into_iter()
                     .filter(|w| !w.is_empty())
                     .collect::<Vec<_>>()
@@ -113,9 +115,9 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                 if crate::now() >= began + SLOW_SECS {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
                 }
-                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps))
+                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps), &cards(&steps))
             }
-            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[]),
+            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[]),
         };
         if let Err(e) = kept {
             eprintln!("sprited: an answer could not be kept ({e})");
@@ -173,6 +175,66 @@ fn waits(steps: &[Step]) -> Vec<ChatWait> {
         }
     }
     out
+}
+
+/// The most cards under one answer, the most parts of a card, and the
+/// most lines of a part.
+pub const MOST_CARDS: usize = 3;
+pub const MOST_PARTS: usize = 4;
+pub const MOST_LINES: usize = 12;
+
+/// A card the model asks to show, checked: it needs a title and
+/// something on it, and stays small enough to read in a conversation.
+pub fn card(args: &serde_json::Map<String, Value>) -> Result<Value, String> {
+    let mut card: sprite_proto::ChatCard = serde_json::from_value(Value::Object(args.clone())).map_err(|e| format!("that is not a card: {e}"))?;
+    card.title = card.title.trim().to_string();
+    if card.title.is_empty() {
+        return Err("a card needs a title".into());
+    }
+    card.sections.retain(|s| !s.rows.is_empty() || !s.empty.is_empty());
+    if card.headline.trim().is_empty() && card.text.trim().is_empty() && card.sections.is_empty() {
+        return Err("a card needs a headline, a text or a section with rows".into());
+    }
+    if card.sections.len() > MOST_PARTS || card.sections.iter().any(|s| s.rows.len() > MOST_LINES) {
+        return Err(format!(
+            "a card holds at most {MOST_PARTS} sections of {MOST_LINES} rows: show the most important, or make a view for all of it"
+        ));
+    }
+    if card.sections.iter().flat_map(|s| &s.rows).any(|r| r.title.trim().is_empty()) {
+        return Err("every row needs a title".into());
+    }
+    Ok(serde_json::json!({ "shown": "under your answer", "card": card }))
+}
+
+/// The cards an answer's tools laid out, in order.
+fn cards(steps: &[Step]) -> Vec<sprite_proto::ChatCard> {
+    steps
+        .iter()
+        .filter(|s| s.ok && s.tool == "card_show")
+        .filter_map(|s| serde_json::from_str::<Value>(&s.gave).ok())
+        .filter_map(|gave| serde_json::from_value(gave["card"].clone()).ok())
+        .take(MOST_CARDS)
+        .collect()
+}
+
+/// A card in plain lines, for the model to recall what it showed.
+fn card_words(card: &sprite_proto::ChatCard) -> String {
+    let mut out = vec![format!("[You showed a card, \"{}\":", card.title)];
+    out.extend([&card.headline, &card.text].into_iter().filter(|t| !t.is_empty()).cloned());
+    for section in &card.sections {
+        if !section.title.is_empty() {
+            out.push(format!("{}:", section.title));
+        }
+        for row in &section.rows {
+            let parts: Vec<&str> = [&row.lead, &row.title, &row.detail, &row.figure]
+                .into_iter()
+                .map(String::as_str)
+                .filter(|p| !p.is_empty())
+                .collect();
+            out.push(format!("- {}", parts.join(", ")));
+        }
+    }
+    format!("{}]", out.join("\n"))
 }
 
 /// A reason, as a sentence of its own.

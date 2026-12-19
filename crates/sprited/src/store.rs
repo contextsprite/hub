@@ -1155,6 +1155,7 @@ impl Store {
             waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
             thread: r.get(6)?,
             files: serde_json::from_value(extra["files"].clone()).unwrap_or_default(),
+            cards: serde_json::from_value(extra["cards"].clone()).unwrap_or_default(),
         })
     }
 
@@ -1273,8 +1274,16 @@ impl Store {
     }
 
     /// The answer, or why there is none.
-    pub fn chat_answer(&self, seq: u64, text: &str, state: &str, steps: &[String], waits: &[sprite_proto::ChatWait]) -> Result<()> {
-        let extra = serde_json::json!({ "steps": steps, "waits": waits }).to_string();
+    pub fn chat_answer(
+        &self,
+        seq: u64,
+        text: &str,
+        state: &str,
+        steps: &[String],
+        waits: &[sprite_proto::ChatWait],
+        cards: &[sprite_proto::ChatCard],
+    ) -> Result<()> {
+        let extra = serde_json::json!({ "steps": steps, "waits": waits, "cards": cards }).to_string();
         self.db().execute(
             "UPDATE chat SET text = ?2, state = ?3, extra = ?4, at = ?5 WHERE seq = ?1",
             rusqlite::params![seq as i64, text, state, extra, crate::now() as i64],

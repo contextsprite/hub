@@ -28,7 +28,10 @@ const QUERIES: &[(&str, &str)] = &[
         "SELECT * FROM event WHERE at >= datetime('now', '-2 days') AND at < datetime('now', '+2 days') ORDER BY at LIMIT 100",
     ),
     ("bills", "SELECT * FROM bill WHERE at >= datetime('now', '-60 days') ORDER BY at LIMIT 100"),
-    ("parcels", "SELECT * FROM parcel WHERE at >= datetime('now', '-21 days') ORDER BY at DESC LIMIT 50"),
+    (
+        "parcels",
+        "SELECT * FROM parcel WHERE at >= datetime('now', '-21 days') ORDER BY at DESC LIMIT 50",
+    ),
     (
         "mail",
         "SELECT title, at FROM email WHERE unread = 1 AND folder = 'INBOX' AND at >= datetime('now', '-1 day') ORDER BY at DESC LIMIT 5",

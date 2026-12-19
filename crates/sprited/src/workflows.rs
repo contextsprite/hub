@@ -1409,7 +1409,9 @@ impl<'a> Engine<'a> {
             }
             // What is already kept, for the model to say which of it the item is about.
             for name in &w.start.with {
-                let Some(c) = w.connections.get(name).filter(|c| c.items.is_some()) else { continue };
+                let Some(c) = w.connections.get(name).filter(|c| c.items.is_some()) else {
+                    continue;
+                };
                 let found = self.read_items(&mut run, name, c).unwrap_or(0);
                 question += &format!("\nAlready kept, as `{name}` ({found}):\n");
                 for n in 0..found {
@@ -1499,7 +1501,12 @@ impl<'a> Engine<'a> {
                 }
                 for (info, w) in &on {
                     // An old item starts nothing, unless the workflow takes older ones.
-                    let fresh = w.start.fresh.as_deref().and_then(|f| seconds(f).ok()).map_or(FRESH_SECS, |s| s.min(sprite_flow::def::MOST_FRESH_SECS));
+                    let fresh = w
+                        .start
+                        .fresh
+                        .as_deref()
+                        .and_then(|f| seconds(f).ok())
+                        .map_or(FRESH_SECS, |s| s.min(sprite_flow::def::MOST_FRESH_SECS));
                     if at > 0 && at + fresh < self.now {
                         continue;
                     }

@@ -63,6 +63,10 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                         "That is Anna, from your contacts."
                     } else if back.contains("\"known\": false") {
                         "Nobody you know."
+                    } else if back.contains("under your answer") {
+                        "Two are on the way."
+                    } else if back.contains("a card needs") {
+                        "That card did not work."
                     } else if back.contains("the person can open it") {
                         "Here is your day."
                     } else if back.contains("does not run") {
@@ -94,6 +98,21 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                         json!({ "phone": "06 1234 5678" })
                     };
                     return (StatusCode::OK, Json(uses("who_is", who)));
+                }
+                if words.contains("my parcels") {
+                    // What it showed before is recalled to it in plain lines.
+                    if words.contains("again") {
+                        let before = messages.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("[You showed a card, \"Parcels\":") && c.contains("- Fri 11, A bell, The Bike Shop")));
+                        return (StatusCode::OK, Json(says(if before { "As on the card above." } else { "I do not recall a card." })));
+                    }
+                    let card = if words.contains("empty") {
+                        json!({ "title": "Parcels" })
+                    } else {
+                        json!({ "title": "Parcels", "headline": "2 on the way", "sections": [{ "title": "", "rows": [
+                            { "lead": "Fri 11", "title": "A bell", "detail": "The Bike Shop", "figure": "DHL" },
+                            { "title": "A coffee grinder" } ] }] })
+                    };
+                    return (StatusCode::OK, Json(uses("card_show", card)));
                 }
                 if words.contains("my day") {
                     let table = if words.contains("wrong") { "nothing_here" } else { "reminder" };
@@ -261,10 +280,43 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(phone.send("DELETE", &format!("/v1/views/{}", views[0].id), None).await.0, 200);
     assert!(phone.get::<Vec<ViewInfo>>("/v1/views").await.is_empty());
 
+    // ---- a handful of things is laid out as a card under the answer ----
+    let answer = say(&phone, "Where are my parcels?").await;
+    assert_eq!(
+        (answer.text.as_str(), answer.steps.clone()),
+        ("Two are on the way.", vec!["card_show".to_string()])
+    );
+    assert_eq!(answer.cards.len(), 1);
+    let card = &answer.cards[0];
+    assert_eq!(
+        (card.title.as_str(), card.headline.as_str(), card.sections[0].rows.len()),
+        ("Parcels", "2 on the way", 2)
+    );
+    assert_eq!(
+        card.sections[0].rows[0],
+        CardRow {
+            lead: "Fri 11".into(),
+            title: "A bell".into(),
+            detail: "The Bike Shop".into(),
+            figure: "DHL".into()
+        }
+    );
+    // It is kept with the message, and the model recalls it later.
+    let again: Chat = phone.get("/v1/chat?limit=1").await;
+    assert_eq!(again.messages[0].cards, answer.cards);
+    assert_eq!(say(&phone, "Where are my parcels again?").await.text, "As on the card above.");
+    // A card with nothing on it is the model's to mend: none is shown.
+    let none = say(&phone, "Where are my parcels, empty").await;
+    assert_eq!((none.text.as_str(), none.cards.len()), ("That card did not work.", 0));
+
     // ---- the day page is the box's own: always there, not in the list, drawn from what it holds ----
     let day: ViewPage = phone.get("/v1/views/day").await;
     assert_eq!((day.info.id.as_str(), day.info.title.as_str(), day.info.by.as_str()), ("day", "Today", "box"));
-    assert!(day.page.contains("default-src 'none'") && day.page.contains("window.sprite = {"), "{}", &day.page[..400]);
+    assert!(
+        day.page.contains("default-src 'none'") && day.page.contains("window.sprite = {"),
+        "{}",
+        &day.page[..400]
+    );
     // A box with no calendar, bills or mail still draws it: those are no rows.
     for part in ["\"events\":[]", "\"bills\":[]", "\"mail\":[]", "\"todo\":["] {
         assert!(day.page.contains(part), "{part} is not in the day page");
@@ -365,7 +417,7 @@ async fn a_person_talks_with_their_box() {
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
-    assert_eq!(before.messages.len(), 20);
+    assert_eq!(before.messages.len(), 26);
     let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);

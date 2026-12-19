@@ -1400,6 +1400,8 @@ struct Talk<'a> {
     only: Option<&'a [&'a str]>,
     /// Whether it may also write and do things for the person.
     writes: bool,
+    /// Whether it answers in a conversation, where a card can be shown.
+    card: bool,
     turns: usize,
     effort: &'a str,
     /// Told before the tools of a turn are used and after each of them:
@@ -1479,6 +1481,27 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         offered.push(
             json!({ "name": name, "description": format!("{} From the person's {} source.{}", action.about, plugin.name, waits(action)), "input_schema": schema }),
         );
+    }
+    if talk.card {
+        offered.push(json!({
+            "name": "card_show",
+            "description": "Lay a few things out as a card under your answer in the conversation: what the person asked for when it is a handful of things \
+                            with times, days or figures, such as the parcels on the way, what is due this week or what was spent where. \
+                            The app draws it; say only a line beside it and do not repeat its rows in words. Look the things up first: a card shows what you put in it, as it is. \
+                            At most 4 sections of 12 rows, and 3 cards to an answer; for more, or for a chart, make a view.",
+            "input_schema": { "type": "object", "required": ["title"], "properties": {
+                "title": { "type": "string", "description": "What the card is, in a few words, such as Parcels." },
+                "headline": { "type": "string", "description": "Its main line, such as \"2 on the way\" or a total. Optional." },
+                "text": { "type": "string", "description": "A line under that. Optional." },
+                "sections": { "type": "array", "items": { "type": "object", "required": ["rows"], "properties": {
+                    "title": { "type": "string", "description": "A heading, such as This week; empty for a card with one list." },
+                    "empty": { "type": "string", "description": "What to say when there are no rows." },
+                    "rows": { "type": "array", "items": { "type": "object", "required": ["title"], "properties": {
+                        "lead": { "type": "string", "description": "What stands in front: a time or a day, short, such as 09:30 or Fri 11." },
+                        "title": { "type": "string" },
+                        "detail": { "type": "string", "description": "A smaller line under the title." },
+                        "figure": { "type": "string", "description": "What stands at the end, such as an amount with its currency." } } } } } } } } },
+        }));
     }
     if talk.writes {
         offered.push(json!({
@@ -1640,6 +1663,8 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 kept
             } else if talk.writes && name == "view_save" {
                 crate::views::save(&hub, person_id, &store, &args, "model")
+            } else if talk.card && name == "card_show" {
+                crate::chat::card(&args)
             } else if let (Some(tell), "tell") = (talk.tell, name.as_str()) {
                 let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if word("text").is_empty() {
@@ -1716,6 +1741,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         messages: vec![json!({ "role": "user", "content": question })],
         only: Some(&ASK_TOOLS),
         writes: false,
+        card: false,
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
@@ -1770,7 +1796,9 @@ pub async fn chat(
          What they said in a voice note reaches you as words their phone wrote down: answer it as something they said, and ask when a name or a number looks misheard. \
          Each time you use tools, first write one short line saying what you are doing, such as \"Looking at Friday in your calendar\": \
          the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
-         When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \
+         When the answer is a handful of things with times, days or figures, such as their open parcels, what is due or what was spent where, \
+         show them with `card_show` and say only a line beside it: the app draws the card under your message. \
+         When they ask to see something larger laid out, such as a summary with many figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
          The app already has a page for their day, under Today, with their calendar, what is due, what is to pay, parcels and unread mail: \
          point them to it when they ask for their day, and make a view of the day only when they want something that page does not show. \
@@ -1835,6 +1863,7 @@ pub async fn chat(
             .collect(),
         only: None,
         writes: true,
+        card: true,
         turns: CHAT_TURNS,
         effort: "medium",
         seen: Some(&seen),
@@ -1882,6 +1911,7 @@ pub async fn round(
         messages: vec![json!({ "role": "user", "content": found })],
         only: Some(&ROUND_TOOLS),
         writes: false,
+        card: false,
         turns: ROUND_TURNS,
         effort: "low",
         seen: None,

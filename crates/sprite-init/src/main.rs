@@ -110,8 +110,7 @@ fn main() -> ExitCode {
     let mut init = Init {
         // The image says which release it is, by a manifest beside `sprited`
         // or by the counter it was built with.
-        baseline_counter: baseline_counter(Path::new(&baseline), &release_keys)
-            .max(var("SPRITE_RELEASE_COUNTER", "0").parse().unwrap_or(0)),
+        baseline_counter: baseline_counter(Path::new(&baseline), &release_keys).max(var("SPRITE_RELEASE_COUNTER", "0").parse().unwrap_or(0)),
         baseline,
         updates: PathBuf::from(var("SPRITE_DATA", "/data")).join("updates"),
         release_keys,

@@ -154,23 +154,28 @@ async fn a_parcel_in_the_mail_is_followed_to_the_door() {
 /// its own way each time, and says which kept parcel a message is about
 /// when it is shown one.
 async fn shop_model() -> std::net::SocketAddr {
-    let app = Router::new().route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) })).route(
-        "/v1/messages",
-        post(|Json(asked): Json<Value>| async move {
-            let asked = asked.to_string();
-            let answer = if asked.contains("Delivered: your order") {
-                // The parcel kept from the first mail is shown, by its key.
-                assert!(asked.contains("Already kept, as `open` (1)") && asked.contains("The Mill Shop a coffee grinder"), "{asked}");
-                json!({ "fits": true, "shop": "Mill Shop", "item": "Silent grinder for coffee", "carrier": "other", "code": null, "expected": null,
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|Json(asked): Json<Value>| async move {
+                let asked = asked.to_string();
+                let answer = if asked.contains("Delivered: your order") {
+                    // The parcel kept from the first mail is shown, by its key.
+                    assert!(
+                        asked.contains("Already kept, as `open` (1)") && asked.contains("The Mill Shop a coffee grinder"),
+                        "{asked}"
+                    );
+                    json!({ "fits": true, "shop": "Mill Shop", "item": "Silent grinder for coffee", "carrier": "other", "code": null, "expected": null,
                         "delivered": "yes", "status": "Handed to a resident", "known": "The Mill Shop a coffee grinder" })
-            } else {
-                assert!(asked.contains("Already kept, as `open` (0)"), "{asked}");
-                json!({ "fits": true, "shop": "The Mill Shop", "item": "a coffee grinder", "carrier": "other", "code": null, "expected": null,
+                } else {
+                    assert!(asked.contains("Already kept, as `open` (0)"), "{asked}");
+                    json!({ "fits": true, "shop": "The Mill Shop", "item": "a coffee grinder", "carrier": "other", "code": null, "expected": null,
                         "delivered": "no", "status": "Out for delivery", "known": "" })
-            };
-            Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": answer.to_string() }] }))
-        }),
-    );
+                };
+                Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": answer.to_string() }] }))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -199,7 +204,14 @@ async fn a_late_delivered_mail_without_a_code_lands_on_the_parcel_it_is_about() 
         .await;
     assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
     let from_mail: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(FROM_MAIL).unwrap()).await;
-    let parcels = async || phone.get::<Vec<RecordKind>>("/v1/records").await.into_iter().find(|k| k.kind == "parcel").map_or(0, |k| k.count);
+    let parcels = async || {
+        phone
+            .get::<Vec<RecordKind>>("/v1/records")
+            .await
+            .into_iter()
+            .find(|k| k.kind == "parcel")
+            .map_or(0, |k| k.count)
+    };
     let runs = async |n: usize| {
         until(
             "the run to end",
@@ -226,7 +238,9 @@ async fn a_late_delivered_mail_without_a_code_lands_on_the_parcel_it_is_about() 
     assert!(both.recent.iter().all(|r| r.outcome == "done"), "{:?}", both.recent);
     assert_eq!(parcels().await, 1, "the delivered mail made a second parcel");
     assert!(
-        both.recent.iter().any(|r| r.steps.iter().any(|s| s.text.contains("Added to the parcel record"))),
+        both.recent
+            .iter()
+            .any(|r| r.steps.iter().any(|s| s.text.contains("Added to the parcel record"))),
         "{:?}",
         both.recent
     );

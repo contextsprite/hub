@@ -854,7 +854,10 @@ impl Workflow {
                 _ => {}
             }
         }
-        if !st.with.is_empty() && !self.capture.values().any(|c| c.extract.is_some()) && !st.on.iter().filter_map(|n| self.events.get(n)).any(|e| e.judge.is_some()) {
+        if !st.with.is_empty()
+            && !self.capture.values().any(|c| c.extract.is_some())
+            && !st.on.iter().filter_map(|n| self.events.get(n)).any(|e| e.judge.is_some())
+        {
             out.push("start with: only the model is shown these, so give a capture with `extract` or an event with `judge`".into());
         }
         // Capture.
