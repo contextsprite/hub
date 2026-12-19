@@ -99,3 +99,50 @@ jobs:
             -t "$image:latest" -t "$image:sha-${GITHUB_SHA::7}" \
             "$image:build-${GITHUB_SHA}-amd64" "$image:build-${GITHUB_SHA}-arm64"
           docker buildx imagetools inspect "$image:latest"
+
+  # The same two binaries as a signed release, which a running box finds by
+  # itself and its admin installs from the app. Skipped until the repository
+  # has the secret SPRITE_RELEASE_KEY; its public half goes in
+  # deploy/release.keys.
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    env:
+      SPRITE_RELEASE_KEY: ${{ secrets.SPRITE_RELEASE_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.SPRITE_RELEASE_KEY != ''
+      - uses: docker/login-action@v3
+        if: env.SPRITE_RELEASE_KEY != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Take sprited out of both images
+        if: env.SPRITE_RELEASE_KEY != ''
+        run: |
+          mkdir release
+          for pair in amd64:x86_64 arm64:aarch64; do
+            image="ghcr.io/contextsprite/sprite:build-${GITHUB_SHA}-${pair%%:*}"
+            docker pull --quiet --platform "linux/${pair%%:*}" "$image"
+            id=$(docker create --platform "linux/${pair%%:*}" "$image")
+            docker cp "$id:/usr/lib/sprite/sprited" "release/sprited-${pair##*:}"
+            docker rm "$id" > /dev/null
+          done
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.SPRITE_RELEASE_KEY != ''
+      - uses: Swatinem/rust-cache@v2
+        if: env.SPRITE_RELEASE_KEY != ''
+      - name: Sign and publish
+        if: env.SPRITE_RELEASE_KEY != ''
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sprited") | .version')-${GITHUB_RUN_NUMBER}"
+          cargo run --release --locked -p sprite-release -- sign release "$version" "$GITHUB_RUN_NUMBER"
+          cargo run --release --locked -p sprite-release -- verify release deploy/release.keys
+          gh release create "release-${GITHUB_RUN_NUMBER}" release/* --latest --target "$GITHUB_SHA" \
+            --title "Sprite $version" --notes "Built from ${GITHUB_SHA}. A box finds this by itself; its admin installs it from the app."
+

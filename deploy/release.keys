@@ -1,0 +1,4 @@
+# The release keys this image trusts: one base64 Ed25519 public key a line
+# (`sprite-release keygen` prints one). A box installs an update only when
+# it is signed by a key listed here. With no key listed, a box installs no
+# updates and whoever runs it pulls a new image instead.

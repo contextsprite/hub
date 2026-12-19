@@ -332,3 +332,43 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
     assert_eq!(update_state(&phone).await.unwrap().running, "0.1.1-test");
     sprite.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_box_looks_for_updates_itself_and_tells_its_admin_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let releases = Releases {
+        dir: dir.path().join("releases"),
+        secret: random_bytes(),
+    };
+    std::fs::create_dir_all(&releases.dir).unwrap();
+    let keys_file = dir.path().join("release.keys");
+    std::fs::write(&keys_file, format!("{}\n", release_public(&releases.secret).unwrap())).unwrap();
+    let env = [
+        ("SPRITE_UPDATE_URL", releases.serve().await),
+        ("SPRITE_RELEASE_KEYS", keys_file.to_str().unwrap().to_string()),
+        ("SPRITE_UPDATE_EVERY", "1".to_string()),
+    ];
+    let addr = free_addr();
+    let sprite = BoxProc::start_init(SPRITED, &data, addr, &env).await;
+    let phone = Phone::claim(addr, &sprite.claim_link(), "Samira").await;
+
+    // Nobody asks the box to look.
+    releases.publish("0.1.1-test", 1, Path::new(SPRITED), &releases.secret);
+    let told = || async {
+        let (code, body) = phone.send("GET", "/v1/notices", None).await;
+        assert_eq!(code, 200, "{body}");
+        body.as_array().unwrap().iter().filter(|n| n["title"] == "An update is ready").count()
+    };
+    let started = Instant::now();
+    while told().await == 0 {
+        assert!(started.elapsed() < Duration::from_secs(30), "the box never said an update is ready");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(update_state(&phone).await.unwrap().available.as_deref(), Some("0.1.1-test"));
+
+    // It keeps looking, and says it once.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(told().await, 1);
+    sprite.stop();
+}
