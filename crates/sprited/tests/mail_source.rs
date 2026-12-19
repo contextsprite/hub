@@ -373,6 +373,34 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     assert_eq!(server.mailbox.searched.lock().unwrap().len(), 2);
     assert_eq!(count("found_email").await, json!(1));
 
+    // Many matches come a page at a time, newest first, and each page says where the next starts.
+    for n in 1..=5 {
+        server.mailbox.archive(&message(&format!("Statement {n}"), "Your monthly statement."));
+    }
+    let subjects = |page: &Value| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["subject"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let first = agent.call("mail_search", json!({ "subject": "statement", "limit": 2 })).await;
+    assert_eq!(subjects(&first), ["Statement 5", "Statement 4"]);
+    assert_eq!(
+        (first["matches"].as_u64(), first["older_left"].as_u64(), first["next_skip"].as_u64()),
+        (Some(5), Some(3), Some(2)),
+        "{first}"
+    );
+    let second = agent.call("mail_search", json!({ "subject": "statement", "limit": 2, "skip": 2 })).await;
+    assert_eq!(subjects(&second), ["Statement 3", "Statement 2"]);
+    assert_eq!(second["next_skip"].as_u64(), Some(4));
+    let last = agent.call("mail_search", json!({ "subject": "statement", "limit": 2, "skip": 4 })).await;
+    assert_eq!(subjects(&last), ["Statement 1"]);
+    assert!(last["next_skip"].is_null() && last["older_left"].is_null(), "{last}");
+    // Every page's messages are kept, beside the one found before.
+    assert_eq!(count("found_email").await, json!(6));
+
     // Only the folder the account watches, when asked so; and something to look for is needed.
     let inbox = agent.call("mail_search", json!({ "subject": "first", "inbox_only": true })).await;
     assert_eq!((inbox["matches"].as_u64(), inbox["folder"].as_str()), (Some(1), Some("INBOX")), "{inbox}");
