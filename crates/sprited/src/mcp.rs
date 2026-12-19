@@ -1288,7 +1288,9 @@ const ASK_TOOLS: [&str; 4] = ["schema", "search", "get", "sources"];
 /// The most turns one question may take, and the most of one tool's
 /// answer that goes to the model, in characters.
 const ASK_TURNS: usize = 8;
-const CHAT_TURNS: usize = 16;
+const CHAT_TURNS: usize = 24;
+/// How often in one answer a reply that was cut off is taken up again.
+const CUT_MOST: usize = 2;
 const ASK_MOST: usize = 20_000;
 
 /// One use of a tool while the box's model worked on an answer.
@@ -1605,9 +1607,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     let sprite = SpriteMcp { hub: hub.clone() };
     let caller = Arc::new(caller);
     let mut steps = Vec::new();
+    let most = if talk.writes { 16000 } else { 4000 };
+    let mut cut = 0;
     for _ in 0..talk.turns {
         let body = json!({
-            "max_tokens": if talk.writes { 8000 } else { 4000 },
+            "max_tokens": most,
             "system": talk.system,
             "messages": messages,
             "tools": offered,
@@ -1618,6 +1622,23 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         match answer["stop_reason"].as_str() {
             Some("refusal") => return Err("the model declined to answer this".into()),
             Some("tool_use") => {}
+            // It ran out of room in the middle, usually of a tool call with
+            // many rows: nothing of that call was done. Told so, it goes on
+            // in smaller parts.
+            Some("max_tokens") if cut < CUT_MOST => {
+                cut += 1;
+                let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+                let text = text.join("\n\n").trim().to_string();
+                messages.push(json!({ "role": "assistant", "content": if text.is_empty() { "(cut off)".to_string() } else { text } }));
+                messages.push(
+                    json!({ "role": "user", "content": "[Your last reply was cut off: it was too long to finish, and no tool call in it was carried out. \
+                    Go on in smaller parts: for many rows, several calls of at most 40 rows each; for a long text, the point first and the rest on asking.]" }),
+                );
+                continue;
+            }
+            Some("max_tokens") if !blocks.iter().any(|b| b["type"] == "text") => {
+                return Err("the answer was too long for the model to finish; ask for it in parts".into());
+            }
             _ => {
                 let text: Vec<&str> = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
                 let text = text.join(if talk.writes { "\n\n" } else { " " }).trim().to_string();
@@ -1702,7 +1723,37 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         hub.bump();
     }
     hub.bump();
-    Err("that took too many steps to answer; ask something narrower".into())
+    // Out of steps: what it did stays done, so it says where it got to
+    // and the person can ask it to go on.
+    if let Some(results) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) {
+        results.push(
+            json!({ "type": "text", "text": "[You have used all the steps one answer may take. Use no more tools. \
+            Tell them in a few lines what you did and found so far and what is left to do, so they can ask you to go on.]" }),
+        );
+    }
+    let body = json!({
+        "max_tokens": 2000,
+        "system": talk.system,
+        "messages": messages,
+        "tools": offered,
+        "tool_choice": { "type": "none" },
+        "output_config": { "effort": talk.effort },
+    });
+    let answer = hub.model_turn(&store, body).await?;
+    let text: Vec<&str> = answer["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    let text = text.join("\n\n").trim().to_string();
+    hub.bump();
+    if text.is_empty() {
+        Err("that took too many steps to answer; ask something narrower".into())
+    } else {
+        Ok((text, steps))
+    }
 }
 
 /// Answer a question the person asks their box by voice: the model on

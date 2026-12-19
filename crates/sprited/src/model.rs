@@ -167,7 +167,8 @@ pub fn to_mistral(body: &Value) -> Value {
     let mut out = json!({ "model": body["model"], "max_tokens": body["max_tokens"], "messages": messages });
     if !tools.is_empty() {
         out["tools"] = json!(tools);
-        out["tool_choice"] = json!("auto");
+        // "Use no tools now" is said the same way to both makers.
+        out["tool_choice"] = json!(if body["tool_choice"]["type"] == "none" { "none" } else { "auto" });
     }
     out
 }

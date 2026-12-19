@@ -55,6 +55,24 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 asked.lock().unwrap().push(body.clone());
                 let messages = body["messages"].as_array().cloned().unwrap_or_default();
                 let last = messages.last().cloned().unwrap_or_default();
+                // What the person said last, also while tools go back and forth.
+                let now = messages.iter().rev().find(|m| m["role"] == "user" && m["content"].is_string() && !m["content"].as_str().unwrap().starts_with('['));
+                let now = now.and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                if now.contains("long job") {
+                    // It never stops using tools by itself; told it is out of steps, it says where it got to.
+                    if body.to_string().contains("used all the steps") {
+                        assert_eq!(body["tool_choice"]["type"], "none");
+                        return (StatusCode::OK, Json(says("I got halfway. Ask me to go on.")));
+                    }
+                    return (StatusCode::OK, Json(uses("sources", json!({}))));
+                }
+                if now.contains("big table") {
+                    // Its first try runs out of room; told so, it does it in parts.
+                    if last["content"].as_str().is_some_and(|c| c.contains("was cut off")) {
+                        return (StatusCode::OK, Json(says("Kept, in parts.")));
+                    }
+                    return (StatusCode::OK, Json(json!({ "stop_reason": "max_tokens", "content": [] })));
+                }
                 // A tool's answer came back: say what it led to.
                 if let Some(back) = last["content"][0]["content"].as_str() {
                     let said = if back.starts_with("Named.") {
@@ -309,6 +327,15 @@ async fn a_person_talks_with_their_box() {
     let none = say(&phone, "Where are my parcels, empty").await;
     assert_eq!((none.text.as_str(), none.cards.len()), ("That card did not work.", 0));
 
+    // ---- an answer that runs out of steps or of room still ends in words ----
+    let far = say(&phone, "Do the long job").await;
+    assert_eq!(
+        (far.text.as_str(), far.state.as_str(), far.steps.len()),
+        ("I got halfway. Ask me to go on.", "", 24)
+    );
+    let parts = say(&phone, "Keep the big table").await;
+    assert_eq!((parts.text.as_str(), parts.state.as_str()), ("Kept, in parts.", ""));
+
     // ---- the day page is the box's own: always there, not in the list, drawn from what it holds ----
     let day: ViewPage = phone.get("/v1/views/day").await;
     assert_eq!((day.info.id.as_str(), day.info.title.as_str(), day.info.by.as_str()), ("day", "Today", "box"));
@@ -417,7 +444,7 @@ async fn a_person_talks_with_their_box() {
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
-    assert_eq!(before.messages.len(), 26);
+    assert_eq!(before.messages.len(), 30);
     let older: Chat = phone.get(&format!("/v1/chat?before={}&limit=2", before.messages[2].seq)).await;
     assert_eq!(older.messages, before.messages[..2]);
     assert_eq!(phone.send("DELETE", "/v1/chat", None).await.0, 200);
