@@ -9,7 +9,7 @@ use serde_json::Value;
 use sprite_proto::{ChatMessage, ChatWait};
 
 use crate::hub::Hub;
-use crate::mcp::Step;
+use crate::mcp::{Said, Step};
 use crate::store::Store;
 
 /// The most of one message, in characters, and how much of the
@@ -42,11 +42,13 @@ pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, te
         return Err("that is too long for one message".into());
     }
     if !crate::model::has(store) {
-        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+        return Err("this box has no model key yet. Add one under Box, Model.".into());
     }
     let mut out = vec![store.chat_say(thread, text, &handed).map_err(|e| e.to_string())?];
     if !thread.is_empty() {
-        let _ = store.thread_title(thread, if text.is_empty() { &handed[0].name } else { text });
+        // A thread is named for what opened it: the words, a voice note's words, or a file's name.
+        let first = handed.first().map(|f| if f.heard.is_empty() { f.name.as_str() } else { f.heard.as_str() });
+        let _ = store.thread_title(thread, if text.is_empty() { first.unwrap_or("") } else { text });
     }
     if let Some(place) = store.chat_begin(thread).map_err(|e| e.to_string())? {
         out.push(place.clone());
@@ -60,26 +62,48 @@ pub fn say(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, thread: &str, te
 async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: ChatMessage) {
     loop {
         let began = crate::now();
-        let said: Vec<(bool, String)> = store
+        let recalled: Vec<ChatMessage> = store
             .chat(&place.thread, place.seq, RECALLED)
             .unwrap_or_default()
             .into_iter()
             .filter(|m| m.state.is_empty())
+            .collect();
+        // The model is shown the latest few photos; the ones before are only named.
+        let shown: std::collections::HashSet<String> = recalled
+            .iter()
+            .rev()
+            .flat_map(|m| m.files.iter().rev())
+            .filter(|f| f.kind == crate::files::PHOTO && f.size <= crate::files::MOST_SHOWN)
+            .take(crate::files::SHOWN)
+            .map(|f| f.id.clone())
+            .collect();
+        let said: Vec<Said> = recalled
+            .iter()
             .map(|m| {
                 // A file is named to the model with what the box made of it; its text is read on asking.
-                let told = crate::files::told(&m.files);
+                let told = crate::files::told(&m.files, &shown);
                 let words = [m.text.as_str(), told.as_str()]
                     .into_iter()
                     .filter(|w| !w.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                (m.from == "you", words)
+                let photos = m
+                    .files
+                    .iter()
+                    .filter(|f| shown.contains(&f.id))
+                    .filter_map(|f| crate::files::shown(&store, &f.id))
+                    .collect();
+                Said {
+                    person: m.from == "you",
+                    words,
+                    photos,
+                }
             })
             .collect();
         let seen = {
             let (hub, store, seq) = (hub.clone(), store.clone(), place.seq);
-            move |steps: &[Step]| {
-                let _ = store.chat_steps(seq, &names(steps));
+            move |steps: &[Step], doing: &str| {
+                let _ = store.chat_steps(seq, &names(steps), doing);
                 hub.bump();
             }
         };

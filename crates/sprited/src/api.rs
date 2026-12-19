@@ -86,8 +86,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
         .route(
             "/v1/files",
-            post(file_add).layer(axum::extract::DefaultBodyLimit::max(crate::files::MOST * 4 / 3 + 4096)),
+            // Room for the file as text, and for what was heard in a voice note.
+            post(file_add).layer(axum::extract::DefaultBodyLimit::max(crate::files::MOST * 4 / 3 + 65_536)),
         )
+        .route("/v1/files/{id}", get(file_get))
         .route("/v1/threads", get(threads).post(thread_new))
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
@@ -769,12 +771,23 @@ async fn file_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let name: String = up.name.rsplit(['/', '\\']).next().unwrap_or("").trim().chars().take(120).collect();
     let name = if name.is_empty() { "file".to_string() } else { name };
     let kept = tokio::task::spawn_blocking(move || {
-        let read = crate::files::read(&name, &bytes);
+        let read = crate::files::read(&name, &bytes, &up.heard);
         store.file_add(&name, &read.kind, &bytes, &read.text, &read.about)
     })
     .await
     .map_err(|e| ApiErr::bad(e.to_string()))??;
     Ok(Json(kept))
+}
+
+/// A file as it was handed over: the app shows a photo and plays a
+/// voice note from it, on any of the person's phones.
+async fn file_get(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<FileDown> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let Some((name, kind, body)) = store.file_body(&id)? else {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "there is no such file"));
+    };
+    Ok(Json(FileDown { name, kind, data: b64(&body) }))
 }
 
 /// Forget a conversation; a thread goes with its words.
@@ -826,7 +839,7 @@ async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     if !crate::model::has(&store) {
-        return Err(ApiErr::bad("this box has no model key yet. Add one under Settings, Model."));
+        return Err(ApiErr::bad("this box has no model key yet. Add one under Box, Model."));
     }
     let made = crate::rounds::run(hub.clone(), device.person_id.clone(), store, "asked")
         .await

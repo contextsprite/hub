@@ -1151,6 +1151,7 @@ impl Store {
             text: r.get(3)?,
             state: r.get(4)?,
             steps: serde_json::from_value(extra["steps"].clone()).unwrap_or_default(),
+            doing: extra["doing"].as_str().unwrap_or("").to_string(),
             waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
             thread: r.get(6)?,
             files: serde_json::from_value(extra["files"].clone()).unwrap_or_default(),
@@ -1179,9 +1180,9 @@ impl Store {
 
     // ---- files handed over in a conversation ----
 
-    /// Keep a file: its bytes, the text the box read out of it, and what
-    /// the box made of it. Files that were sent but never said anything
-    /// with go after a day.
+    /// Keep a file: its bytes, the text the box read out of it (for a
+    /// voice note, what the phone heard in it), and what the box made of
+    /// it. Files that were sent but never said anything with go after a day.
     pub fn file_add(&self, name: &str, kind: &str, body: &[u8], text: &str, about: &str) -> Result<sprite_proto::ChatFile> {
         let id = sprite_proto::new_id("file");
         let now = crate::now() as i64;
@@ -1197,21 +1198,27 @@ impl Store {
             kind: kind.into(),
             size: body.len() as u64,
             about: about.into(),
+            heard: if kind == crate::files::VOICE { text.into() } else { String::new() },
         })
     }
 
     pub fn file(&self, id: &str) -> Result<Option<sprite_proto::ChatFile>> {
         Ok(self
             .db()
-            .query_row("SELECT id, name, kind, size, about FROM files WHERE id = ?1", [id], |r| {
-                Ok(sprite_proto::ChatFile {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    kind: r.get(2)?,
-                    size: r.get::<_, i64>(3)? as u64,
-                    about: r.get(4)?,
-                })
-            })
+            .query_row(
+                "SELECT id, name, kind, size, about, CASE WHEN kind = ?2 THEN text ELSE '' END FROM files WHERE id = ?1",
+                [id, crate::files::VOICE],
+                |r| {
+                    Ok(sprite_proto::ChatFile {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as u64,
+                        about: r.get(4)?,
+                        heard: r.get(5)?,
+                    })
+                },
+            )
             .optional()?)
     }
 
@@ -1220,11 +1227,13 @@ impl Store {
         Ok(self.db().query_row("SELECT text FROM files WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
 
-    /// A file's name and bytes, as they were handed over.
-    pub fn file_body(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+    /// A file's name, what it is and its bytes, as they were handed over.
+    pub fn file_body(&self, id: &str) -> Result<Option<(String, String, Vec<u8>)>> {
         Ok(self
             .db()
-            .query_row("SELECT name, body FROM files WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT name, kind, body FROM files WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?)
     }
 
@@ -1274,9 +1283,10 @@ impl Store {
         Ok(())
     }
 
-    /// Which tools the answer being worked on has used so far.
-    pub fn chat_steps(&self, seq: u64, steps: &[String]) -> Result<()> {
-        let extra = serde_json::json!({ "steps": steps, "waits": [] }).to_string();
+    /// Which tools the answer being worked on has used so far, and what
+    /// the model says it is doing now.
+    pub fn chat_steps(&self, seq: u64, steps: &[String], doing: &str) -> Result<()> {
+        let extra = serde_json::json!({ "steps": steps, "waits": [], "doing": doing }).to_string();
         self.db().execute(
             "UPDATE chat SET extra = ?2 WHERE seq = ?1 AND state = 'thinking'",
             rusqlite::params![seq as i64, extra],

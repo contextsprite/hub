@@ -935,7 +935,7 @@ impl SpriteMcp {
             out["needs_a_model"] = json!({ "for": info.needs_model, "note": if crate::model::has(&caller.store) {
                 "The person's box has a model key, so this can run. Each use is paid for by them and sends what it reads to the model: prefer conditions and patterns where they will do."
             } else {
-                "The person cannot switch this on until they give their box a model key, under Settings, Model, in the Sprite app. Tell them so. Prefer conditions and patterns where they will do."
+                "The person cannot switch this on until they give their box a model key, under Box, Model, in the Sprite app. Tell them so. Prefer conditions and patterns where they will do."
             } });
         }
         out["note"] = json!("Not running yet. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.");
@@ -1383,8 +1383,9 @@ struct Talk<'a> {
     writes: bool,
     turns: usize,
     effort: &'a str,
-    /// Told after each tool it used, with all of them so far.
-    seen: Option<&'a (dyn Fn(&[Step]) + Send + Sync)>,
+    /// Told before the tools of a turn are used and after each of them:
+    /// all it used so far, and what the model says it is doing now.
+    seen: Option<&'a (dyn Fn(&[Step], &str) + Send + Sync)>,
     /// When the box works by itself: how it tells the person something,
     /// given a title and the words. Offered as the tool `tell`.
     tell: Option<&'a (dyn Fn(&str, &str) -> Result<String, String> + Send + Sync)>,
@@ -1396,12 +1397,28 @@ fn local_now(store: &Store) -> String {
     iso((crate::now() as i64 + offset * 60).max(0) as u64).trim_end_matches('Z').to_string()
 }
 
+/// What the model says it is doing, from the words it wrote beside the
+/// tools it asks for: their first line, kept short. Empty when it wrote none.
+fn doing(blocks: &[Value]) -> String {
+    let line = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .flat_map(str::lines)
+        .map(|l| l.trim().trim_matches(['*', '_', '`', '#']).trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let short: String = line.chars().take(80).collect();
+    let short = short.trim_end_matches(['.', ':', '…']).trim_end().to_string();
+    if line.chars().count() > 80 { format!("{short}…") } else { short }
+}
+
 /// The box's model works on an answer for its person: it uses the tools
 /// an assistant has until it has something to say. Everything that goes
 /// to the model is kept in the access log.
 async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>) -> Result<(String, Vec<Step>), String> {
     if !crate::model::has(&store) {
-        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+        return Err("this box has no model key yet. Add one under Box, Model.".into());
     }
     let model = hub.model_name(&store);
     let caller = Caller {
@@ -1570,6 +1587,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 };
             }
         }
+        // What it wrote beside the tools it asks for says what it is about to do.
+        let doing = doing(&blocks);
+        if let Some(seen) = talk.seen {
+            seen(&steps, &doing);
+        }
         let mut results = Vec::new();
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
             let name = block["name"].as_str().unwrap_or("").to_string();
@@ -1627,7 +1649,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             results.push(json!({ "type": "tool_result", "tool_use_id": block["id"], "content": sent, "is_error": !ok }));
             steps.push(Step { tool: name, ok, gave: sent });
             if let Some(seen) = talk.seen {
-                seen(&steps);
+                seen(&steps, &doing);
             }
         }
         messages.push(json!({ "role": "assistant", "content": blocks }));
@@ -1649,7 +1671,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         return Err("ask something".into());
     }
     if !crate::model::has(&store) {
-        return Err("this box has no model key yet. Add one under Settings, Model.".into());
+        return Err("this box has no model key yet. Add one under Box, Model.".into());
     }
     let system = format!(
         "You answer a question from the person this Sprite box belongs to, out of their own data on it. \
@@ -1683,17 +1705,26 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
     talk(hub, person_id, store, asked).await.map(|(text, _)| text)
 }
 
+/// Something said in a conversation, as the model is given it.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    /// Whether the person said it; otherwise the box did.
+    pub person: bool,
+    pub words: String,
+    /// The photos shown with it, each as the model's service takes one.
+    pub photos: Vec<Value>,
+}
+
 /// Answer the person in their conversation with the box. `said` is the
-/// conversation so far, oldest first, as (whether the person said it,
-/// the words); it ends with what the person said last. Here the model
-/// has every tool an assistant has and may write for the person; what
-/// leaves the box still waits for their yes.
+/// conversation so far, oldest first; it ends with what the person said
+/// last. Here the model has every tool an assistant has and may write
+/// for the person; what leaves the box still waits for their yes.
 pub async fn chat(
     hub: Arc<Hub>,
     person_id: &str,
     store: Arc<Store>,
-    said: &[(bool, String)],
-    seen: impl Fn(&[Step]) + Send + Sync,
+    said: &[Said],
+    seen: impl Fn(&[Step], &str) + Send + Sync,
 ) -> Result<(String, Vec<Step>), String> {
     let system = format!(
         "You are Sprite, the assistant that lives on this person's own box, talking with them in the Sprite app. \
@@ -1712,6 +1743,11 @@ pub async fn chat(
          to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
          When they hand you a file, the box has read it and says with their message what it made of it: read its text with `file_read` when you need what it says; \
          when it reads as a statement and they want it kept or counted, keep its lines with `statement_keep` and say how many there were and over which days. \
+         A photo they send is shown to you with their message: read what is on it, a receipt, a letter, a label, and do with it what they ask; \
+         only the latest few photos of a conversation are shown, so say so when they ask about one you no longer see. \
+         What they said in a voice note reaches you as words their phone wrote down: answer it as something they said, and ask when a name or a number looks misheard. \
+         Each time you use tools, first write one short line saying what you are doing, such as \"Looking at Friday in your calendar\": \
+         the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
          When they ask to see something laid out, such as their day, a summary with figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
          A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
@@ -1721,12 +1757,7 @@ pub async fn chat(
          Their local time now is {} (written as if UTC).{}",
         local_now(&store),
         // A thread the box opened starts with what it told them.
-        match said
-            .iter()
-            .take_while(|(person, _)| !person)
-            .map(|(_, words)| words.as_str())
-            .collect::<Vec<_>>()
-        {
+        match said.iter().take_while(|s| !s.person).map(|s| s.words.as_str()).collect::<Vec<_>>() {
             told if told.is_empty() => String::new(),
             told => format!(
                 " This conversation began with you telling them, unasked, after looking at what had come in:\n\n{}",
@@ -1735,22 +1766,24 @@ pub async fn chat(
         }
     );
     // The model's service wants the turns to alternate and to start with the person.
-    let mut messages: Vec<(bool, String)> = Vec::new();
-    for (person, words) in said.iter().skip_while(|(person, _)| !person) {
+    let mut messages: Vec<Said> = Vec::new();
+    for one in said.iter().skip_while(|s| !s.person) {
         match messages.last_mut() {
-            Some((last, text)) if last == person => {
-                text.push_str("\n\n");
-                text.push_str(words);
+            Some(last) if last.person == one.person => {
+                last.words.push_str("\n\n");
+                last.words.push_str(&one.words);
+                last.photos.extend(one.photos.iter().cloned());
             }
-            _ => messages.push((*person, words.clone())),
+            _ => messages.push(one.clone()),
         }
     }
-    let Some((true, last)) = messages.last() else {
+    let Some(last) = messages.last().filter(|s| s.person).map(|s| s.words.clone()) else {
         return Err("say something".into());
     };
+    // The log keeps the words; a photo is named in them, with its id.
     let whole: Vec<String> = messages
         .iter()
-        .map(|(person, words)| format!("{}: {words}", if *person { "They" } else { "You" }))
+        .map(|s| format!("{}: {}", if s.person { "They" } else { "You" }, s.words))
         .collect();
     let _ = store.log_access(
         "model",
@@ -1765,7 +1798,16 @@ pub async fn chat(
         system,
         messages: messages
             .iter()
-            .map(|(person, words)| json!({ "role": if *person { "user" } else { "assistant" }, "content": words }))
+            .map(|s| {
+                let role = if s.person { "user" } else { "assistant" };
+                if s.photos.is_empty() || !s.person {
+                    return json!({ "role": role, "content": s.words });
+                }
+                // The photos first, then what was said with them.
+                let mut content = s.photos.clone();
+                content.push(json!({ "type": "text", "text": s.words }));
+                json!({ "role": role, "content": content })
+            })
             .collect(),
         only: None,
         writes: true,
