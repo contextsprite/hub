@@ -138,7 +138,19 @@ pub struct Start {
     /// Checked on the captured variables; a run that fails it never starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<Cond>,
+    /// How long ago an item may be dated and still start a run, such as
+    /// `3d`; an hour unless said. For a workflow that only keeps what it
+    /// reads: one that tells the person would tell them old news.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<String>,
+    /// Connections of items shown to the model beside the item that
+    /// starts the run, so it can say which of them the item is about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
 }
+
+/// The longest `start.fresh` may be.
+pub const MOST_FRESH_SECS: u64 = 7 * 86_400;
 
 /// Where a variable comes from. One of: `field` of the starting item,
 /// `pattern` found in a field, `from` another variable plus `add`, or
@@ -825,6 +837,26 @@ impl Workflow {
         if let Some(c) = &st.require {
             c.problems(None, "start require", &mut out);
         }
+        if let Some(fresh) = &st.fresh {
+            match crate::time::seconds(fresh) {
+                Ok(secs) if (1..=MOST_FRESH_SECS).contains(&secs) => {}
+                Ok(_) => out.push("start fresh: at most 7d".into()),
+                Err(e) => out.push(format!("start fresh: {e}")),
+            }
+            if st.on.is_empty() {
+                out.push("start fresh: only for a workflow that starts on an item".into());
+            }
+        }
+        for name in &st.with {
+            match self.connections.get(name) {
+                None => out.push(format!("start with: there is no connection \"{name}\"")),
+                Some(c) if c.items.is_none() => out.push(format!("start with: {name} must be a connection of items, not a tool")),
+                _ => {}
+            }
+        }
+        if !st.with.is_empty() && !self.capture.values().any(|c| c.extract.is_some()) && !st.on.iter().filter_map(|n| self.events.get(n)).any(|e| e.judge.is_some()) {
+            out.push("start with: only the model is shown these, so give a capture with `extract` or an event with `judge`".into());
+        }
         // Capture.
         for (name, c) in &self.capture {
             let at = format!("capture {name}");
@@ -1085,8 +1117,9 @@ impl Workflow {
             if !word(kind) || kind == "note" || catalog.fields(kind).is_some() {
                 out.push(format!("{at}: \"{kind}\" cannot be a kind of record: give a word no source on this box uses"));
             }
-            if a.key.as_deref().is_none_or(str::is_empty) || a.title.as_deref().is_none_or(str::is_empty) {
-                out.push(format!("{at}: a record needs a key, which makes it this record and not another, and a title"));
+            // Without a title it adds to the record of that key, which keeps the title it has.
+            if a.key.as_deref().is_none_or(str::is_empty) {
+                out.push(format!("{at}: a record needs a key, which makes it this record and not another"));
             }
         } else if a.key.is_some() || a.title.is_some() || a.fields.is_some() || a.at.is_some() {
             out.push(format!("{at}: key, title, fields and at go with record"));

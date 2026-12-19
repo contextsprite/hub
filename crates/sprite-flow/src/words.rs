@@ -103,7 +103,10 @@ pub fn action_words(a: &Action) -> String {
             .map(|f| f.keys().map(|k| var_words(k)).collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
         let with = if fields.is_empty() { String::new() } else { format!(", with {fields}") };
-        return format!("keep a {} record “{}”{with}", var_words(kind), text_words(a.title.as_deref().unwrap_or("")));
+        return match a.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => format!("keep a {} record “{}”{with}", var_words(kind), text_words(title)),
+            None => format!("add to the {} record known by {}{with}", var_words(kind), text_words(a.key.as_deref().unwrap_or(""))),
+        };
     }
     if let (Some(tool), Some(save)) = (&a.call, &a.save) {
         return format!("{}, kept as {}", call_words(tool, a), var_words(save));
@@ -173,6 +176,13 @@ pub fn start_words(w: &Workflow) -> String {
     let mut out = format!("when {} comes in — {mode}", events.join(", or "));
     if let Some(c) = &st.require {
         out += &format!(", only if {}", c.words());
+    }
+    if let Some(fresh) = &st.fresh {
+        out += &format!(", also for one up to {} old", span_words(fresh));
+    }
+    if !st.with.is_empty() {
+        let names: Vec<String> = st.with.iter().map(|n| n.replace('_', " ")).collect();
+        out += &format!(" (the model is shown {} beside it)", names.join(" and "));
     }
     out
 }

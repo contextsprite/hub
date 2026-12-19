@@ -149,3 +149,85 @@ async fn a_parcel_in_the_mail_is_followed_to_the_door() {
     let left: Vec<Notice> = phone.get("/v1/notices").await;
     assert!(left.iter().all(|n| n.seq != told.seq) && left.len() == notices.len() - 1, "{left:?}");
 }
+
+/// A model for a shop that gives no tracking code: it names the parcel
+/// its own way each time, and says which kept parcel a message is about
+/// when it is shown one.
+async fn shop_model() -> std::net::SocketAddr {
+    let app = Router::new().route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) })).route(
+        "/v1/messages",
+        post(|Json(asked): Json<Value>| async move {
+            let asked = asked.to_string();
+            let answer = if asked.contains("Delivered: your order") {
+                // The parcel kept from the first mail is shown, by its key.
+                assert!(asked.contains("Already kept, as `open` (1)") && asked.contains("The Mill Shop a coffee grinder"), "{asked}");
+                json!({ "fits": true, "shop": "Mill Shop", "item": "Silent grinder for coffee", "carrier": "other", "code": null, "expected": null,
+                        "delivered": "yes", "status": "Handed to a resident", "known": "The Mill Shop a coffee grinder" })
+            } else {
+                assert!(asked.contains("Already kept, as `open` (0)"), "{asked}");
+                json!({ "fits": true, "shop": "The Mill Shop", "item": "a coffee grinder", "carrier": "other", "code": null, "expected": null,
+                        "delivered": "no", "status": "Out for delivery", "known": "" })
+            };
+            Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": answer.to_string() }] }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_delivered_mail_without_a_code_lands_on_the_parcel_it_is_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = shop_model().await;
+    let server = MailServer::start(USER, PASSWORD, &[]).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"), addr)),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+        ("SPRITE_TEST_FAST_POLLS", "1".to_string()),
+        ("SPRITE_MODEL_URL", format!("http://{addr}")),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
+    let _: SourceInfo = phone
+        .post(
+            "/v1/sources",
+            json!({ "connector": "mail", "settings": { "user": USER, "password": PASSWORD, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" } }),
+        )
+        .await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    let from_mail: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(FROM_MAIL).unwrap()).await;
+    let parcels = async || phone.get::<Vec<RecordKind>>("/v1/records").await.into_iter().find(|k| k.kind == "parcel").map_or(0, |k| k.count);
+    let runs = async |n: usize| {
+        until(
+            "the run to end",
+            async || phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", from_mail.id)).await,
+            |w| w.recent.len() >= n && w.recent.iter().all(|r| !r.outcome.is_empty()),
+        )
+        .await
+    };
+
+    server.mailbox.deliver(&format!(
+        "From: The Mill Shop <shop@example.org>\r\nTo: Noor <{USER}>\r\nSubject: Out for delivery: your order\r\nDate: {}\r\nMessage-ID: <out@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour coffee grinder is out for delivery today.\r\n",
+        chrono::Utc::now().to_rfc2822()
+    ));
+    let first = runs(1).await;
+    assert_eq!((first.recent[0].outcome.as_str(), parcels().await), ("done", 1), "{:?}", first.recent);
+
+    // The mail that says it came is two hours old when the box sees it,
+    // and words the parcel differently: it still lands on the one kept.
+    server.mailbox.deliver(&format!(
+        "From: The Mill Shop <shop@example.org>\r\nTo: Noor <{USER}>\r\nSubject: Delivered: your order\r\nDate: {}\r\nMessage-ID: <came@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour parcel has been delivered. It was handed to a resident.\r\n",
+        (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc2822()
+    ));
+    let both = runs(2).await;
+    assert!(both.recent.iter().all(|r| r.outcome == "done"), "{:?}", both.recent);
+    assert_eq!(parcels().await, 1, "the delivered mail made a second parcel");
+    assert!(
+        both.recent.iter().any(|r| r.steps.iter().any(|s| s.text.contains("Added to the parcel record"))),
+        "{:?}",
+        both.recent
+    );
+}

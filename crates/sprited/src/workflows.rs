@@ -771,6 +771,7 @@ impl<'a> Engine<'a> {
                     let new = self.store.record_put(kind, key.trim(), at, title.trim(), &fields, only_add)?;
                     self.changed = true;
                     let kind = kind.replace('_', " ");
+                    let title = if title.is_empty() { key.trim() } else { title.trim() };
                     return Ok(if new {
                         format!("Kept a {kind} record: {title}")
                     } else {
@@ -1406,6 +1407,28 @@ impl<'a> Engine<'a> {
                     question += &format!("- {name}: {}\n", c.extract.as_deref().unwrap_or(""));
                 }
             }
+            // What is already kept, for the model to say which of it the item is about.
+            for name in &w.start.with {
+                let Some(c) = w.connections.get(name).filter(|c| c.items.is_some()) else { continue };
+                let found = self.read_items(&mut run, name, c).unwrap_or(0);
+                question += &format!("\nAlready kept, as `{name}` ({found}):\n");
+                for n in 0..found {
+                    let start = format!("{name}.{n}.");
+                    let one: serde_json::Map<String, Value> = run
+                        .vars
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.strip_prefix(&start)?.to_string(), v.clone())))
+                        // The model needs what tells them apart, not the whole of each.
+                        .filter(|(k, v)| !matches!(k.as_str(), "id" | "kind" | "text" | "mail" | "time" | "day" | "day_short") && !v.is_null())
+                        .collect();
+                    question += &format!("- {}\n", Value::Object(one));
+                }
+                if found == 0 {
+                    question += "(none)\n";
+                }
+            }
+            // They were for the model: the run's variables are what it reads out.
+            run.vars.clear();
             let then = Then::Start { judged: judge.is_some() };
             self.ask_model(
                 &mut run,
@@ -1474,10 +1497,12 @@ impl<'a> Engine<'a> {
                         self.save(&run, &data)?;
                     }
                 }
-                if at > 0 && at + FRESH_SECS < self.now {
-                    continue;
-                }
                 for (info, w) in &on {
+                    // An old item starts nothing, unless the workflow takes older ones.
+                    let fresh = w.start.fresh.as_deref().and_then(|f| seconds(f).ok()).map_or(FRESH_SECS, |s| s.min(sprite_flow::def::MOST_FRESH_SECS));
+                    if at > 0 && at + fresh < self.now {
+                        continue;
+                    }
                     let mut starts = w
                         .start
                         .on
