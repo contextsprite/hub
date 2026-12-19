@@ -40,6 +40,8 @@ fn backend(server: &MailServer, more: &[(&str, &str)]) -> Arc<MemoryBackend> {
         ("user", USER),
         ("password", PASSWORD),
         ("name", "Noor"),
+        // These are about the folder it watches; the list of the year's mail is tried in the hub's own tests.
+        ("list_days", "0"),
     ];
     for (k, v) in base.iter().chain(more) {
         backend.secrets.insert(k.to_string(), v.to_string());

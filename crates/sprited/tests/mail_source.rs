@@ -85,7 +85,8 @@ async fn mail_is_connected_found_sent_with_approval_and_removed() {
     assert!(agent.refused("search", json!({ "types": ["email"] })).await.contains("no `email` here"));
 
     // ---- the person connects their mail ----
-    let settings = json!({ "user": USER, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" });
+    // No list of the year's mail here: this account keeps only what it brings in whole.
+    let settings = json!({ "user": USER, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor", "list_days": "0" });
     let (code, body) = phone
         .send("POST", "/v1/sources", Some(json!({ "connector": "mail", "settings": settings })))
         .await;
@@ -321,7 +322,7 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
     let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
-    let grants = ["email", "found_email", "plugin:mail"]
+    let grants = ["email", "found_email", "mail_index", "plugin:mail"]
         .iter()
         .map(|kind| Grant {
             kind: kind.to_string(),
@@ -345,6 +346,42 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     let count = async |table: &str| agent.call("query", json!({ "sql": format!("SELECT count(*) FROM {table}") })).await["rows"][0][0].clone();
     assert_eq!(count("email").await, json!(1));
 
+    // A list of all mail of the past year, archived or not: who, what, when and the first lines, not the whole.
+    until("the list of mail", async || count("mail_index").await, |n| *n == json!(3)).await;
+    let listed = agent
+        .call(
+            "query",
+            json!({ "sql": "SELECT title, start, folder, message_id FROM mail_index ORDER BY title" }),
+        )
+        .await["rows"]
+        .clone();
+    assert_eq!(
+        listed,
+        json!([
+            [
+                "Dentist invoice",
+                "Your invoice for the treatment in March.",
+                "[Mail]/All Mail",
+                "dentist-invoice@example.org"
+            ],
+            ["First", "Hello there.", "[Mail]/All Mail", "first@example.org"],
+            ["Newsletter", "Nothing of note.", "[Mail]/All Mail", "newsletter@example.org"],
+        ])
+    );
+    assert_eq!(count("email").await, json!(1));
+    // The whole of one the list names is brought in by its id.
+    let whole = agent.call("mail_search", json!({ "message_id": "newsletter@example.org" })).await;
+    assert_eq!(
+        (whole["matches"].as_u64(), whole["messages"][0]["subject"].as_str()),
+        (Some(1), Some("Newsletter")),
+        "{whole}"
+    );
+    assert_eq!(
+        server.mailbox.searched.lock().unwrap().last().unwrap(),
+        "HEADER MESSAGE-ID \"<newsletter@example.org>\""
+    );
+    server.mailbox.searched.lock().unwrap().clear();
+
     // Asked of the server, in all mail, between days: found, and kept apart from the inbox's.
     let found = agent.call("mail_search", json!({ "text": "invoice", "since": "2026-01-01" })).await;
     assert_eq!(
@@ -356,8 +393,11 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     assert!(found["messages"][0]["start"].as_str().unwrap().contains("treatment in March"), "{found}");
     assert!(found["remembered"].is_null());
     assert_eq!(server.mailbox.searched.lock().unwrap().clone(), ["TEXT \"invoice\" SINCE 1-Jan-2026"]);
-    let kept = agent.call("query", json!({ "sql": "SELECT title, folder FROM found_email" })).await["rows"].clone();
-    assert_eq!(kept, json!([["Dentist invoice", "[Mail]/All Mail"]]));
+    let kept = agent
+        .call("query", json!({ "sql": "SELECT title, folder FROM found_email ORDER BY title DESC" }))
+        .await["rows"]
+        .clone();
+    assert_eq!(kept, json!([["Newsletter", "[Mail]/All Mail"], ["Dentist invoice", "[Mail]/All Mail"]]));
     assert_eq!(count("email").await, json!(1));
 
     // The same search again is answered from memory; asked to, it goes to the server again.
@@ -371,7 +411,7 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
         .call("mail_search", json!({ "text": "invoice", "since": "2026-01-01", "again": true }))
         .await;
     assert_eq!(server.mailbox.searched.lock().unwrap().len(), 2);
-    assert_eq!(count("found_email").await, json!(1));
+    assert_eq!(count("found_email").await, json!(2));
 
     // Many matches come a page at a time, newest first, and each page says where the next starts.
     for n in 1..=5 {
@@ -399,7 +439,7 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     assert_eq!(subjects(&last), ["Statement 1"]);
     assert!(last["next_skip"].is_null() && last["older_left"].is_null(), "{last}");
     // Every page's messages are kept, beside the one found before.
-    assert_eq!(count("found_email").await, json!(6));
+    assert_eq!(count("found_email").await, json!(7));
 
     // Only the folder the account watches, when asked so; and something to look for is needed.
     let inbox = agent.call("mail_search", json!({ "subject": "first", "inbox_only": true })).await;

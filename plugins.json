@@ -56,11 +56,11 @@
   {
     "id": "mail",
     "name": "Mail",
-    "about": "Brings in mail over IMAP and sends over SMTP, with an app password. It can also look on the mail server for older or archived mail.",
+    "about": "Brings in mail over IMAP and sends over SMTP, with an app password. It keeps a list of the past year's mail and can look on the mail server for the whole of any message.",
     "repo": "contextsprite/plugin-mail",
-    "tag": "v0.2.1",
-    "wasm_sha256": "7c1ce526cb5e655d952a65e8dc294df9e5d1f78f73a260a9f929031de0a0cb63",
-    "json_sha256": "b43c5dc5e19530ec550f1397c2c824d9ae16c424ccc483c65dae846a0b2b2156"
+    "tag": "v0.3.0",
+    "wasm_sha256": "3a74963646d10d34058d36e0e8701fe5c8378aaa285fe1472baccfbf4f00cfd4",
+    "json_sha256": "b8cf8762273b7b83a8d03304b4107a076e193c21662d230b7b9ef0051f6531ac"
   },
   {
     "id": "parcel-dhl-nl",

@@ -166,7 +166,26 @@ async fn serve_imap(listener: TcpListener, mailbox: Arc<Mailbox>) {
                             .and_then(|n| n.parse().ok())
                             .unwrap_or(usize::MAX);
                         let mut out = Vec::new();
-                        for (seq, (uid, raw)) in mails.iter().enumerate().filter(|(_, m)| set.contains(&m.0)) {
+                        // Only the head: the header lines, then the start of the text, each a literal of its own.
+                        let heads = rest.contains("HEADER.FIELDS");
+                        for (seq, (uid, raw)) in mails.iter().enumerate().filter(|(_, m)| heads && set.contains(&m.0)) {
+                            let (lines, text) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+                            let lines = format!("{lines}\r\n\r\n");
+                            let text = &text.as_bytes()[..text.len().min(limit)];
+                            out.extend(
+                                format!(
+                                    "* {} FETCH (UID {uid} RFC822.SIZE {} FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM SUBJECT)] {{{}}}\r\n{lines} BODY[TEXT]<0> {{{}}}\r\n",
+                                    seq + 1,
+                                    raw.len(),
+                                    lines.len(),
+                                    text.len()
+                                )
+                                .into_bytes(),
+                            );
+                            out.extend_from_slice(text);
+                            out.extend(b")\r\n");
+                        }
+                        for (seq, (uid, raw)) in mails.iter().enumerate().filter(|(_, m)| !heads && set.contains(&m.0)) {
                             let part = &raw.as_bytes()[..raw.len().min(limit)];
                             out.extend(
                                 format!(
