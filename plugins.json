@@ -11,11 +11,11 @@
   {
     "id": "bank-enablebanking",
     "name": "Bank accounts",
-    "about": "Brings in the booked transactions and balances of your bank accounts, read-only, through Enable Banking. Needs your own Enable Banking application.",
+    "about": "Brings in the transactions, booked and reserved, and the balances of your bank accounts, read-only, through Enable Banking. Needs your own Enable Banking application.",
     "repo": "contextsprite/plugin-bank-enablebanking",
-    "tag": "v0.1.0",
-    "wasm_sha256": "21d846e506d55e4df0bc5eb9710ca32706163fa307d318206b0c079740c91f61",
-    "json_sha256": "bdff176773c7888a5ef8d63dcad4b445d3757c2d612532d3440b0e3a7d6d5bd9"
+    "tag": "v0.2.0",
+    "wasm_sha256": "3d11b00bfcb0a78c99f43e9f42e837829b4f1acb4adfe423ba51acfad89d6fef",
+    "json_sha256": "25131e040777a229bef7605093999118795c2ed86877163dda103571f4f26d8d"
   },
   {
     "id": "browser",

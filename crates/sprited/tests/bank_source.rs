@@ -176,7 +176,7 @@ async fn transactions_and_balances_come_in_signed_for() {
     assert!(phone.get::<Vec<SourceInfo>>("/v1/sources").await.is_empty());
 
     // With the right key the day's read happens by itself: booked
-    // transactions from every page, not the one the bank only holds.
+    // transactions from every page, and not among them the one the bank only holds.
     let _: SourceInfo = phone.post("/v1/sources", with(pem(&key))).await;
     let count = "SELECT count(*) FROM \"transaction\"";
     until(
@@ -194,6 +194,9 @@ async fn transactions_and_balances_come_in_signed_for() {
             [1, "Work: 2000.00 EUR", "2026-11-05", 2000.0, "Work", "A Bank", "Current"],
         ])
     );
+    // What the bank only holds is not a transaction yet: it is kept apart, as what is reserved now.
+    let held = agent.call("query", json!({ "sql": "SELECT title, day, amount FROM reserved_transaction" })).await["rows"].clone();
+    assert_eq!(held, json!([["Hotel: -40.00 EUR", "2026-11-04", -40.0]]));
     until(
         "the balance",
         async || agent.call("query", json!({ "sql": "SELECT count(*) FROM balance" })).await["rows"][0][0].clone(),
