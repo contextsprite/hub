@@ -118,7 +118,16 @@ a network of your own, name that network's interface in place of
   keeps stopping. A release must carry a higher counter than what runs, so
   an old signed release cannot be replayed. With no release keys in the
   image, a box installs no updates.
+- **Looking for updates.** A box that can update itself asks its update
+  address for the newest release two minutes after it starts and every six
+  hours after that. A release it has not mentioned before becomes a notice
+  for the admin, with a push to their phone. It installs nothing by itself.
 - **Releases** are made with `sprite-release` (`keygen`, `sign`, `verify`).
+  On `main`, CI signs the two binaries from the published image and puts
+  them in a GitHub release, which is where the image looks
+  (`SPRITE_UPDATE_URL`). That job runs only when the repository has the
+  secret `SPRITE_RELEASE_KEY`, and a box trusts only the public keys in
+  `deploy/release.keys`, which the image carries.
 
 Not here yet: the push relay itself and the pass-through relay (they live in
 `cloud`), full TUF metadata around releases, the sealed inbox for data that

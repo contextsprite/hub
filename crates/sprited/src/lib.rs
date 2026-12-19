@@ -195,6 +195,7 @@ pub async fn run(config: Config) -> Result<()> {
     sources::spawn(hub.clone());
     workflows::spawn(hub.clone());
     rounds::spawn(hub.clone());
+    update::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await

@@ -1,10 +1,16 @@
-//! Updates started from the phone.
+//! Updates: the box looks for them, the phone starts them.
+//!
+//! Every few hours the box asks its update address for the newest release.
+//! When it sees one it has not told anyone about, the person who set the
+//! box up gets a notice, and their phone a push. Nothing is installed
+//! until they say so in the app.
 //!
 //! `sprited` only fetches a release into the data folder and asks
 //! `sprite-init` to take it from there. `sprite-init` checks the signature
 //! again, swaps the binaries while keeping the keys, and puts the old one
 //! back if the new one does not come up.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -119,4 +125,68 @@ impl Hub {
         *self.available.lock().unwrap() = None;
         Ok(manifest.version)
     }
+}
+
+/// How long after it starts the box first looks, and how often after that.
+const FIRST_LOOK_SECS: u64 = 120;
+const LOOK_EVERY_SECS: u64 = 6 * 3600;
+/// How soon it tries again to tell someone while everyone is locked.
+const TELL_AGAIN_SECS: u64 = 300;
+/// In a person's store: the release they were last told about.
+const TOLD: &str = "update_told";
+
+impl Hub {
+    /// Tell everyone who may update the box about a release they have not
+    /// heard of. False while none of them has their data open.
+    async fn update_tell(&self, version: &str) -> bool {
+        let mut reached = false;
+        for (person_id, store) in self.open_people() {
+            if self.role(&person_id) != "admin" {
+                continue;
+            }
+            reached = true;
+            if store.meta(TOLD).ok().flatten().as_deref() == Some(version) {
+                continue;
+            }
+            let text = format!("Sprite {version} is ready. Start it under Box, Your box. Nobody gets locked out.");
+            if let Ok(notice) = store.notice_add("An update is ready", &text, "update") {
+                let _ = store.set_meta(TOLD, version);
+                self.bump();
+                crate::push::news(self, &person_id, notice).await;
+            }
+        }
+        reached
+    }
+}
+
+/// Keep looking for a newer release for as long as the box is up. A box
+/// that does not update itself looks for nothing.
+pub fn spawn(hub: Arc<Hub>) {
+    let every = std::env::var("SPRITE_UPDATE_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(LOOK_EVERY_SECS)
+        .max(1);
+    tokio::spawn(async move {
+        let mut wait = every.min(FIRST_LOOK_SECS);
+        loop {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            wait = every;
+            if !hub.can_update() {
+                continue;
+            }
+            match hub.update_check().await {
+                Ok(Some(version)) => {
+                    while !hub.update_tell(&version).await {
+                        tokio::time::sleep(Duration::from_secs(every.min(TELL_AGAIN_SECS))).await;
+                        if hub.available.lock().unwrap().as_ref().map(|m| &m.version) != Some(&version) {
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("sprited: could not look for an update ({e})"),
+            }
+        }
+    });
 }
