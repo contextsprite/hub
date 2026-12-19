@@ -113,3 +113,56 @@ async fn a_plugin_is_installed_checked_removed_and_fetched_again() {
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert!(have.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_is_told_once_when_a_plugin_has_a_newer_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // The index names a newer version than the files it has say they are.
+    let index = json!([
+        { "id": "weather", "name": "Weather", "about": "Forecasts.", "tag": "v9.0.0", "from": format!("http://{addr}/files"),
+          "wasm_sha256": hash(&built("weather.wasm")), "json_sha256": hash(&built("weather.json")) },
+        { "id": "mail", "name": "Mail", "about": "Mail.", "tag": "v9.0.0", "from": format!("http://{addr}/files"),
+          "wasm_sha256": hash(&built("mail.wasm")), "json_sha256": hash(&built("mail.json")) },
+    ])
+    .to_string();
+    let app = Router::new()
+        .route("/index.json", get(move || async move { index }))
+        .route("/files/{name}", get(|Path(name): Path<String>| async move { built(&name) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let env = [
+        ("SPRITE_CONNECTORS", dir.path().join("none").to_str().unwrap().to_string()),
+        ("SPRITE_PLUGIN_INDEX", format!("http://{addr}/index.json")),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+        ("SPRITE_UPDATE_EVERY", "1".to_string()),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let about_plugins = async || {
+        let (_, all) = phone.send("GET", "/v1/notices", None).await;
+        let all: Vec<Value> = all.as_array().unwrap().iter().filter(|n| n["by"] == "update").cloned().collect();
+        all
+    };
+
+    // Only what is installed counts: the index offering a plugin is no update.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(about_plugins().await.is_empty());
+
+    assert_eq!(phone.send("POST", "/v1/plugins/weather", Some(json!({}))).await.0, 200);
+    let mut told = Vec::new();
+    for _ in 0..100 {
+        told = about_plugins().await;
+        if !told.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["title"], "A plugin update is ready");
+    assert_eq!(told[0]["text"], "Weather 9.0.0. Start it under Box, Updates.");
+
+    // Later looks say nothing more about the same version.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(about_plugins().await.len(), 1);
+}

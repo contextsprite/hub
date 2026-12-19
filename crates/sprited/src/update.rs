@@ -137,6 +137,8 @@ const LOOK_EVERY_SECS: u64 = 6 * 3600;
 const TELL_AGAIN_SECS: u64 = 300;
 /// In a person's store: the release they were last told about.
 const TOLD: &str = "update_told";
+/// And the plugin updates they were last told about.
+const PLUGINS_TOLD: &str = "plugin_updates_told";
 
 impl Hub {
     /// Tell everyone who may update the box about a release they have not
@@ -151,7 +153,7 @@ impl Hub {
             if store.meta(TOLD).ok().flatten().as_deref() == Some(version) {
                 continue;
             }
-            let text = format!("Sprite {version} is ready. Start it under Box, Your box. Nobody gets locked out.");
+            let text = format!("Sprite {version} is ready. Start it under Box, Updates. Nobody gets locked out.");
             if let Ok(notice) = store.notice_add("An update is ready", &text, "update") {
                 let _ = store.set_meta(TOLD, version);
                 self.bump();
@@ -160,10 +162,51 @@ impl Hub {
         }
         reached
     }
+
+    /// The installed plugins the index has a newer version of, as
+    /// "Bank accounts 0.2.0", by name. None when the index cannot be read.
+    pub(crate) async fn plugin_updates(&self) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .plugin_offers()
+            .await
+            .plugins
+            .into_iter()
+            .filter(|p| !p.installed.is_empty() && !p.available.is_empty() && p.available != p.installed)
+            .map(|p| format!("{} {}", p.name, p.available))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Tell everyone who may update the box about plugin updates they have
+    /// not heard of: once for each set of them. False while none of them
+    /// has their data open.
+    async fn plugins_tell(&self, updates: &[String]) -> bool {
+        let all = updates.join(", ");
+        let mut reached = false;
+        for (person_id, store) in self.open_people() {
+            if self.role(&person_id) != "admin" {
+                continue;
+            }
+            reached = true;
+            if store.meta(PLUGINS_TOLD).ok().flatten().as_deref() == Some(all.as_str()) {
+                continue;
+            }
+            let title = if updates.len() == 1 { "A plugin update is ready" } else { "Plugin updates are ready" };
+            let text = format!("{all}. Start {} under Box, Updates.", if updates.len() == 1 { "it" } else { "them" });
+            if let Ok(notice) = store.notice_add(title, &text, "update") {
+                let _ = store.set_meta(PLUGINS_TOLD, &all);
+                self.bump();
+                crate::push::news(self, &person_id, notice).await;
+            }
+        }
+        reached
+    }
 }
 
-/// Keep looking for a newer release for as long as the box is up. A box
-/// that does not update itself looks for nothing.
+/// Keep looking for a newer release, and for newer versions of its
+/// plugins, for as long as the box is up. A box that does not update
+/// itself still looks for its plugins'.
 pub fn spawn(hub: Arc<Hub>) {
     let every = std::env::var("SPRITE_UPDATE_EVERY")
         .ok()
@@ -175,6 +218,11 @@ pub fn spawn(hub: Arc<Hub>) {
         loop {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             wait = every;
+            let plugins = hub.plugin_updates().await;
+            if !plugins.is_empty() {
+                // Said at the next look if nobody's data is open now.
+                hub.plugins_tell(&plugins).await;
+            }
             if !hub.can_update() {
                 continue;
             }
