@@ -963,6 +963,19 @@ pub struct FileUp {
     pub name: String,
     /// The file's bytes, base64.
     pub data: String,
+    /// For a voice note: what the phone heard said in it, in words.
+    #[serde(default)]
+    pub heard: String,
+}
+
+/// A file as it was handed over, for the app to show or play again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDown {
+    pub name: String,
+    /// What it is, in a word, as in `ChatFile`.
+    pub kind: String,
+    /// The file's bytes, base64.
+    pub data: String,
 }
 
 /// A file kept on the box with the message it came with.
@@ -970,13 +983,17 @@ pub struct FileUp {
 pub struct ChatFile {
     pub id: String,
     pub name: String,
-    /// What it is, in a word: PDF, CSV, text, or the ending of its name.
+    /// What it is, in a word: PDF, CSV, text, photo, voice note, or the
+    /// ending of its name.
     pub kind: String,
     /// Its size in bytes.
     pub size: u64,
     /// What the box made of it, in a sentence; empty when it cannot read it.
     #[serde(default)]
     pub about: String,
+    /// For a voice note: what the phone heard said in it.
+    #[serde(default)]
+    pub heard: String,
 }
 
 /// Something that waits for the person's yes because of what was said:
@@ -1003,6 +1020,10 @@ pub struct ChatMessage {
     /// The tools the box used for this answer, in order.
     #[serde(default)]
     pub steps: Vec<String>,
+    /// While the box works on its answer: what its model says it is
+    /// doing, in a few words of its own. Empty when it said nothing.
+    #[serde(default)]
+    pub doing: String,
     #[serde(default)]
     pub waits: Vec<ChatWait>,
     /// The thread it belongs to; empty: the main conversation.

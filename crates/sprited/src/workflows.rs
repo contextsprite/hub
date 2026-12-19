@@ -1810,7 +1810,7 @@ impl Hub {
         let needs = w.needs_model();
         if !needs.is_empty() && !crate::model::has(store) {
             bail!(
-                "this workflow needs a model, and this box has no model key yet. Add one under Settings, Model. It needs it for {}",
+                "this workflow needs a model, and this box has no model key yet. Add one under Box, Model. It needs it for {}",
                 needs.join("; ")
             );
         }

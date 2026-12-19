@@ -4,6 +4,10 @@
 //! when it asks for it, never the file. Lines of a statement, each a
 //! date and an amount, are found by fixed rules and can be kept as
 //! transactions without the model reading them one by one.
+//!
+//! A photo has no text to take out: the model is shown the latest few
+//! of a conversation with what was said. A voice note comes with what
+//! the phone heard in it, and those words are what the model gets.
 
 use std::sync::LazyLock;
 
@@ -19,6 +23,16 @@ pub const MOST: usize = 8 * 1024 * 1024;
 pub const MOST_FILES: usize = 4;
 /// The most of a file's text that is kept.
 const MOST_TEXT: usize = 2_000_000;
+/// What a photo and a voice note are called, as a file's kind.
+pub const PHOTO: &str = "photo";
+pub const VOICE: &str = "voice note";
+/// The largest photo the model is shown, in bytes: its service takes
+/// no more once it is written as text.
+pub const MOST_SHOWN: u64 = 3_600_000;
+/// How many of a conversation's photos the model is shown: the latest.
+pub const SHOWN: usize = 4;
+/// The most of what was heard in a voice note that is kept, in characters.
+const MOST_HEARD: usize = 8000;
 /// The fewest lines with a date and an amount that make a statement.
 const FEWEST: usize = 3;
 
@@ -29,10 +43,57 @@ pub struct Read {
     pub about: String,
 }
 
+/// What kind of picture these bytes are, by how they begin, as the
+/// model's service names it; none when they are not one it takes.
+pub fn picture(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if body.len() > 12 && body.starts_with(b"RIFF") && &body[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Whether a file is a recording of sound, by its name's ending.
+fn sound(ending: &str) -> bool {
+    ["m4a", "mp3", "wav", "aac", "caf", "ogg", "opus", "flac"].contains(&ending)
+}
+
 /// Read a file: what it is, the text in it, and a sentence about it.
+/// `heard` is what the phone heard in a voice note; empty for the rest.
 /// Slow for a large PDF: not for the async side.
-pub fn read(name: &str, body: &[u8]) -> Read {
+pub fn read(name: &str, body: &[u8], heard: &str) -> Read {
     let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if picture(body).is_some() {
+        let about = if body.len() as u64 > MOST_SHOWN {
+            "A photo, too large to be shown to the model."
+        } else {
+            "A photo."
+        };
+        return Read {
+            kind: PHOTO.into(),
+            text: String::new(),
+            about: about.into(),
+        };
+    }
+    if sound(&ending) {
+        let heard: String = heard.trim().chars().take(MOST_HEARD).collect();
+        let about = if heard.is_empty() {
+            "A voice note; the phone could make out no words in it."
+        } else {
+            "A voice note; the phone wrote down what was said in it."
+        };
+        return Read {
+            kind: VOICE.into(),
+            text: heard,
+            about: about.into(),
+        };
+    }
     let (kind, text, mut about) = if body.starts_with(b"%PDF") {
         match pdf(body) {
             Some(pages) => {
@@ -97,12 +158,33 @@ fn summary(lines: &[Line]) -> String {
 }
 
 /// What the model is told of the files that came with something said.
-pub fn told(files: &[ChatFile]) -> String {
+/// `shown` holds the ids of the photos it is shown beside these words.
+pub fn told(files: &[ChatFile], shown: &std::collections::HashSet<String>) -> String {
     files
         .iter()
         .map(|f| {
+            if f.kind == VOICE {
+                return if f.heard.is_empty() {
+                    "[They sent a voice note, kept on the box; the phone could make out no words in it. Ask them to say it again or to type it.]".to_string()
+                } else {
+                    // Their own words, as the phone heard them: it may have misheard a name.
+                    format!(
+                        "[They said this in a voice note, written down by their phone, which may have misheard a word:]\n{}",
+                        f.heard
+                    )
+                };
+            }
+            let more = if f.kind != PHOTO {
+                ""
+            } else if shown.contains(&f.id) {
+                " You are shown it here."
+            } else if f.size > MOST_SHOWN {
+                " Ask them for a smaller one if you need to look at it."
+            } else {
+                " It is not shown to you again here: ask them to send it once more if you need to look at it."
+            };
             format!(
-                "[With this they handed over a file, kept on the box: `{}` ({}, {} kB), id `{}`. {}]",
+                "[With this they handed over a file, kept on the box: `{}` ({}, {} kB), id `{}`. {}{more}]",
                 f.name,
                 f.kind,
                 f.size.div_ceil(1024),
@@ -112,6 +194,13 @@ pub fn told(files: &[ChatFile]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A photo as the model's service takes one, to go beside what was said.
+pub fn shown(store: &Store, id: &str) -> Option<Value> {
+    let (_, _, body) = store.file_body(id).ok().flatten()?;
+    let media = picture(&body)?;
+    Some(json!({ "type": "image", "source": { "type": "base64", "media_type": media, "data": sprite_proto::b64(&body) } }))
 }
 
 /// The tool `file_read`: a file's text, a stretch at a time.
@@ -541,6 +630,7 @@ mod tests {
         let read = super::read(
             "card.csv",
             b"date,description,amount\n2026-10-03,Shop,12.50\n2026-10-04,Cafe,3.00\n2026-10-09,Bar,4.50\n",
+            "",
         );
         assert_eq!(read.kind, "CSV");
         assert!(
@@ -548,7 +638,7 @@ mod tests {
             "{}",
             read.about
         );
-        let read = super::read("photo.heic", &[0, 159, 146, 150]);
+        let read = super::read("photo.heic", &[0, 159, 146, 150], "");
         assert_eq!((read.kind.as_str(), read.text.as_str()), ("HEIC", ""));
         assert!(read.about.contains("cannot read"));
     }

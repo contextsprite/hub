@@ -141,7 +141,20 @@ pub fn to_mistral(body: &Value) -> Value {
             };
             messages.push(json!({ "role": "tool", "tool_call_id": id, "name": names.get(id).cloned().unwrap_or_default(), "content": content }));
         }
-        if !text.is_empty() {
+        // A photo goes along as a picture given in the message itself.
+        let photos: Vec<Value> = blocks
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .map(|b| {
+                let (media, data) = (b["source"]["media_type"].as_str().unwrap_or(""), b["source"]["data"].as_str().unwrap_or(""));
+                json!({ "type": "image_url", "image_url": format!("data:{media};base64,{data}") })
+            })
+            .collect();
+        if !photos.is_empty() {
+            let mut content = vec![json!({ "type": "text", "text": text.join("\n\n") })];
+            content.extend(photos);
+            messages.push(json!({ "role": "user", "content": content }));
+        } else if !text.is_empty() {
             messages.push(json!({ "role": "user", "content": text.join("\n\n") }));
         }
     }
@@ -157,6 +170,26 @@ pub fn to_mistral(body: &Value) -> Value {
         out["tool_choice"] = json!("auto");
     }
     out
+}
+
+/// The same request with its photos taken out, each leaving a line
+/// that says so; none when it holds no photo. For a model that turns out
+/// not to take pictures: it still answers the words.
+pub fn without_photos(body: &Value) -> Option<Value> {
+    let mut out = body.clone();
+    let mut found = false;
+    for message in out["messages"].as_array_mut().into_iter().flatten() {
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|b| b["type"] != "image");
+        if blocks.len() < before {
+            found = true;
+            blocks.push(json!({ "type": "text", "text": "[A photo came with this. The model in use could not be shown it: tell them so, and that another model, under Box, Model, can look at photos.]" }));
+        }
+    }
+    found.then_some(out)
 }
 
 /// Mistral's answer in the shape of a Messages answer, which is what the
@@ -231,6 +264,20 @@ mod tests {
             (back["usage"]["input_tokens"].as_u64(), back["usage"]["output_tokens"].as_u64()),
             (Some(10), Some(5))
         );
+        // A photo goes to Mistral as a picture in the message; taken out, a line says so.
+        let shown = json!({ "model": "mistral-small-latest", "max_tokens": 100, "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "AAAA" } },
+            { "type": "text", "text": "What is this?" },
+        ] }] });
+        assert_eq!(
+            to_mistral(&shown)["messages"][0]["content"],
+            json!([{ "type": "text", "text": "What is this?" }, { "type": "image_url", "image_url": "data:image/jpeg;base64,AAAA" }])
+        );
+        let plain = without_photos(&shown).unwrap();
+        assert_eq!(plain["messages"][0]["content"].as_array().unwrap().len(), 2);
+        assert!(!plain.to_string().contains("AAAA") && plain.to_string().contains("could not be shown it"));
+        assert_eq!(without_photos(&body), None);
+
         let said = from_mistral(
             &json!({ "choices": [{ "finish_reason": "stop", "message": { "content": [{ "type": "text", "text": "Yes, one." }], "tool_calls": null } }] }),
         );
@@ -336,39 +383,50 @@ impl Hub {
         let key = key(store).ok_or("this box has no model key")?;
         let model = name(store);
         body["model"] = json!(model);
-        let result: std::result::Result<Value, String> = async {
-            let ask = if mistral(&model) {
-                body = to_mistral(&body);
-                self.http.post(format!("{}/v1/chat/completions", mistral_base())).bearer_auth(&key)
-            } else {
-                self.http
-                    .post(format!("{}/v1/messages", base()))
-                    .header("x-api-key", &key)
-                    .header("anthropic-version", VERSION)
-            };
-            let answer = ask
-                .timeout(Duration::from_secs(90))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|_| "could not reach the model's service".to_string())?;
-            let status = answer.status().as_u16();
-            let body: Value = answer
-                .json()
-                .await
-                .map_err(|_| "the model's service sent something that is not an answer".to_string())?;
-            if status != 200 {
-                return Err(said(status, &body));
-            }
-            Ok(if mistral(&model) { from_mistral(&body) } else { body })
+        let mut result = self.turn_once(&key, &model, &body).await;
+        // A request the service will not take, with photos in it: the
+        // model may be one that takes no pictures. Ask again without them.
+        if let (Err((400 | 413 | 422, _)), Some(plain)) = (&result, without_photos(&body)) {
+            result = self.turn_once(&key, &model, &plain).await;
         }
-        .await;
+        let result = result.map_err(|(_, why)| why);
         let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
         if let Ok(answer) = &result {
             let took = answer["usage"]["input_tokens"].as_u64().unwrap_or(0) + answer["usage"]["output_tokens"].as_u64().unwrap_or(0);
             let _ = store.set_meta(USED, &(used(store) + took).to_string());
         }
         result
+    }
+
+    /// Send one request for a turn; an answer, or the service's status
+    /// (0 when it could not be reached) and why not in words.
+    async fn turn_once(&self, key: &str, model: &str, body: &Value) -> std::result::Result<Value, (u16, String)> {
+        let ask = if mistral(model) {
+            self.http
+                .post(format!("{}/v1/chat/completions", mistral_base()))
+                .bearer_auth(key)
+                .json(&to_mistral(body))
+        } else {
+            self.http
+                .post(format!("{}/v1/messages", base()))
+                .header("x-api-key", key)
+                .header("anthropic-version", VERSION)
+                .json(body)
+        };
+        let answer = ask
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|_| (0, "could not reach the model's service".to_string()))?;
+        let status = answer.status().as_u16();
+        let body: Value = answer
+            .json()
+            .await
+            .map_err(|_| (status, "the model's service sent something that is not an answer".to_string()))?;
+        if status != 200 {
+            return Err((status, said(status, &body)));
+        }
+        Ok(if mistral(model) { from_mistral(&body) } else { body })
     }
 
     /// The model this person's box asks, by its id.
