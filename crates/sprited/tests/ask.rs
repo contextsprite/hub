@@ -27,7 +27,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                     return Json(json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": "schema", "input": {} }] }));
                 }
                 let back = body["messages"][2]["content"][0]["content"].as_str().unwrap_or("");
-                let said = if back.contains("\"note\"") {
+                let said = if body["system"].as_str().unwrap_or("").contains("filling in a form") {
+                    "- IBAN, joint account | NL00BANK0123456789\nPolicy number, car | `P-4471`\nIBAN again | NL00BANK0123456789\nI found two."
+                } else if back.contains("\"note\"") {
                     "You have no notes yet."
                 } else {
                     "I could not look."
@@ -75,6 +77,29 @@ async fn a_question_is_answered_from_what_the_box_holds() {
     let entry = log.iter().find(|e| e.tool == "ask").unwrap();
     let sent: AccessSent = phone.get(&format!("/v1/access_log/{}", entry.id)).await;
     assert!(sent.sent.ends_with("How many notes do I have?"), "{}", sent.sent);
+
+    // Asked from a form elsewhere, it answers with values to type in.
+    let fill: FillAnswer = phone
+        .post(
+            "/v1/fill",
+            json!({ "said": [{ "mine": false, "text": "Hello" }, { "mine": true, "text": "my iban" }, { "mine": false, "text": "Which?" }, { "mine": true, "text": "the joint one" }] }),
+        )
+        .await;
+    assert_eq!(fill.say, "I found two.");
+    assert_eq!(
+        fill.values.iter().map(|v| (v.label.as_str(), v.value.as_str())).collect::<Vec<_>>(),
+        [("IBAN, joint account", "NL00BANK0123456789"), ("Policy number, car", "P-4471")]
+    );
+    let sent = asked.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent["messages"][0], json!({ "role": "user", "content": "my iban" }));
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        phone
+            .send("POST", "/v1/fill", Some(json!({ "said": [{ "mine": false, "text": "Hi" }] })))
+            .await
+            .0,
+        400
+    );
 
     // An empty question is refused.
     assert_eq!(phone.send("POST", "/v1/ask", Some(json!({ "question": " " }))).await.0, 400);

@@ -1848,6 +1848,103 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
     talk(hub, person_id, store, asked).await.map(|(text, _)| text)
 }
 
+/// The most of a form conversation that goes to the model: what was said
+/// last, and each thing said cut to this many characters.
+const FILL_SAID: usize = 12;
+const FILL_CHARS: usize = 600;
+
+/// The person is filling in a form in another app and asks for what goes
+/// into it. The model on the box looks it up with the reading tools and
+/// answers with values to type in. What it is sent is in the access log.
+pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[sprite_proto::FillSaid]) -> Result<sprite_proto::FillAnswer, String> {
+    let said: Vec<&sprite_proto::FillSaid> = said.iter().filter(|s| !s.text.trim().is_empty()).collect();
+    let from = said.len().saturating_sub(FILL_SAID);
+    let said = &said[from..];
+    // It starts with the person and ends with them.
+    let first = said.iter().position(|s| s.mine).unwrap_or(said.len());
+    let said = &said[first..];
+    if !said.last().is_some_and(|s| s.mine) {
+        return Err("ask for something".into());
+    }
+    if !crate::model::has(&store) {
+        return Err("this box has no model key yet. Add one under Box, Model.".into());
+    }
+    let system = format!(
+        "The person this Sprite box belongs to is filling in a form in another app or on a website, and asks you for what goes into a field. \
+         Find it in their own data on the box with the tools; call `schema` first if you do not know what is here. You change nothing. \
+         Answer with one line for each value that could be what they mean, the likeliest first, at most six, written as `label | value`: \
+         the label says in a few words what it is and where it is from, the value is exactly what is typed into the field and nothing more, \
+         as the form would want it (no spaces in an IBAN, a date as a date). \
+         Add one short plain line without a `|` only when you need to tell or ask them something, such as that the box does not hold it. \
+         No markup and no lists. Never make a value up: a value is copied from what the tools gave. \
+         Their local time now is {} (written as if UTC).",
+        local_now(&store)
+    );
+    let cut = |text: &str| text.trim().chars().take(FILL_CHARS).collect::<String>();
+    let mut messages: Vec<Value> = Vec::new();
+    for one in said {
+        let role = if one.mine { "user" } else { "assistant" };
+        // Two in a row from the same side are one turn.
+        match messages.last_mut().filter(|m| m["role"] == role) {
+            Some(last) => last["content"] = json!(format!("{}\n{}", last["content"].as_str().unwrap_or(""), cut(&one.text))),
+            None => messages.push(json!({ "role": role, "content": cut(&one.text) })),
+        }
+    }
+    let question = cut(&said.last().map(|s| s.text.clone()).unwrap_or_default());
+    let _ = store.log_access(
+        "model",
+        &hub.model_name(&store),
+        "fill",
+        &question.chars().take(120).collect::<String>(),
+        true,
+        &format!(
+            "{system}\n\n{}",
+            messages.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n\n")
+        ),
+    );
+    let asked = Talk {
+        by: "fill",
+        system: format!("{system} {}", crate::IN_ENGLISH),
+        messages,
+        only: Some(&ASK_TOOLS),
+        writes: false,
+        card: false,
+        turns: ASK_TURNS,
+        effort: "low",
+        seen: None,
+        tell: None,
+    };
+    let (text, _) = talk(hub, person_id, store, asked).await?;
+    Ok(fill_read(&text))
+}
+
+/// The model's lines, read as values and what it says beside them.
+fn fill_read(text: &str) -> sprite_proto::FillAnswer {
+    let mut out = sprite_proto::FillAnswer::default();
+    let mut say: Vec<&str> = Vec::new();
+    for line in text
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
+        .filter(|l| !l.is_empty())
+    {
+        match line.split_once('|') {
+            Some((label, value)) if !value.trim().is_empty() && out.values.len() < 6 => {
+                let value = value.trim().trim_matches('`').trim().to_string();
+                if !out.values.iter().any(|v| v.value == value) {
+                    out.values.push(sprite_proto::FillValue {
+                        label: label.trim().trim_matches('`').trim().to_string(),
+                        value,
+                    });
+                }
+            }
+            Some(_) => {}
+            None => say.push(line),
+        }
+    }
+    out.say = say.join(" ");
+    out
+}
+
 /// Something said in a conversation, as the model is given it.
 #[derive(Debug, Clone, Default)]
 pub struct Said {

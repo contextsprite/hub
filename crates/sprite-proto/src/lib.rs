@@ -945,6 +945,39 @@ pub struct Answer {
     pub answer: String,
 }
 
+/// The person is filling in a form somewhere and asks their box for what
+/// goes into it: what was said so far, oldest first, ending with what the
+/// person said last. It needs a model key on the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fill {
+    pub said: Vec<FillSaid>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillSaid {
+    /// The person said it; otherwise the box did.
+    pub mine: bool,
+    pub text: String,
+}
+
+/// What the box found for the form: values to type in, the likeliest
+/// first, and a line to the person when there is something to say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillAnswer {
+    #[serde(default)]
+    pub say: String,
+    #[serde(default)]
+    pub values: Vec<FillValue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillValue {
+    /// What it is, in a few words: "IBAN, joint account".
+    pub label: String,
+    /// Exactly what goes into the field.
+    pub value: String,
+}
+
 /// What the person says to their box in their conversation with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSay {

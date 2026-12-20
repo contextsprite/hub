@@ -77,6 +77,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/model", get(model).put(model_set).delete(model_clear))
         .route("/v1/records", get(records))
         .route("/v1/ask", post(ask))
+        .route("/v1/fill", post(fill))
         .route("/v1/browser/next", get(browser_next))
         .route("/v1/browser/done", post(browser_done))
         .route("/v1/browser/session", post(browser_control))
@@ -715,6 +716,17 @@ async fn ask(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: Hea
         .await
         .map_err(ApiErr::bad)?;
     Ok(Json(Answer { answer }))
+}
+
+/// The person asks, from a form in another app, for what goes into it.
+async fn fill(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<FillAnswer> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let asked: Fill = parse(&body)?;
+    let answer = crate::mcp::fill(hub.clone(), &device.person_id, store, &asked.said)
+        .await
+        .map_err(ApiErr::bad)?;
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
