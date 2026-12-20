@@ -1301,8 +1301,9 @@ impl Store {
     ) -> Result<()> {
         let extra = serde_json::json!({ "steps": steps, "waits": waits, "cards": cards, "files": files }).to_string();
         let db = self.db();
+        // One the person stopped meanwhile stays stopped.
         db.execute(
-            "UPDATE chat SET text = ?2, state = ?3, extra = ?4, at = ?5 WHERE seq = ?1",
+            "UPDATE chat SET text = ?2, state = ?3, extra = ?4, at = ?5 WHERE seq = ?1 AND state = 'thinking'",
             rusqlite::params![seq as i64, text, state, extra, crate::now() as i64],
         )?;
         // A file the answer brought goes with it, and goes when its conversation does.
@@ -1312,6 +1313,26 @@ impl Store {
         drop(db);
         self.changed("chat", &seq.to_string(), "update");
         Ok(())
+    }
+
+    /// The person stops the answer being worked on in a conversation.
+    /// Whether there was one.
+    pub fn chat_stop(&self, thread: &str) -> Result<bool> {
+        let stopped = self.db().execute(
+            "UPDATE chat SET state = 'stopped', text = '', at = ?2 WHERE thread = ?1 AND state = 'thinking'",
+            rusqlite::params![thread, crate::now() as i64],
+        )?;
+        if stopped > 0 {
+            self.changed("chat", thread, "update");
+        }
+        Ok(stopped > 0)
+    }
+
+    /// Whether an answer is still being worked on.
+    pub fn chat_thinking(&self, seq: u64) -> bool {
+        self.db()
+            .query_row("SELECT state = 'thinking' FROM chat WHERE seq = ?1", [seq as i64], |r| r.get(0))
+            .unwrap_or(false)
     }
 
     /// Which tools the answer being worked on has used so far, and what

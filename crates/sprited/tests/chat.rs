@@ -58,6 +58,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 // What the person said last, also while tools go back and forth.
                 let now = messages.iter().rev().find(|m| m["role"] == "user" && m["content"].is_string() && !m["content"].as_str().unwrap().starts_with('['));
                 let now = now.and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                if now.ends_with("take your time") {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
                 if now.contains("long job") {
                     // It never stops using tools by itself; told it is out of steps, it says where it got to.
                     if body.to_string().contains("used all the steps") {
@@ -482,4 +485,44 @@ async fn a_person_talks_with_their_box() {
     assert_eq!(phone.send("DELETE", "/v1/model", None).await.0, 200);
     let (_, info) = phone.send("PUT", "/v1/model", Some(json!({ "model": "claude-sonnet-5-5" }))).await;
     assert_eq!((info["set"].as_bool(), info["maker"].as_str()), (Some(true), Some("Anthropic")), "{info}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_stopped_and_what_waited_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Asked = Default::default();
+    let addr = model(asked.clone()).await;
+    let env = [("SPRITE_MODEL_URL", format!("http://{addr}"))];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+
+    // Nothing is being answered: there is nothing to stop.
+    let none: Value = phone.post("/v1/chat/stop", json!({})).await;
+    assert_eq!(none["stopped"], false);
+
+    // An answer that takes long, and something said meanwhile: it waits behind it.
+    let first: Chat = phone.post("/v1/chat", json!({ "text": "take your time" })).await;
+    assert_eq!(first.messages[1].state, "thinking");
+    let second: Chat = phone.post("/v1/chat", json!({ "text": "And hello" })).await;
+    assert_eq!(second.messages.len(), 1, "no second answer is begun beside the first");
+    let chat: Chat = phone.get("/v1/chat").await;
+    let states: Vec<(&str, &str)> = chat.messages.iter().map(|m| (m.from.as_str(), m.state.as_str())).collect();
+    assert_eq!(states, [("you", ""), ("sprite", "thinking"), ("you", "")]);
+
+    // Stopped: the first has no answer, and the one that waited gets its own at once.
+    let stopped: Value = phone.post("/v1/chat/stop", json!({})).await;
+    assert_eq!(stopped["stopped"], true);
+    for _ in 0..200 {
+        let chat: Chat = phone.get("/v1/chat").await;
+        let last = chat.messages.last().unwrap();
+        if chat.messages.len() == 4 && last.state.is_empty() {
+            assert_eq!((chat.messages[1].state.as_str(), chat.messages[1].text.as_str()), ("stopped", ""));
+            assert_eq!(last.from, "sprite");
+            assert!(!last.text.is_empty());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("what waited was not answered");
 }

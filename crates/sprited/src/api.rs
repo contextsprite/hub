@@ -84,6 +84,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/browser/steps", get(browser_steps))
         .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
+        .route("/v1/chat/stop", post(chat_stop))
         .route(
             "/v1/files",
             // Room for the file as text, and for what was heard in a voice note.
@@ -789,6 +790,23 @@ async fn file_get(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: M
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "there is no such file"));
     };
     Ok(Json(FileDown { name, kind, data: b64(&body) }))
+}
+
+/// Stop the answer being worked on in a conversation. What was said
+/// after it began is answered next.
+async fn chat_stop(
+    State(hub): State<Arc<Hub>>,
+    Query(q): Query<ChatQuery>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let stopped = store.chat_stop(&q.thread)?;
+    hub.bump();
+    Ok(Json(serde_json::json!({ "stopped": stopped })))
 }
 
 /// Forget a conversation; a thread goes with its words.

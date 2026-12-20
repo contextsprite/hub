@@ -113,15 +113,30 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                 hub.bump();
             }
         };
-        let kept = match crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, seen).await {
-            Ok((text, steps)) => {
+        // The person may stop it: the work is dropped where it is, and
+        // what they said meanwhile is answered next.
+        let stopped = {
+            let (store, seq) = (store.clone(), place.seq);
+            async move {
+                while store.chat_thinking(seq) {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+        };
+        let answered = tokio::select! {
+            answered = crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, seen) => Some(answered),
+            _ = stopped => None,
+        };
+        let kept = match answered {
+            None => Ok(()),
+            Some(Ok((text, steps))) => {
                 // An answer that took a while: they may have put the phone away.
                 if crate::now() >= began + SLOW_SECS {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
                 }
                 store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps), &cards(&steps), &fetched(&store, &steps))
             }
-            Err(why) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[], &[]),
+            Some(Err(why)) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[], &[]),
         };
         if let Err(e) = kept {
             eprintln!("sprited: an answer could not be kept ({e})");
