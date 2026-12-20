@@ -53,6 +53,25 @@ const QUERIES: &[(&str, &str)] = &[
     ),
 ];
 
+/// A day page the person had saved among their views before the box had
+/// its own: with both there were two. It is removed once; one saved under
+/// such a name later stays.
+pub fn drop_saved(store: &Store) {
+    const DONE: &str = "saved_day_page_dropped";
+    const NAMES: &[&str] = &["day overview", "daily overview", "daily report", "morning report"];
+    if store.meta(DONE).ok().flatten().is_some() {
+        return;
+    }
+    let Ok(views) = store.views() else { return };
+    for view in views
+        .iter()
+        .filter(|v| v.by != "box" && NAMES.contains(&v.title.trim().to_lowercase().as_str()))
+    {
+        let _ = store.view_remove(&view.id);
+    }
+    let _ = store.set_meta(DONE, "1");
+}
+
 /// What is still to do: reminders and chores not done, the soonest first
 /// and those with no day last.
 pub fn todo(store: &Store) -> anyhow::Result<Vec<Todo>> {

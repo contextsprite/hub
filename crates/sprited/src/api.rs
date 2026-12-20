@@ -957,7 +957,9 @@ async fn contacts_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, hea
 /// The views the person can open.
 async fn views(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ViewInfo>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    Ok(Json(crate::views::list(store_for(&hub, &device)?.as_ref()).map_err(ApiErr::bad)?))
+    let store = store_for(&hub, &device)?;
+    crate::day::drop_saved(&store);
+    Ok(Json(crate::views::list(store.as_ref()).map_err(ApiErr::bad)?))
 }
 
 /// One view, drawn now.

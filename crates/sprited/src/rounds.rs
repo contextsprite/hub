@@ -444,6 +444,13 @@ mod tests {
         let subs = store.items_of("subscription", 10).unwrap();
         assert_eq!(subs.len(), 1, "{subs:?}");
         assert!(subs[0].1.contains("monthly"), "{subs:?}");
+        // The day page saved before the box had its own goes, once.
+        store.view_put("old-day", "Daily report", "", "{}", "<p></p>", "chat").unwrap();
+        crate::day::drop_saved(&store);
+        assert!(store.view("old-day").unwrap().is_none());
+        store.view_put("old-day", "Day overview", "", "{}", "<p></p>", "chat").unwrap();
+        assert!(store.view("old-day").unwrap().is_some());
+        store.view_remove("old-day").unwrap();
         // A page for them is among the views, made once: deleted, it stays gone.
         let page = crate::views::page(&hub, &person, &store, crate::money::PAGE).unwrap().unwrap();
         assert_eq!((page.info.title.as_str(), page.info.by.as_str()), ("Subscriptions", "box"));
