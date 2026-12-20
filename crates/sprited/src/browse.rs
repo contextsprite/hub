@@ -337,7 +337,7 @@ pub async fn task(
             .collect();
         let body = json!({
             "max_tokens": 2000,
-            "system": SYSTEM,
+            "system": format!("{SYSTEM} {}", crate::IN_ENGLISH),
             "messages": sent,
             "tools": tools,
             "tool_choice": { "type": "any" },

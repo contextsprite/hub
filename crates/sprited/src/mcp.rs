@@ -1812,7 +1812,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
     );
     let asked = Talk {
         by: "ask",
-        system,
+        system: format!("{system} {}", crate::IN_ENGLISH),
         messages: vec![json!({ "role": "user", "content": question })],
         only: Some(&ASK_TOOLS),
         writes: false,
@@ -1924,7 +1924,7 @@ pub async fn chat(
     );
     let asked = Talk {
         by: "chat",
-        system,
+        system: format!("{system} {}", crate::IN_ENGLISH),
         messages: messages
             .iter()
             .map(|s| {
@@ -1984,7 +1984,7 @@ pub async fn round(
     );
     let asked = Talk {
         by: "round",
-        system,
+        system: format!("{system} {}", crate::IN_ENGLISH),
         messages: vec![json!({ "role": "user", "content": found })],
         only: Some(&ROUND_TOOLS),
         writes: false,

@@ -478,7 +478,7 @@ impl<'a> Engine<'a> {
             "You answer one question for an automation a person set up on their own home box. Answer only from what you are given; where it does not say, answer null. Now is {}.",
             iso(&self.moment())
         );
-        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "system": system, "prompt": format!("{question}\n\n{given}"), "schema": shape });
+        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "system": format!("{system} {}", crate::IN_ENGLISH), "prompt": format!("{question}\n\n{given}"), "schema": shape });
         data.calling = Some(Calling {
             tool: MODEL.to_string(),
             input: input.to_string(),
