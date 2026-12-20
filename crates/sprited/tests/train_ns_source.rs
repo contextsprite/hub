@@ -255,7 +255,8 @@ async fn a_source_is_taken_from_a_file_in_the_data_folder() {
     let mut sources: Vec<SourceInfo> = Vec::new();
     for _ in 0..300 {
         sources = phone.get("/v1/sources").await;
-        if !sources.is_empty() {
+        // The box removes the file a moment after it has taken the source.
+        if !sources.is_empty() && !import.join("ns.json").exists() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
