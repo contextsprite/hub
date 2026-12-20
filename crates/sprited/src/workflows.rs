@@ -1717,6 +1717,9 @@ impl<'a> Engine<'a> {
     }
 }
 
+const DAY: u64 = 86_400;
+const WEEK: u64 = 7 * DAY;
+
 impl Hub {
     /// A workflow with everything a person needs to judge it: in words,
     /// as a diagram, its latest runs, and what lately would have started it.
@@ -1746,6 +1749,10 @@ impl Hub {
         let engine = Engine::new(store);
         let events: Vec<&Event> = w.start.on.iter().filter_map(|n| w.events.get(n)).filter(|e| e.item.is_some()).collect();
         let kinds: Vec<String> = events.iter().filter_map(|e| e.item.clone()).collect();
+        // How many of those were in the last week, and how much of that
+        // week the items looked at cover.
+        let now = crate::now();
+        let (mut lately, mut oldest) = (0u64, now);
         if !kinds.is_empty() {
             for hit in store.items_search("", &kinds, 0, 0, 200)? {
                 let Some((kind, title, at, _, payload)) = store.item(&hit.id)? else {
@@ -1753,12 +1760,52 @@ impl Hub {
                 };
                 let fields = item_fields(&kind, &title, at, &payload, &engine.zone);
                 info.looked_at += 1;
+                oldest = oldest.min(at);
                 if events.iter().any(|e| engine.is_event(e, &kind, &fields, &Fields::new())) && engine.capture(&w, &title, &fields, None).is_some() {
                     info.would_start_count += 1;
+                    if at + WEEK >= now {
+                        lately += 1;
+                    }
                     if info.would_start.len() < 5 {
                         info.would_start.push(title);
                     }
                 }
+            }
+        }
+        if info.waiting {
+            // What an assistant wrote runs without the person's yes,
+            // unless it is one of these.
+            let acting: Vec<String> = w
+                .tools()
+                .into_iter()
+                .filter(|t| tool_of(self, t).is_some_and(|(_, action)| action.approval != "never"))
+                .collect();
+            if !acting.is_empty() {
+                info.needs_yes.push(format!("it does things outside the box ({})", acting.join(", ")));
+            }
+            if !info.needs_model.is_empty() {
+                info.needs_yes.push("it has the model read what comes in".into());
+            }
+            if !info.replaces.is_empty() {
+                let name = store
+                    .workflows()?
+                    .into_iter()
+                    .find(|o| o.id == info.replaces)
+                    .map(|o| o.name)
+                    .unwrap_or_default();
+                info.needs_yes.push(format!("it takes the place of “{name}”"));
+            }
+            // More than once a day, over the days the items cover.
+            let days = if info.looked_at >= 200 {
+                (now.saturating_sub(oldest) / DAY).clamp(1, 7)
+            } else {
+                7
+            };
+            if lately > days {
+                info.needs_yes.push(format!(
+                    "it would have started {lately} times in the last {}",
+                    if days == 1 { "day".into() } else { format!("{days} days") }
+                ));
             }
         }
         Ok(Some(info))
@@ -1797,9 +1844,11 @@ impl Hub {
         Ok(())
     }
 
-    /// An assistant wrote a workflow. It is kept switched off until the
-    /// person reads it in the app and says yes; with `replaces`, it then
-    /// takes that workflow's place.
+    /// An assistant wrote a workflow. It is on at once, unless something
+    /// in it calls for the person's yes: it does things outside the box,
+    /// has the model read things, takes another workflow's place, or
+    /// would start more than once a day. Then it is kept switched off
+    /// until the person reads it in the app and says yes.
     pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &Value, by: &str, replaces: &str) -> Result<WorkflowInfo> {
         let w = self.workflow_read(store, def)?;
         let all = store.workflows()?;
@@ -1823,6 +1872,21 @@ impl Hub {
         self.workflow_keep(store, &all)?;
         let id = new_id("wf");
         store.workflow_propose(&id, &serde_json::to_string(&w)?, by, replaces)?;
+        let info = self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))?;
+        if info.needs_yes.is_empty() {
+            // Nothing in it calls for the person's yes: it is on at once,
+            // and they hear of it.
+            let _ = store.set_meta(&format!("wf_next:{id}"), "");
+            store.workflow_enable(&id, true)?;
+            self.tell(
+                person_id,
+                store,
+                &format!("{by} started a workflow for you"),
+                &format!("“{}” is on. Switch it off under Workflows if you do not want it.", w.name),
+                &format!("agent:{by}"),
+            )?;
+            return self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"));
+        }
         let what = if replaces.is_empty() {
             "wrote a workflow for you"
         } else {
@@ -1832,10 +1896,14 @@ impl Hub {
             person_id,
             store,
             &format!("{by} {what}"),
-            &format!("“{}” does nothing until you read it and switch it on, under Workflows.", w.name),
+            &format!(
+                "“{}” does nothing until you read it and switch it on, under Workflows. It waits because {}.",
+                w.name,
+                info.needs_yes.join(", and ")
+            ),
             &format!("agent:{by}"),
         )?;
-        self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
+        Ok(info)
     }
 
     /// The person adds a workflow themselves: it is on at once.

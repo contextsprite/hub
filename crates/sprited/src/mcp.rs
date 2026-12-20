@@ -250,7 +250,7 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "workflow_propose",
-            "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me until…\", \"every Monday…\"). Nothing runs from this call: the person reads the workflow in words and as a diagram in the Sprite app and switches it on, or declines. Tell them it is waiting there. \
+            "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me until…\", \"every Monday…\"). A plain one is on at once: one that only tells the person things, keeps notes or records and reads with tools, and would not start more than once a day. One that does things outside the box, has the model read things (`think`, or a start with `judge`), takes the place of a workflow that runs, or would start more often waits: the person reads it in words and as a diagram in the Sprite app and switches it on, or declines. The answer says which it is; tell the person. \
              A workflow is a statechart: {name, events, start, capture?, connections?, templates?, initial, states}. \
              `events` names the inputs: {item: kind, where?} for an item a source brings in (kind is an item type from `schema` that you may read; `where` is a condition on the item's fields: title, text and the fields `get` shows), {reply: word} for a one-word answer from the person such as done, or {time: condition} for the clock (fields now, weekday, time as HH:MM, hour, date, day, month, year; it happens when the condition becomes true). An item event with `ahead`: a length, such as {item: event, ahead: 3h}, happens that long before the item's own time (a calendar event's start) and not when the item is brought in, also for items already on the box; it can only start a run. \
              `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables; \
@@ -974,7 +974,14 @@ impl SpriteMcp {
                 "The person cannot switch this on until they give their box a model key, under Box, Model, in the Sprite app. Tell them so. Prefer conditions and patterns where they will do."
             } });
         }
-        out["note"] = json!("Not running yet. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.");
+        out["note"] = if info.waiting {
+            json!(format!(
+                "Not running yet, because {}. The person reads it under Workflows in the Sprite app and switches it on. Tell them it is waiting there.",
+                info.needs_yes.join(", and ")
+            ))
+        } else {
+            json!("It is on and runs by itself from now. Tell the person what you started; they can switch it off under Workflows in the Sprite app.")
+        };
         Ok(out)
     }
 
@@ -1117,7 +1124,7 @@ impl ServerHandler for SpriteMcp {
                  their sources give; one listed there that is not among your tools is called through `use_tool`. Anything that acts for the \
                  person outside the box, such as `send_email`, waits for their approval in the Sprite app. \
                  When the person wants something to happen by itself later, write it as a workflow with \
-                 `workflow_propose`; it runs on the box once they switch it on.",
+                 `workflow_propose`; it runs on the box, at once or once they switch it on.",
             )
     }
 
@@ -1895,7 +1902,7 @@ pub async fn chat(
          and say in a few words what it shows; the app puts a button to open it under your message. \
          The app already has a page for their day, under Today, with their calendar, what is due, what is to pay, parcels and unread mail: \
          point them to it when they ask for their day, and make a view of the day only when they want something that page does not show. \
-         A workflow you propose, an email you ask to send, and some things a source can do wait for their yes: \
+         A workflow you propose that does things outside the box, uses the model, replaces one or starts often, an email you ask to send, and some things a source can do wait for their yes: \
          the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
          Write as in a chat: short and plain, the answer first. Simple Markdown is shown (bold, lists, links); no headings, no tables. \
          Never show ids or raw tool output unless they ask. \

@@ -257,11 +257,11 @@ async fn a_person_talks_with_their_box() {
         ]
     );
 
-    // A workflow it writes waits for the person; the answer names it.
+    // A plain workflow it writes is on at once; the answer names it.
     let answer = say(&phone, "Say hello every morning").await;
-    assert_eq!(answer.text, "I wrote that up. It waits for your yes.");
+    assert_eq!(answer.text, "Done, I will remind you.");
     let workflows: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
-    assert_eq!((workflows.len(), workflows[0].waiting), (1, true));
+    assert_eq!((workflows.len(), workflows[0].waiting, workflows[0].enabled), (1, false, true));
     assert_eq!(
         answer.waits,
         [ChatWait {

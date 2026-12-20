@@ -369,7 +369,8 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
 
     // The assistant proposes; it is told what the checks would have caught.
     let proposed = agent.call("workflow_propose", json!({ "workflow": gym("At {arrived}") })).await;
-    assert!(proposed["state"].as_str().unwrap().starts_with("waiting"), "{proposed}");
+    // Nothing in this one calls for the person's yes: it is on at once.
+    assert_eq!(proposed["state"], "on", "{proposed}");
     assert!(
         proposed["in_words"]
             .as_str()
@@ -384,22 +385,13 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
     let id = proposed["id"].as_str().unwrap().to_string();
     let one = format!("/v1/workflows/{id}");
 
-    // The person hears of it, and sees it waiting, off, with the same preview.
+    // The person hears of it, and sees it on, with the same preview.
     until("the push", async || pushes.lock().unwrap().len(), |n| *n == 1).await;
     let notices: Vec<Notice> = phone.get("/v1/notices").await;
-    assert_eq!(notices[0].title, "claude wrote a workflow for you");
-    let waiting: WorkflowInfo = phone.get(&one).await;
-    assert!(waiting.waiting && !waiting.enabled);
-    assert_eq!((waiting.written_by.as_str(), waiting.would_start_count, waiting.looked_at), ("claude", 1, 2));
-
-    // Until they say yes, nothing starts it.
-    phone
-        .send("POST", &items, Some(fix("fix-3", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
-        .await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 0);
-    let on: WorkflowInfo = phone.post(&one, json!({ "enabled": true })).await;
-    assert!(on.enabled && !on.waiting);
+    assert_eq!(notices[0].title, "claude started a workflow for you");
+    let on: WorkflowInfo = phone.get(&one).await;
+    assert!(on.enabled && !on.waiting && on.needs_yes.is_empty());
+    assert_eq!((on.written_by.as_str(), on.would_start_count, on.looked_at), ("claude", 1, 2));
     phone
         .send("POST", &items, Some(fix("fix-4", now(), "Arrived at Gym", json!({ "arrived": "Gym" }))))
         .await;
@@ -418,7 +410,9 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
     assert!(said.contains("no workflow with id"), "{said}");
     let changed = agent.call("workflow_propose", json!({ "workflow": gym("Gym time"), "replaces": id })).await;
     let next = format!("/v1/workflows/{}", changed["id"].as_str().unwrap());
-    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    // The one that runs first, whichever the box lists first.
+    let mut all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    all.sort_by_key(|w| w.waiting);
     assert_eq!(
         all.iter().map(|w| (w.enabled, w.waiting, w.replaces.as_str())).collect::<Vec<_>>(),
         [(true, false, ""), (false, true, id.as_str())]
@@ -431,7 +425,9 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
         .await;
     assert_eq!(phone.send("GET", &next, None).await.0, 404);
     let next = format!("/v1/workflows/{}", again["id"].as_str().unwrap());
-    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    // The one that runs first, whichever the box lists first.
+    let mut all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    all.sort_by_key(|w| w.waiting);
     assert_eq!(
         all.iter().map(|w| (w.enabled, w.waiting, w.replaces.as_str())).collect::<Vec<_>>(),
         [(true, false, ""), (false, true, id.as_str())]

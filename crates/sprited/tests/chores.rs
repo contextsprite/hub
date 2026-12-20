@@ -184,8 +184,19 @@ async fn reminders_and_chores_start_workflows() {
         "name": "Chore done", "events": { "DONE": { "item": "chore", "where": { "field": "status", "value": "done", "op": "eq" } } },
         "start": { "on": ["DONE"] }, "initial": "END", "states": { "END": { "final": true } },
     });
+    // A plain one like this is on at once; the person can switch it off.
     let said = agent.call("workflow_propose", json!({ "workflow": simple })).await;
-    assert!(said.to_string().contains("Chore done"), "{said}");
+    assert!(said.to_string().contains("Chore done") && said["state"] == "on", "{said}");
+    let plain = said["id"].as_str().unwrap().to_string();
+    // One that has the model read things waits for the person's yes.
+    let mut simple = simple;
+    simple["name"] = json!("Big chore done");
+    simple["events"]["DONE"]["judge"] = json!("Is this a big chore?");
+    let said = agent.call("workflow_propose", json!({ "workflow": simple })).await;
+    assert!(
+        said["state"].as_str().unwrap().starts_with("waiting") && said["note"].as_str().unwrap().contains("model"),
+        "{said}"
+    );
     // A second one is not put beside one that still waits, unless it is
     // said to be another; a new try takes the first one's place.
     let first = said["id"].as_str().unwrap().to_string();
@@ -194,7 +205,7 @@ async fn reminders_and_chores_start_workflows() {
     let again = agent.call("workflow_propose", json!({ "workflow": simple, "replaces": first })).await;
     let other = agent.call("workflow_propose", json!({ "workflow": simple, "separate": true })).await;
     let listed = agent.call("workflows", json!({})).await.to_string();
-    assert!(!listed.contains(&first), "{listed}");
+    assert!(!listed.contains(&first) && listed.contains(&plain), "{listed}");
     assert!(
         listed.contains(again["id"].as_str().unwrap()) && listed.contains(other["id"].as_str().unwrap()),
         "{listed}"

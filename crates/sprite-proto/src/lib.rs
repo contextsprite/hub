@@ -1364,6 +1364,11 @@ pub struct WorkflowInfo {
     pub would_start_count: u64,
     #[serde(default)]
     pub looked_at: u64,
+    /// Only when one workflow is asked for, and only while it waits: why
+    /// it needs the person's yes, each reason as the end of a sentence
+    /// that begins "It waits because".
+    #[serde(default)]
+    pub needs_yes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
