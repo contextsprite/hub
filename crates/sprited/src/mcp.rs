@@ -279,7 +279,8 @@ fn tools() -> Vec<Tool> {
                         },
                         "required": ["name", "start", "initial", "states"]
                     },
-                    "replaces": { "type": "string", "description": "The id of a workflow this one should take the place of, from `workflows`." }
+                    "replaces": { "type": "string", "description": "The id of a workflow this one should take the place of, from `workflows`: one that runs, or one still waiting for the person's yes that this is a new try at." },
+                    "separate": { "type": "boolean", "description": "True when other workflows still wait for the person's yes and this is a different one, not a new try at one of them." }
                 },
                 "required": ["workflow"],
                 "additionalProperties": false
@@ -934,10 +935,25 @@ impl SpriteMcp {
             return Err("this workflow writes notes, and you may not write notes here".into());
         }
         let replaces = args.get("replaces").and_then(Value::as_str).unwrap_or("");
+        let all = caller.store.workflows().map_err(|e| e.to_string())?;
         if !replaces.is_empty() {
-            let all = caller.store.workflows().map_err(|e| e.to_string())?;
             if !all.iter().any(|w| w.id == replaces && Self::may_see(caller, &w.def).is_ok()) {
                 return Err(format!("no workflow with id {replaces}"));
+            }
+        } else if args.get("separate").and_then(Value::as_bool) != Some(true) {
+            // A second try at the same thing would otherwise wait beside
+            // the first, and the person is left with a row of them to read.
+            let waiting: Vec<String> = all
+                .iter()
+                .filter(|w| w.waiting && Self::may_see(caller, &w.def).is_ok())
+                .map(|w| format!("{} (“{}”)", w.id, w.name))
+                .collect();
+            if !waiting.is_empty() {
+                return Err(format!(
+                    "nothing was kept. These still wait for the person's yes: {}. If this one is a new try at one of them, propose it again with `replaces` set to that id, \
+                     and the earlier one goes. If it is a different workflow that should wait beside them, propose it again with `separate: true`.",
+                    waiting.join(", ")
+                ));
             }
         }
         let info = self

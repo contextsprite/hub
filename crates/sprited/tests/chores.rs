@@ -186,6 +186,19 @@ async fn reminders_and_chores_start_workflows() {
     });
     let said = agent.call("workflow_propose", json!({ "workflow": simple })).await;
     assert!(said.to_string().contains("Chore done"), "{said}");
+    // A second one is not put beside one that still waits, unless it is
+    // said to be another; a new try takes the first one's place.
+    let first = said["id"].as_str().unwrap().to_string();
+    let no = agent.refused("workflow_propose", json!({ "workflow": simple })).await;
+    assert!(no.contains(&first) && no.contains("replaces") && no.contains("separate: true"), "{no}");
+    let again = agent.call("workflow_propose", json!({ "workflow": simple, "replaces": first })).await;
+    let other = agent.call("workflow_propose", json!({ "workflow": simple, "separate": true })).await;
+    let listed = agent.call("workflows", json!({})).await.to_string();
+    assert!(!listed.contains(&first), "{listed}");
+    assert!(
+        listed.contains(again["id"].as_str().unwrap()) && listed.contains(other["id"].as_str().unwrap()),
+        "{listed}"
+    );
 
     // A chore every week, due an hour ago. Done, it is open again and due
     // a week after it was due; when and how often it was done is kept.
