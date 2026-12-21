@@ -328,7 +328,9 @@ impl Runtime {
         })
     }
 
-    /// Compile a component. This is the slow part; do it once.
+    /// Compile a component. This is the slow part; do it once. A component
+    /// that asks for something this box does not offer, as one built for a
+    /// newer box may, is refused here and not when it first runs.
     pub fn load(&self, wasm: &[u8]) -> anyhow::Result<Loaded> {
         #[cfg(feature = "test-hooks")]
         if let Some(dir) = &self.cache_dir {
@@ -343,18 +345,28 @@ impl Runtime {
                 // compatibility hash + source wasm SHA-256), and we deserialize
                 // those exact in-memory bytes.
                 if let Ok(component) = unsafe { Component::deserialize(&self.engine, &bytes[CACHE_HEADER_LEN..]) } {
+                    self.offered(&component)?;
                     return Ok(Loaded { component });
                 }
             }
             let component = Component::new(&self.engine, wasm).map_err(trap)?;
+            self.offered(&component)?;
             if let Ok(payload) = component.serialize() {
                 write_cache_entry(dir, &path, &key, &payload);
             }
             return Ok(Loaded { component });
         }
-        Ok(Loaded {
-            component: Component::new(&self.engine, wasm).map_err(trap)?,
-        })
+        let component = Component::new(&self.engine, wasm).map_err(trap)?;
+        self.offered(&component)?;
+        Ok(Loaded { component })
+    }
+
+    /// Refuse a component that asks for something this box does not offer.
+    fn offered(&self, component: &Component) -> anyhow::Result<()> {
+        self.linker
+            .instantiate_pre(component)
+            .map_err(|e| anyhow::anyhow!("it needs something this box does not offer; the box may need an update first: {e:#}"))?;
+        Ok(())
     }
 
     async fn start(&self, connector: &Loaded, grants: Grants, backend: Arc<dyn Backend>, ledger: Arc<Ledger>) -> anyhow::Result<(Store<Ctx>, Connector)> {
