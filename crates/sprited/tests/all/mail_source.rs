@@ -454,3 +454,110 @@ async fn older_and_archived_mail_is_found_on_the_server_and_kept() {
     let said = agent.refused("mail_search", json!({ "since": "March" })).await;
     assert!(said.contains("not a day"), "{said}");
 }
+
+/// A message with a statement and a note attached, and a logo shown in its text.
+fn with_attachments() -> String {
+    let csv = "date,description,amount\n2026-10-03,Shop,12.50\n2026-10-04,Cafe,3.00\n2026-10-09,Bar,4.50\n";
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 40]].concat();
+    format!(
+        "From: Samira Haddad <samira@example.org>\r\nTo: Noor <noor@example.org>\r\nSubject: Your statement\r\n\
+         Date: Tue, 01 Dec 2026 10:00:00 +0000\r\nMessage-ID: <statement@example.org>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"edge\"\r\n\r\n\
+         --edge\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe statement for October is attached.\r\n\
+         --edge\r\nContent-Type: text/csv; name=\"october.csv\"\r\nContent-Disposition: attachment; filename=\"october.csv\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --edge\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nContent-ID: <logo>\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --edge\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"../notes.txt\"\r\n\r\n\
+         The meter is read on 3 November.\r\n\
+         --edge--\r\n",
+        b64(csv.as_bytes()),
+        b64(&png)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_attached_to_a_message_is_brought_onto_the_box_and_read_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MailServer::start(USER, PASSWORD, &[message("First", "Hello there."), with_attachments()]).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"))),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let grants = ["email", "plugin:mail"]
+        .iter()
+        .map(|kind| Grant {
+            kind: kind.to_string(),
+            access: "read".into(),
+        })
+        .collect();
+    let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "claude".into(), grants }).await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let source: SourceInfo = phone
+        .post(
+            "/v1/sources",
+            json!({ "connector": "mail", "settings": { "user": USER, "password": PASSWORD, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor", "list_days": "0" } }),
+        )
+        .await;
+    until(
+        "the inbox",
+        async || phone.get::<SourceInfo>(&format!("/v1/sources/{}", source.id)).await,
+        |s| s.items >= 2,
+    )
+    .await;
+
+    // The email says what is attached; the files themselves are still with the mail server.
+    let named = agent
+        .call(
+            "query",
+            json!({ "sql": "SELECT attachment_names FROM email WHERE message_id = 'statement@example.org'" }),
+        )
+        .await["rows"][0][0]
+        .clone();
+    assert_eq!(named, json!("october.csv, ../notes.txt"));
+
+    // Asked for, they are fetched and the box reads them as it reads a file handed over.
+    let attached = agent.call("mail_attachments", json!({ "message_id": "<statement@example.org>" })).await;
+    let files = attached["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{attached}");
+    assert_eq!(
+        (files[0]["name"].as_str(), files[0]["kind"].as_str()),
+        (Some("october.csv"), Some("CSV")),
+        "{attached}"
+    );
+    assert!(files[0]["about"].as_str().unwrap().contains("3 lines with a date and an amount"), "{attached}");
+    assert_eq!(files[1]["kind"], "text", "{attached}");
+    assert!(attached["left_out"].is_null(), "{attached}");
+    // The box keeps them under their names alone, as they were sent.
+    let kept: FileDown = phone.get(&format!("/v1/files/{}", files[0]["file"].as_str().unwrap())).await;
+    assert_eq!(kept.name, "october.csv");
+    assert!(
+        String::from_utf8(unb64(&kept.data).unwrap())
+            .unwrap()
+            .starts_with("date,description,amount\n2026-10-03,Shop,12.50")
+    );
+    let kept: FileDown = phone.get(&format!("/v1/files/{}", files[1]["file"].as_str().unwrap())).await;
+    assert_eq!(kept.name, "notes.txt");
+    assert_eq!(
+        String::from_utf8(unb64(&kept.data).unwrap()).unwrap().trim(),
+        "The meter is read on 3 November."
+    );
+
+    // Asked again, the same files are named and nothing is fetched twice.
+    let asked = server.mailbox.searched.lock().unwrap().len();
+    let again = agent.call("mail_attachments", json!({ "message_id": "statement@example.org" })).await;
+    assert_eq!((again["remembered"].as_bool(), &again["files"]), (Some(true), &attached["files"]), "{again}");
+    assert_eq!(server.mailbox.searched.lock().unwrap().len(), asked);
+
+    // A message with nothing attached says so; one the server does not have is refused.
+    let none = agent.call("mail_attachments", json!({ "message_id": "first@example.org" })).await;
+    assert!(
+        none["files"].as_array().unwrap().is_empty() && none["note"].as_str().unwrap().contains("Nothing is attached"),
+        "{none}"
+    );
+    let said = agent.refused("mail_attachments", json!({ "message_id": "nobody@example.org" })).await;
+    assert!(said.contains("no message with that"), "{said}");
+}
