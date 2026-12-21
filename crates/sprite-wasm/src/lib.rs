@@ -27,9 +27,10 @@ wasmtime::component::bindgen!({
     exports: { default: async | store },
 });
 
+pub use sprite::host::files::Kept;
 pub use sprite::host::items::Item;
 pub use sprite::host::log::Level;
-use sprite::host::{connection, http, items, log, plugins, secrets, state};
+use sprite::host::{connection, files, http, items, log, plugins, secrets, state};
 
 /// What a connector may do, from its manifest and the person's approval.
 #[derive(Clone, Debug, Default)]
@@ -55,6 +56,11 @@ pub trait Backend: Send + Sync + 'static {
     fn put(&self, kind: &str, items: Vec<Item>) -> Result<(), String>;
     /// Drop the items of this type whose ids are not listed.
     fn keep(&self, kind: &str, ids: Vec<String>) -> Result<(), String>;
+    /// Take a file the connector hands over, and say what was made of it.
+    /// May be slow, as reading a large PDF is: it is not run on the async side.
+    fn file(&self, _name: &str, _body: Vec<u8>) -> Result<Kept, String> {
+        Err("this box keeps no files from plugins".into())
+    }
     fn secret(&self, name: &str) -> Option<String>;
     fn state_get(&self, key: &str) -> Option<String>;
     fn state_set(&self, key: &str, value: &str);
@@ -132,6 +138,7 @@ impl Runtime {
         connection::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         http::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         items::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
+        files::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         secrets::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         state::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         log::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
@@ -636,6 +643,29 @@ impl<T> items::HostWithStore<T> for SpriteHost {
 
 impl items::Host for Ctx {}
 
+/// The most one file a connector hands over may be, in bytes.
+pub const FILE_MOST: usize = 8 * 1024 * 1024;
+
+impl<T> files::HostWithStore<T> for SpriteHost {
+    async fn put(accessor: &Accessor<T, Self>, name: String, body: Vec<u8>) -> wasmtime::Result<Result<Kept, String>> {
+        let (allowed, backend) = accessor.with(|mut access| {
+            let ctx = access.get();
+            (ctx.grants.writes.iter().any(|kind| kind == "file"), ctx.backend.clone())
+        });
+        if !allowed {
+            return Ok(Err("this connector is not allowed to hand over files".into()));
+        }
+        if body.len() > FILE_MOST {
+            return Ok(Err(format!("{name} is larger than the {} MB a file may be", FILE_MOST >> 20)));
+        }
+        // Reading a file can take seconds: off the async side.
+        let kept = tokio::task::spawn_blocking(move || backend.file(&name, body)).await;
+        Ok(kept.unwrap_or_else(|_| Err("the box could not read that file".into())))
+    }
+}
+
+impl files::Host for Ctx {}
+
 impl<T> plugins::HostWithStore<T> for SpriteHost {
     async fn call(accessor: &Accessor<T, Self>, plugin: String, action: String, input: String) -> wasmtime::Result<Result<String, String>> {
         let backend = accessor.with(|mut access| access.get().backend.clone());
@@ -675,6 +705,8 @@ pub struct MemoryBackend {
     pub secrets: HashMap<String, String>,
     pub state: std::sync::Mutex<HashMap<String, String>>,
     pub items: std::sync::Mutex<Vec<(String, Item)>>,
+    /// The files handed over: each one's name and bytes.
+    pub files: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
     pub log: std::sync::Mutex<Vec<String>>,
     pub changed: tokio::sync::Notify,
 }
@@ -689,6 +721,16 @@ impl Backend for MemoryBackend {
     fn keep(&self, kind: &str, ids: Vec<String>) -> Result<(), String> {
         self.items.lock().unwrap().retain(|(k, item)| k != kind || ids.contains(&item.id));
         Ok(())
+    }
+
+    fn file(&self, name: &str, body: Vec<u8>) -> Result<Kept, String> {
+        let mut files = self.files.lock().unwrap();
+        files.push((name.to_string(), body));
+        Ok(Kept {
+            id: format!("file-{}", files.len()),
+            kind: name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or("file".into()),
+            about: String::new(),
+        })
     }
 
     fn secret(&self, name: &str) -> Option<String> {

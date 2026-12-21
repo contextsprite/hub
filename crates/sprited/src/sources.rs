@@ -237,6 +237,26 @@ impl Backend for StoreBackend {
         Ok(())
     }
 
+    /// A file the plugin hands over is read as one the person hands over
+    /// in a conversation, and kept as the browser's downloads are.
+    fn file(&self, name: &str, body: Vec<u8>) -> std::result::Result<sprite_wasm::Kept, String> {
+        // Only the name: nothing of a path a sender may have written.
+        let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+        let name = if name.is_empty() { "file".to_string() } else { name };
+        let read = crate::files::read(&name, &body, "");
+        let file = self
+            .store
+            .file_add(&name, &read.kind, &body, &read.text, &read.about)
+            .and_then(|file| self.store.file_keep(&file.id).map(|_| file))
+            .map_err(|e| format!("the box could not keep {name}: {e}"))?;
+        Ok(sprite_wasm::Kept {
+            id: file.id,
+            kind: file.kind,
+            about: file.about,
+        })
+    }
+
     fn secret(&self, name: &str) -> Option<String> {
         self.settings.get(name).cloned()
     }

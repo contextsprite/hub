@@ -186,6 +186,11 @@ async fn serve_imap(listener: TcpListener, mailbox: Arc<Mailbox>) {
                             out.extend(b")\r\n");
                         }
                         for (seq, (uid, raw)) in mails.iter().enumerate().filter(|(_, m)| !heads && set.contains(&m.0)) {
+                            // Asked only how large it is.
+                            if !rest.contains("BODY") {
+                                out.extend(format!("* {} FETCH (UID {uid} RFC822.SIZE {})\r\n", seq + 1, raw.len()).into_bytes());
+                                continue;
+                            }
                             let part = &raw.as_bytes()[..raw.len().min(limit)];
                             out.extend(
                                 format!(
