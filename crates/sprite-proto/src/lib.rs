@@ -1339,6 +1339,142 @@ pub struct ModelSet {
     pub model: Option<String>,
 }
 
+/// One request to a model and how it went. The box keeps the latest 5000,
+/// each with the model's answer, so it can be seen which kinds of work
+/// need which model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCall {
+    pub id: u64,
+    pub at: u64,
+    /// What it was for: `chat`, `ask`, `fill`, `round`, `browse` or
+    /// `workflow:<id>`.
+    pub task: String,
+    /// For a workflow, which kind of question: `start` (reading the item
+    /// that starts a run), `judge` or `think`. Empty otherwise.
+    #[serde(default)]
+    pub step: String,
+    /// The calls of one answer, one browser task or one workflow run share this.
+    #[serde(default)]
+    pub run: String,
+    /// The model that answered; the one asked when none did.
+    pub model: String,
+    /// Who makes it, as a name.
+    #[serde(default)]
+    pub maker: String,
+    /// Everything the model read, in tokens, what it read from a cache included.
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    /// The part of `tokens_in` read from a cache.
+    #[serde(default)]
+    pub cached: u64,
+    /// From sending the request to having the answer, in milliseconds.
+    #[serde(default)]
+    pub took_ms: u64,
+    /// Why the model stopped, in its service's word: `end_turn`,
+    /// `tool_use`, `max_tokens`, `refusal`.
+    #[serde(default)]
+    pub stop: String,
+    pub ok: bool,
+    /// Why not, when it did not go well.
+    #[serde(default)]
+    pub error: String,
+    /// The tools the model asked for in its answer, by name.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// It was asked a second time without its photos.
+    #[serde(default)]
+    pub again: bool,
+    /// How long the request was, in bytes: for a conversation, its tools
+    /// and photos included.
+    #[serde(default)]
+    pub sent_chars: u64,
+}
+
+/// One request to a model with what the model answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCallFull {
+    pub call: ModelCall,
+    /// The answer, as the model gave it. Long ones are kept up to 50,000 characters.
+    pub answer: String,
+}
+
+/// What one kind of work used of one model on one day. Kept for good.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUse {
+    /// The day, as `2026-12-22`, in UTC.
+    pub day: String,
+    pub task: String,
+    #[serde(default)]
+    pub step: String,
+    pub model: String,
+    pub calls: u64,
+    /// How many of them did not go well.
+    #[serde(default)]
+    pub failed: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    #[serde(default)]
+    pub cached: u64,
+    /// The time all of them took together, in milliseconds.
+    #[serde(default)]
+    pub took_ms: u64,
+}
+
+/// The machine the box runs on, as far as the box can tell from inside.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// The processor's kind: `aarch64`, `x86_64`.
+    pub arch: String,
+    /// The processor's name, where the machine gives one.
+    #[serde(default)]
+    pub cpu: String,
+    /// The processors the box may use.
+    pub cores: u32,
+    /// The machine's name, where it gives one: `Raspberry Pi 5 Model B Rev 1.1`.
+    #[serde(default)]
+    pub device: String,
+    /// The kernel's version.
+    #[serde(default)]
+    pub kernel: String,
+    /// Whether the box runs in a container.
+    #[serde(default)]
+    pub container: bool,
+    /// The machine's memory, in MB.
+    pub memory_mb: u64,
+    /// The memory the box may use, in MB: less than the machine's when a
+    /// container limits it.
+    pub memory_usable_mb: u64,
+    /// The memory free for use right now, in MB.
+    #[serde(default)]
+    pub memory_free_mb: u64,
+    /// Where the box keeps its data: all of it and what is free, in MB.
+    #[serde(default)]
+    pub disk_mb: u64,
+    #[serde(default)]
+    pub disk_free_mb: u64,
+    /// Graphics processors the box can see.
+    #[serde(default)]
+    pub accelerators: Vec<Accelerator>,
+    /// What size of model this machine could run by itself: `none`,
+    /// `small` (a few GB, slowly, on the processor) or `large` (on a
+    /// graphics processor with 8 GB or more of its own).
+    pub local_models: String,
+}
+
+/// A graphics processor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accelerator {
+    /// `NVIDIA`, `AMD`, `Intel`, or the maker's number.
+    pub maker: String,
+    #[serde(default)]
+    pub name: String,
+    /// Its own memory in MB; 0 when it shares the machine's or does not say.
+    #[serde(default)]
+    pub memory_mb: u64,
+}
+
 /// The person's answer to a run that waits for one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReply {

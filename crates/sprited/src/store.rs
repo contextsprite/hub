@@ -302,6 +302,18 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
                state TEXT NOT NULL, tokens INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS model_calls (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, task TEXT NOT NULL, step TEXT NOT NULL,
+               run TEXT NOT NULL, model TEXT NOT NULL, maker TEXT NOT NULL, tokens_in INTEGER NOT NULL,
+               tokens_out INTEGER NOT NULL, cached INTEGER NOT NULL, took_ms INTEGER NOT NULL, stop TEXT NOT NULL,
+               ok INTEGER NOT NULL, error TEXT NOT NULL, tools TEXT NOT NULL, again INTEGER NOT NULL,
+               sent_chars INTEGER NOT NULL, answer TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS model_calls_task ON model_calls(task, id);
+             CREATE TABLE IF NOT EXISTS model_use (
+               day TEXT NOT NULL, task TEXT NOT NULL, step TEXT NOT NULL, model TEXT NOT NULL,
+               calls INTEGER NOT NULL, failed INTEGER NOT NULL, tokens_in INTEGER NOT NULL,
+               tokens_out INTEGER NOT NULL, cached INTEGER NOT NULL, took_ms INTEGER NOT NULL,
+               PRIMARY KEY (day, task, step, model));
              CREATE TABLE IF NOT EXISTS graph_entity (
                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
              CREATE TABLE IF NOT EXISTS graph_link (
@@ -1614,6 +1626,130 @@ impl Store {
         Ok(n > 0)
     }
 
+    // ---- what the model was asked ----
+
+    /// Keep one request to a model with its answer, and add it to the
+    /// day's use. The latest 5000 requests are kept; the days' use stays.
+    pub fn model_call_add(&self, call: &sprite_proto::ModelCall, answer: &str) -> Result<()> {
+        let kept: String = answer.chars().take(50_000).collect();
+        let db = self.db();
+        db.execute(
+            "INSERT INTO model_calls (at, task, step, run, model, maker, tokens_in, tokens_out, cached, took_ms, stop, ok, error, tools, again, sent_chars, answer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                call.at as i64,
+                call.task,
+                call.step,
+                call.run,
+                call.model,
+                call.maker,
+                call.tokens_in as i64,
+                call.tokens_out as i64,
+                call.cached as i64,
+                call.took_ms as i64,
+                call.stop,
+                call.ok as i64,
+                call.error,
+                serde_json::to_string(&call.tools)?,
+                call.again as i64,
+                call.sent_chars as i64,
+                kept
+            ],
+        )?;
+        db.execute("DELETE FROM model_calls WHERE id <= ?1", [db.last_insert_rowid() - 5000])?;
+        let day = chrono::DateTime::from_timestamp(call.at as i64, 0)
+            .unwrap_or_default()
+            .format("%Y-%m-%d")
+            .to_string();
+        db.execute(
+            "INSERT INTO model_use (day, task, step, model, calls, failed, tokens_in, tokens_out, cached, took_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (day, task, step, model) DO UPDATE SET calls = calls + 1, failed = failed + excluded.failed,
+               tokens_in = tokens_in + excluded.tokens_in, tokens_out = tokens_out + excluded.tokens_out,
+               cached = cached + excluded.cached, took_ms = took_ms + excluded.took_ms",
+            params![
+                day,
+                call.task,
+                call.step,
+                call.model,
+                !call.ok as i64,
+                call.tokens_in as i64,
+                call.tokens_out as i64,
+                call.cached as i64,
+                call.took_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The latest requests to a model, newest first; of one kind of work
+    /// when `task` is given.
+    pub fn model_calls(&self, limit: usize, task: Option<&str>) -> Result<Vec<sprite_proto::ModelCall>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {MODEL_CALL} FROM model_calls WHERE ?2 = '' OR task = ?2 ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64, task.unwrap_or("")], model_call)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The number of the latest request to a model; 0 before the first.
+    pub fn model_call_latest(&self) -> u64 {
+        self.db()
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM model_calls", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64
+    }
+
+    /// The tokens, in and out, of one kind of work's requests after a
+    /// request's number.
+    pub fn model_tokens_after(&self, task: &str, after: u64) -> u64 {
+        self.db()
+            .query_row(
+                "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) FROM model_calls WHERE task = ?1 AND id > ?2",
+                params![task, after as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    /// One request to a model, with its answer.
+    pub fn model_call(&self, id: u64) -> Result<Option<sprite_proto::ModelCallFull>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db()
+            .query_row(&format!("SELECT {MODEL_CALL}, answer FROM model_calls WHERE id = ?1"), [id as i64], |r| {
+                Ok(sprite_proto::ModelCallFull {
+                    call: model_call(r)?,
+                    answer: r.get(17)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// What the model was used for, day by day, from a day on (`2026-12-01`), newest first.
+    pub fn model_use(&self, from_day: &str) -> Result<Vec<sprite_proto::ModelUse>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT day, task, step, model, calls, failed, tokens_in, tokens_out, cached, took_ms FROM model_use
+             WHERE day >= ?1 ORDER BY day DESC, tokens_in + tokens_out DESC",
+        )?;
+        let rows = stmt.query_map([from_day], |r| {
+            Ok(sprite_proto::ModelUse {
+                day: r.get(0)?,
+                task: r.get(1)?,
+                step: r.get(2)?,
+                model: r.get(3)?,
+                calls: r.get::<_, i64>(4)? as u64,
+                failed: r.get::<_, i64>(5)? as u64,
+                tokens_in: r.get::<_, i64>(6)? as u64,
+                tokens_out: r.get::<_, i64>(7)? as u64,
+                cached: r.get::<_, i64>(8)? as u64,
+                took_ms: r.get::<_, i64>(9)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- what the box did by itself ----
 
     /// Keep what a round by the box itself came to.
@@ -2162,6 +2298,30 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+const MODEL_CALL: &str = "id, at, task, step, run, model, maker, tokens_in, tokens_out, cached, took_ms, stop, ok, error, tools, again, sent_chars";
+
+fn model_call(r: &rusqlite::Row) -> rusqlite::Result<sprite_proto::ModelCall> {
+    Ok(sprite_proto::ModelCall {
+        id: r.get::<_, i64>(0)? as u64,
+        at: r.get::<_, i64>(1)? as u64,
+        task: r.get(2)?,
+        step: r.get(3)?,
+        run: r.get(4)?,
+        model: r.get(5)?,
+        maker: r.get(6)?,
+        tokens_in: r.get::<_, i64>(7)? as u64,
+        tokens_out: r.get::<_, i64>(8)? as u64,
+        cached: r.get::<_, i64>(9)? as u64,
+        took_ms: r.get::<_, i64>(10)? as u64,
+        stop: r.get(11)?,
+        ok: r.get::<_, i64>(12)? != 0,
+        error: r.get(13)?,
+        tools: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
+        again: r.get::<_, i64>(15)? != 0,
+        sent_chars: r.get::<_, i64>(16)? as u64,
+    })
 }
 
 fn access_entry(r: &rusqlite::Row) -> rusqlite::Result<AccessEntry> {

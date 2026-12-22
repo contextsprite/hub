@@ -172,7 +172,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
             }
         }
     }
-    let before = crate::model::used(&store);
+    let before = store.model_call_latest();
     let told: Mutex<String> = Mutex::new(String::new());
     let tell = {
         let (hub, store, told) = (hub.clone(), store.clone(), &told);
@@ -192,7 +192,9 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         }
     };
     let answer = crate::mcp::round(hub.clone(), person_id, store.clone(), &shown, tell).await;
-    let tokens = crate::model::used(&store).saturating_sub(before);
+    // Only this round's own requests: a conversation going on at the
+    // same time is not counted with it.
+    let tokens = store.model_tokens_after("round", before);
     let thread = told.lock().unwrap().clone();
     match answer {
         Ok((said, steps)) => keep(&found, &said, &crate::chat::names(&steps), &thread, "", tokens),

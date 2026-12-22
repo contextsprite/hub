@@ -4,7 +4,7 @@
 //! check cannot. Everything sent to the model is kept, word for word, in
 //! the person's access log.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -31,6 +31,76 @@ const KEY_MISTRAL: &str = "model_key_mistral";
 const NAME: &str = "model_name";
 const TROUBLE: &str = "model_trouble";
 const USED: &str = "model_tokens";
+
+/// What a request to the model is for. It is kept with how the request
+/// went, so it can be seen which kinds of work need which model.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Asked<'a> {
+    /// `chat`, `ask`, `fill`, `round`, `browse` or `workflow:<id>`.
+    pub task: &'a str,
+    /// For a workflow, which kind of question: `start`, `judge` or `think`.
+    pub step: &'a str,
+    /// The same for all requests of one answer, one browser task or one run.
+    pub run: &'a str,
+}
+
+/// A name for the requests that belong together, made new each time.
+pub fn run_name() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{:x}-{:x}", crate::now(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Keep how one request went. `answer` is what the service gave, in the
+/// shape of a Messages answer; `unusable` says why an answer that came
+/// could still not be used.
+#[allow(clippy::too_many_arguments)]
+fn record(
+    store: &Store,
+    asked: &Asked<'_>,
+    model: &str,
+    began: Instant,
+    sent: usize,
+    again: bool,
+    answer: &std::result::Result<Value, String>,
+    unusable: Option<&str>,
+) {
+    let none = Value::Null;
+    let body = answer.as_ref().unwrap_or(&none);
+    let count = |name: &str| body["usage"][name].as_u64().unwrap_or(0);
+    let cached = count("cache_read_input_tokens");
+    let answered = body["model"].as_str().unwrap_or(model);
+    let call = sprite_proto::ModelCall {
+        id: 0,
+        at: crate::now(),
+        task: asked.task.to_string(),
+        step: asked.step.to_string(),
+        run: asked.run.to_string(),
+        model: answered.to_string(),
+        maker: if mistral(answered) { "Mistral" } else { "Anthropic" }.to_string(),
+        tokens_in: count("input_tokens") + count("cache_creation_input_tokens") + cached,
+        tokens_out: count("output_tokens"),
+        cached,
+        took_ms: began.elapsed().as_millis() as u64,
+        stop: body["stop_reason"].as_str().unwrap_or("").to_string(),
+        ok: answer.is_ok() && unusable.is_none(),
+        error: unusable.or(answer.as_ref().err().map(String::as_str)).unwrap_or("").to_string(),
+        tools: body["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .filter_map(|b| b["name"].as_str().map(str::to_string))
+            .collect(),
+        again,
+        sent_chars: sent as u64,
+    };
+    let said = if body["content"].is_null() {
+        String::new()
+    } else {
+        body["content"].to_string()
+    };
+    let _ = store.model_call_add(&call, &said);
+}
 
 /// Model tokens this box has used in conversations with tools, ever.
 pub fn used(store: &Store) -> u64 {
@@ -229,70 +299,6 @@ pub fn from_mistral(answer: &Value) -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_conversation_with_tools_goes_to_mistral_and_back() {
-        let body = json!({
-            "model": "mistral-large-latest", "max_tokens": 4000, "system": "You are the box.", "output_config": { "effort": "low" },
-            "tools": [{ "name": "search", "description": "Search.", "input_schema": { "type": "object", "properties": { "query": { "type": "string" } } } }],
-            "messages": [
-                { "role": "user", "content": "Any mail from Anna?" },
-                { "role": "assistant", "content": [{ "type": "text", "text": "Looking." }, { "type": "tool_use", "id": "abc123XYZ", "name": "search", "input": { "query": "Anna" } }] },
-                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "abc123XYZ", "content": "One: Lunch?" }] },
-            ],
-        });
-        let sent = to_mistral(&body);
-        assert_eq!(sent.get("output_config"), None);
-        assert_eq!(sent["tools"][0]["function"]["parameters"]["properties"]["query"]["type"], "string");
-        let roles: Vec<&str> = sent["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
-        assert_eq!(sent["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"query\":\"Anna\"}");
-        assert_eq!(
-            sent["messages"][3],
-            json!({ "role": "tool", "tool_call_id": "abc123XYZ", "name": "search", "content": "One: Lunch?" })
-        );
-
-        let back = from_mistral(&json!({
-            "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": "",
-                "tool_calls": [{ "id": "D681PevKs", "type": "function", "function": { "name": "get", "arguments": "{\"id\": \"m1\"}" } }] } }],
-            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
-        }));
-        assert_eq!(back["stop_reason"], "tool_use");
-        assert_eq!(
-            back["content"],
-            json!([{ "type": "tool_use", "id": "D681PevKs", "name": "get", "input": { "id": "m1" } }])
-        );
-        assert_eq!(
-            (back["usage"]["input_tokens"].as_u64(), back["usage"]["output_tokens"].as_u64()),
-            (Some(10), Some(5))
-        );
-        // A photo goes to Mistral as a picture in the message; taken out, a line says so.
-        let shown = json!({ "model": "mistral-small-latest", "max_tokens": 100, "messages": [{ "role": "user", "content": [
-            { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "AAAA" } },
-            { "type": "text", "text": "What is this?" },
-        ] }] });
-        assert_eq!(
-            to_mistral(&shown)["messages"][0]["content"],
-            json!([{ "type": "text", "text": "What is this?" }, { "type": "image_url", "image_url": "data:image/jpeg;base64,AAAA" }])
-        );
-        let plain = without_photos(&shown).unwrap();
-        assert_eq!(plain["messages"][0]["content"].as_array().unwrap().len(), 2);
-        assert!(!plain.to_string().contains("AAAA") && plain.to_string().contains("could not be shown it"));
-        assert_eq!(without_photos(&body), None);
-
-        let said = from_mistral(
-            &json!({ "choices": [{ "finish_reason": "stop", "message": { "content": [{ "type": "text", "text": "Yes, one." }], "tool_calls": null } }] }),
-        );
-        assert_eq!(
-            (said["stop_reason"].as_str(), said["content"][0]["text"].as_str()),
-            (Some("end_turn"), Some("Yes, one."))
-        );
-    }
-}
-
 impl Hub {
     pub fn model_info(&self, store: &Store) -> ModelInfo {
         ModelInfo {
@@ -383,18 +389,22 @@ impl Hub {
 
     /// One turn with the model, for a conversation that uses tools: the
     /// body is a Messages request without its model. Whoever calls keeps
-    /// the log of what is sent.
-    pub async fn model_turn(&self, store: &Store, mut body: Value) -> std::result::Result<Value, String> {
+    /// the log of what is sent; how the request went is kept here.
+    pub async fn model_turn(&self, store: &Store, asked: &Asked<'_>, mut body: Value) -> std::result::Result<Value, String> {
         let key = key(store).ok_or("this box has no model key")?;
         let model = name(store);
         body["model"] = json!(model);
+        let began = Instant::now();
         let mut result = self.turn_once(&key, &model, &body).await;
         // A request the service will not take, with photos in it: the
         // model may be one that takes no pictures. Ask again without them.
+        let mut again = false;
         if let (Err((400 | 413 | 422, _)), Some(plain)) = (&result, without_photos(&body)) {
+            again = true;
             result = self.turn_once(&key, &model, &plain).await;
         }
         let result = result.map_err(|(_, why)| why);
+        record(store, asked, &model, began, body.to_string().len(), again, &result, None);
         let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
         if let Ok(answer) = &result {
             let took = answer["usage"]["input_tokens"].as_u64().unwrap_or(0) + answer["usage"]["output_tokens"].as_u64().unwrap_or(0);
@@ -440,78 +450,51 @@ impl Hub {
     }
 
     /// Ask the model one question and have its answer in the given shape.
-    /// `by` says what asked, for the access log; what is sent is kept there.
-    pub async fn model_ask(&self, store: &Store, by: &str, system: &str, prompt: &str, schema: &Value) -> std::result::Result<Value, String> {
+    /// `asked` says what asks, for the access log, where what is sent is
+    /// kept; how the request went is kept too.
+    pub async fn model_ask(&self, store: &Store, asked: &Asked<'_>, system: &str, prompt: &str, schema: &Value) -> std::result::Result<Value, String> {
         let key = key(store).ok_or("this box has no model key")?;
         let model = name(store);
         let prompt: String = prompt.chars().take(MOST).collect();
-        if mistral(&model) {
-            let body = json!({
-                "model": model,
-                "max_tokens": 16000,
-                "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
-                "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema, "strict": true } },
-            });
-            let result: std::result::Result<Value, String> = async {
-                let answer = self
-                    .http
-                    .post(format!("{}/v1/chat/completions", mistral_base()))
-                    .bearer_auth(&key)
-                    .timeout(Duration::from_secs(150))
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|_| "could not reach the model's service".to_string())?;
-                let status = answer.status().as_u16();
-                let body: Value = answer
-                    .json()
-                    .await
-                    .map_err(|_| "the model's service sent something that is not an answer".to_string())?;
-                if status != 200 {
-                    return Err(said(status, &body));
-                }
-                if body["choices"][0]["finish_reason"] == "length" {
-                    return Err("the model's answer was cut short".into());
-                }
-                let text = words(&body["choices"][0]["message"]["content"]);
-                if text.is_empty() {
-                    return Err("the model gave no answer".into());
-                }
-                serde_json::from_str(&text).map_err(|_| "the model's answer was not in the shape asked for".to_string())
-            }
-            .await;
-            let sent = format!("{system}\n\n{prompt}");
-            let _ = store.log_access("model", &model, by, &prompt.chars().take(120).collect::<String>(), result.is_ok(), &sent);
-            let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
-            return result;
-        }
-        let mut body = json!({
-            "model": model,
-            "max_tokens": 16000,
-            "system": system,
-            "messages": [{ "role": "user", "content": prompt }],
-            "output_config": { "effort": "low", "format": { "type": "json_schema", "schema": schema } },
-        });
-        // Should the model decline, its service may ask another in the same
-        // call. The smallest model has no such fallback.
-        let fallback = !model.contains("haiku");
-        if fallback {
-            body["fallbacks"] = json!("default");
-        }
         let sent = format!("{system}\n\n{prompt}");
-        let result: std::result::Result<Value, String> = async {
-            let answer = self
-                .http
-                .post(format!("{}/v1/messages", base()))
-                .header("x-api-key", &key)
-                .header("anthropic-version", VERSION)
-                .timeout(Duration::from_secs(150));
-            let answer = if fallback {
-                answer.header("anthropic-beta", "server-side-fallback-2026-07-01")
+        let began = Instant::now();
+        // The service's answer as a Messages answer, whoever made the model.
+        let answer: std::result::Result<Value, String> = async {
+            let ask = if mistral(&model) {
+                let body = json!({
+                    "model": model,
+                    "max_tokens": 16000,
+                    "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
+                    "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema, "strict": true } },
+                });
+                self.http.post(format!("{}/v1/chat/completions", mistral_base())).bearer_auth(&key).json(&body)
             } else {
-                answer
+                let mut body = json!({
+                    "model": model,
+                    "max_tokens": 16000,
+                    "system": system,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "output_config": { "effort": "low", "format": { "type": "json_schema", "schema": schema } },
+                });
+                let ask = self
+                    .http
+                    .post(format!("{}/v1/messages", base()))
+                    .header("x-api-key", &key)
+                    .header("anthropic-version", VERSION);
+                // Should the model decline, its service may ask another in the
+                // same call. The smallest model has no such fallback.
+                if model.contains("haiku") {
+                    ask.json(&body)
+                } else {
+                    body["fallbacks"] = json!("default");
+                    ask.header("anthropic-beta", "server-side-fallback-2026-07-01").json(&body)
+                }
             };
-            let answer = answer.json(&body).send().await.map_err(|_| "could not reach the model's service".to_string())?;
+            let answer = ask
+                .timeout(Duration::from_secs(150))
+                .send()
+                .await
+                .map_err(|_| "could not reach the model's service".to_string())?;
             let status = answer.status().as_u16();
             let body: Value = answer
                 .json()
@@ -520,8 +503,12 @@ impl Hub {
             if status != 200 {
                 return Err(said(status, &body));
             }
+            Ok(if mistral(&model) { from_mistral(&body) } else { body })
+        }
+        .await;
+        let result = answer.clone().and_then(|body| {
             match body["stop_reason"].as_str() {
-                Some("refusal") => return Err("the model declined to answer this".into()),
+                Some("refusal") => return Err("the model declined to answer this".to_string()),
                 Some("max_tokens") => return Err("the model's answer was cut short".into()),
                 _ => {}
             }
@@ -531,10 +518,90 @@ impl Hub {
                 .and_then(|b| b["text"].as_str())
                 .ok_or("the model gave no answer")?;
             serde_json::from_str(text).map_err(|_| "the model's answer was not in the shape asked for".to_string())
-        }
-        .await;
-        let _ = store.log_access("model", &model, by, &prompt.chars().take(120).collect::<String>(), result.is_ok(), &sent);
+        });
+        record(
+            store,
+            asked,
+            &model,
+            began,
+            sent.len(),
+            false,
+            &answer,
+            result.as_ref().err().map(String::as_str),
+        );
+        let _ = store.log_access(
+            "model",
+            &model,
+            asked.task,
+            &prompt.chars().take(120).collect::<String>(),
+            result.is_ok(),
+            &sent,
+        );
         let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_with_tools_goes_to_mistral_and_back() {
+        let body = json!({
+            "model": "mistral-large-latest", "max_tokens": 4000, "system": "You are the box.", "output_config": { "effort": "low" },
+            "tools": [{ "name": "search", "description": "Search.", "input_schema": { "type": "object", "properties": { "query": { "type": "string" } } } }],
+            "messages": [
+                { "role": "user", "content": "Any mail from Anna?" },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Looking." }, { "type": "tool_use", "id": "abc123XYZ", "name": "search", "input": { "query": "Anna" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "abc123XYZ", "content": "One: Lunch?" }] },
+            ],
+        });
+        let sent = to_mistral(&body);
+        assert_eq!(sent.get("output_config"), None);
+        assert_eq!(sent["tools"][0]["function"]["parameters"]["properties"]["query"]["type"], "string");
+        let roles: Vec<&str> = sent["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(sent["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"query\":\"Anna\"}");
+        assert_eq!(
+            sent["messages"][3],
+            json!({ "role": "tool", "tool_call_id": "abc123XYZ", "name": "search", "content": "One: Lunch?" })
+        );
+
+        let back = from_mistral(&json!({
+            "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": "",
+                "tool_calls": [{ "id": "D681PevKs", "type": "function", "function": { "name": "get", "arguments": "{\"id\": \"m1\"}" } }] } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+        }));
+        assert_eq!(back["stop_reason"], "tool_use");
+        assert_eq!(
+            back["content"],
+            json!([{ "type": "tool_use", "id": "D681PevKs", "name": "get", "input": { "id": "m1" } }])
+        );
+        assert_eq!(
+            (back["usage"]["input_tokens"].as_u64(), back["usage"]["output_tokens"].as_u64()),
+            (Some(10), Some(5))
+        );
+        // A photo goes to Mistral as a picture in the message; taken out, a line says so.
+        let shown = json!({ "model": "mistral-small-latest", "max_tokens": 100, "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "AAAA" } },
+            { "type": "text", "text": "What is this?" },
+        ] }] });
+        assert_eq!(
+            to_mistral(&shown)["messages"][0]["content"],
+            json!([{ "type": "text", "text": "What is this?" }, { "type": "image_url", "image_url": "data:image/jpeg;base64,AAAA" }])
+        );
+        let plain = without_photos(&shown).unwrap();
+        assert_eq!(plain["messages"][0]["content"].as_array().unwrap().len(), 2);
+        assert!(!plain.to_string().contains("AAAA") && plain.to_string().contains("could not be shown it"));
+        assert_eq!(without_photos(&body), None);
+
+        let said = from_mistral(
+            &json!({ "choices": [{ "finish_reason": "stop", "message": { "content": [{ "type": "text", "text": "Yes, one." }], "tool_calls": null } }] }),
+        );
+        assert_eq!(
+            (said["stop_reason"].as_str(), said["content"][0]["text"].as_str()),
+            (Some("end_turn"), Some("Yes, one."))
+        );
     }
 }

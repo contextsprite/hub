@@ -13,6 +13,7 @@ pub mod graph;
 pub mod hub;
 pub mod keeper;
 pub mod lease;
+pub mod machine;
 pub mod mcp;
 pub mod model;
 pub mod money;

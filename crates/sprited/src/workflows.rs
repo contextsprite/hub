@@ -478,7 +478,13 @@ impl<'a> Engine<'a> {
             "You answer one question for an automation a person set up on their own home box. Answer only from what you are given; where it does not say, answer null. Now is {}.",
             iso(&self.moment())
         );
-        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "system": format!("{system} {}", crate::IN_ENGLISH), "prompt": format!("{question}\n\n{given}"), "schema": shape });
+        let step = match then {
+            Then::Start { .. } => "start",
+            Then::Think => "think",
+            Then::Judge { .. } => "judge",
+            _ => "",
+        };
+        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "step": step, "run": run.id, "system": format!("{system} {}", crate::IN_ENGLISH), "prompt": format!("{question}\n\n{given}"), "schema": shape });
         data.calling = Some(Calling {
             tool: MODEL.to_string(),
             input: input.to_string(),
@@ -1988,7 +1994,13 @@ impl Hub {
             None if call.tool == MODEL => {
                 let ask: Value = serde_json::from_str(&call.input).unwrap_or_default();
                 let word = |name: &str| ask[name].as_str().unwrap_or("").to_string();
-                self.model_ask(&store, &word("by"), &word("system"), &word("prompt"), &ask["schema"])
+                let (by, step, run) = (word("by"), word("step"), word("run"));
+                let asked = crate::model::Asked {
+                    task: &by,
+                    step: &step,
+                    run: &run,
+                };
+                self.model_ask(&store, &asked, &word("system"), &word("prompt"), &ask["schema"])
                     .await
                     .map(|answer| answer.to_string())
             }

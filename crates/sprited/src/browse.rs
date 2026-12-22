@@ -318,6 +318,12 @@ pub async fn task(
         { "type": "text", "text": told(&first, &[]), "page": true },
     ] })];
     let tools = tools();
+    let name = crate::model::run_name();
+    let asked = crate::model::Asked {
+        task: "browse",
+        step: "",
+        run: &name,
+    };
     let mut stopped = "it took more steps than one task may; what was done stays done".to_string();
     'turns: for _ in 0..TURNS {
         // Only the model's own fields go out.
@@ -342,7 +348,7 @@ pub async fn task(
             "tools": tools,
             "tool_choice": { "type": "any" },
         });
-        let answer = hub.model_turn(store, body).await?;
+        let answer = hub.model_turn(store, &asked, body).await?;
         let blocks = answer["content"].as_array().cloned().unwrap_or_default();
         let uses: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
         if uses.is_empty() {

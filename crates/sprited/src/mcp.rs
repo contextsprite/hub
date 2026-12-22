@@ -1649,6 +1649,12 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     let mut steps = Vec::new();
     let most = if talk.writes { 16000 } else { 4000 };
     let mut cut = 0;
+    let run = crate::model::run_name();
+    let asked = crate::model::Asked {
+        task: talk.by,
+        step: "",
+        run: &run,
+    };
     for _ in 0..talk.turns {
         let body = json!({
             "max_tokens": most,
@@ -1657,7 +1663,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "tools": offered,
             "output_config": { "effort": talk.effort },
         });
-        let answer = hub.model_turn(&store, body).await?;
+        let answer = hub.model_turn(&store, &asked, body).await?;
         let blocks = answer["content"].as_array().cloned().unwrap_or_default();
         match answer["stop_reason"].as_str() {
             Some("refusal") => return Err("the model declined to answer this".into()),
@@ -1786,7 +1792,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         "tool_choice": { "type": "none" },
         "output_config": { "effort": talk.effort },
     });
-    let answer = hub.model_turn(&store, body).await?;
+    let answer = hub.model_turn(&store, &asked, body).await?;
     let text: Vec<&str> = answer["content"]
         .as_array()
         .into_iter()

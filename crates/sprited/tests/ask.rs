@@ -24,7 +24,7 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 asked.lock().unwrap().push(body.clone());
                 let turns = body["messages"].as_array().map_or(0, Vec::len);
                 if turns == 1 {
-                    return Json(json!({ "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": "schema", "input": {} }] }));
+                    return Json(json!({ "usage": { "input_tokens": 20, "output_tokens": 7, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100 }, "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": "schema", "input": {} }] }));
                 }
                 let back = body["messages"][2]["content"][0]["content"].as_str().unwrap_or("");
                 let said = if body["system"].as_str().unwrap_or("").contains("filling in a form") {
@@ -34,7 +34,7 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                 } else {
                     "I could not look."
                 };
-                Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": said }] }))
+                Json(json!({ "usage": { "input_tokens": 20, "output_tokens": 7, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100 }, "stop_reason": "end_turn", "content": [{ "type": "text", "text": said }] }))
             }),
         )
         .with_state(asked);
@@ -77,6 +77,28 @@ async fn a_question_is_answered_from_what_the_box_holds() {
     let entry = log.iter().find(|e| e.tool == "ask").unwrap();
     let sent: AccessSent = phone.get(&format!("/v1/access_log/{}", entry.id)).await;
     assert!(sent.sent.ends_with("How many notes do I have?"), "{}", sent.sent);
+
+    // How each request to the model went is kept, with its answer, and the day's use adds them up.
+    let calls: Vec<ModelCall> = phone.get("/v1/model/calls?task=ask").await;
+    assert_eq!(calls.len(), 2);
+    let (last, first) = (&calls[0], &calls[1]);
+    assert_eq!((first.stop.as_str(), first.tools.as_slice()), ("tool_use", &["schema".to_string()][..]));
+    assert_eq!((last.stop.as_str(), last.ok, last.model.as_str()), ("end_turn", true, "claude-opus-5-5"));
+    assert_eq!((last.tokens_in, last.tokens_out, last.cached), (130, 7, 100));
+    assert!(!first.run.is_empty() && first.run == last.run && last.sent_chars > 0);
+    let full: ModelCallFull = phone.get(&format!("/v1/model/calls/{}", last.id)).await;
+    assert!(full.answer.contains("You have no notes yet."), "{}", full.answer);
+    let used: Vec<ModelUse> = phone.get("/v1/model/use").await;
+    assert_eq!(used.len(), 1);
+    assert_eq!(
+        (used[0].task.as_str(), used[0].calls, used[0].failed, used[0].tokens_in, used[0].tokens_out),
+        ("ask", 2, 0, 260, 14)
+    );
+    assert!(phone.get::<Vec<ModelCall>>("/v1/model/calls?task=chat").await.is_empty());
+
+    // The box says what machine it runs on.
+    let machine: Machine = phone.get("/v1/machine").await;
+    assert!(machine.cores >= 1 && machine.memory_mb > 0 && machine.disk_mb > 0, "{machine:?}");
 
     // Asked from a form elsewhere, it answers with values to type in.
     let fill: FillAnswer = phone

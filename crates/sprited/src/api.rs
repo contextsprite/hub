@@ -106,6 +106,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
+        .route("/v1/model/calls", get(model_calls))
+        .route("/v1/model/calls/{id}", get(model_call))
+        .route("/v1/model/use", get(model_use))
+        .route("/v1/machine", get(machine))
         .route("/v1/access_log", get(access_log))
         .route("/v1/access_log/{id}", get(access_sent))
         .route("/v1/connect", get(connect_state).post(connect_open))
@@ -1055,6 +1059,56 @@ async fn notice_done(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: 
 struct LogQuery {
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CallsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Only this kind of work: `chat`, `workflow:<id>`.
+    #[serde(default)]
+    task: Option<String>,
+}
+
+/// The latest requests to the model and how each went, newest first.
+async fn model_calls(State(hub): State<Arc<Hub>>, Query(q): Query<CallsQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ModelCall>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(
+        store_for(&hub, &device)?.model_calls(q.limit.unwrap_or(100).min(1000), q.task.as_deref())?,
+    ))
+}
+
+/// One request to the model, with what the model answered.
+async fn model_call(State(hub): State<Arc<Hub>>, Path(id): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<ModelCallFull> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    store_for(&hub, &device)?
+        .model_call(id)?
+        .map(Json)
+        .ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such request"))
+}
+
+#[derive(Deserialize)]
+struct UseQuery {
+    /// How many days back, today included; 30 when not given.
+    #[serde(default)]
+    days: Option<u64>,
+}
+
+/// What the model was used for, day by day.
+async fn model_use(State(hub): State<Arc<Hub>>, Query(q): Query<UseQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ModelUse>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let days = q.days.unwrap_or(30).clamp(1, 3660);
+    let from = chrono::DateTime::from_timestamp((now() - (days - 1) * 86400) as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string();
+    Ok(Json(store_for(&hub, &device)?.model_use(&from)?))
+}
+
+/// The machine the box runs on.
+async fn machine(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Machine> {
+    authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::machine::look(&hub.dir)))
 }
 
 /// One call of an assistant, with everything it was sent.
