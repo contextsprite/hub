@@ -662,7 +662,8 @@ pub struct PluginList {
 }
 
 /// A plugin's two files, handed to the box to install as the person's own:
-/// the manifest and the component, each base64. `PUT /v1/plugins/{id}`.
+/// the manifest and the component, each base64. `PUT /v1/plugins/{id}`,
+/// where the id, the manifest's too, starts with `own-`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginFiles {
     pub manifest: String,
@@ -789,9 +790,10 @@ pub struct ConnectorInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ReportSection>,
     /// True for a plugin of the person's own, installed from their files
-    /// and not checked against the index. The box sets this from the mark
-    /// it keeps next to the plugin's files when it lists them, so a word
-    /// in a manifest cannot set it or take it off.
+    /// and not checked against the index. Its id starts with `own-`, as
+    /// no other plugin's does. The box sets this when it lists them, from
+    /// where it keeps the plugin, so a word in a manifest cannot set it or
+    /// take it off.
     #[serde(default, skip_serializing_if = "no")]
     pub private: bool,
 }

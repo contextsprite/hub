@@ -7,7 +7,7 @@
 //! connectors do not run, because there is nowhere to put what they bring.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,92 +21,168 @@ use crate::store::{ApprovalRow, SourceRow, Store};
 
 pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
 
-/// The plugins this box can run: `<id>.wasm` and `<id>.json`, in the
-/// folder they are installed into or, read-only, the folder that came with
-/// the box. An installed one stands in front of a shipped one. One installed
-/// from the person's own files lives in a folder of its own, `own/<id>/`:
-/// being there is the box's mark that it is theirs, not checked by Sprite,
-/// so the mark and the two files come and go as one. It stands behind the
-/// others: theirs never takes the place of an index's or a shipped one.
+/// A plugin of the person's own has an id that starts with this, and no
+/// other plugin does: the index's and the shipped ones are refused it. So
+/// whose a plugin is never has to be found out from what is on the disk.
+pub(crate) const OWN: &str = "own-";
+
+/// The two files of a plugin of the person's own, in its folder.
+pub(crate) const OWN_MANIFEST: &str = "manifest.json";
+pub(crate) const OWN_COMPONENT: &str = "component.wasm";
+
+/// The name of a plugin of the person's own: its id without `own-`.
+pub(crate) fn own_name(id: &str) -> Option<&str> {
+    id.strip_prefix(OWN).filter(|name| valid_id(id) && valid_id(name))
+}
+
+/// Is it there? Anything but "not found" is an error, never a no.
+pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete a folder or file, if it is there.
+pub(crate) fn sweep(path: &Path) -> Result<()> {
+    let gone = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+    };
+    gone.with_context(|| format!("deleting {}", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// The compiled plugins, and how often one was forgotten: a compile that
+/// began before a forget is of a file that may be gone, and is not kept.
+#[derive(Default)]
+struct Compiled {
+    forgets: u64,
+    by_id: HashMap<String, Loaded>,
+}
+
+/// The plugins this box can run. The index's and the shipped ones are
+/// `<id>.wasm` and `<id>.json`, in the folder they are installed into or,
+/// read-only, the folder that came with the box; an installed one stands in
+/// front of a shipped one. A plugin of the person's own, not checked by
+/// Sprite, has an id `own-<name>` and lives only in `own/<name>/`, both
+/// files in the one folder, which comes and goes as one. The two kinds
+/// share no id and no folder.
 pub struct Connectors {
     pub(crate) dir: PathBuf,
     shipped: PathBuf,
     /// For tests against a local stand-in: connect without TLS.
     plain: bool,
     runtime: OnceLock<std::result::Result<Runtime, String>>,
-    loaded: Mutex<HashMap<String, Loaded>>,
+    loaded: Mutex<Compiled>,
 }
 
 impl Connectors {
     pub fn new(dir: PathBuf, shipped: PathBuf, plain: bool) -> Self {
-        Connectors {
+        let connectors = Connectors {
             dir,
             shipped,
             plain,
             runtime: OnceLock::new(),
-            loaded: Mutex::new(HashMap::new()),
+            loaded: Mutex::new(Compiled::default()),
+        };
+        // Before anything is listed or loaded: what an install or removal
+        // that was cut short left behind is settled.
+        if let Err(e) = connectors.own_settle_all() {
+            eprintln!("sprited: what was left of installing a plugin of your own could not be settled: {e:#}");
         }
+        connectors
     }
 
     pub fn list(&self) -> Vec<ConnectorInfo> {
         let mut found: BTreeMap<String, ConnectorInfo> = BTreeMap::new();
-        // The mark is where the box keeps the files, not a word in the
-        // manifest, so the plugin cannot set it or take it off.
-        if let Ok(folders) = std::fs::read_dir(self.own()) {
-            for id in folders.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|id| valid_id(id)) {
-                let read = std::fs::read(self.own_of(&id).join(format!("{id}.json")));
-                if let Some(info) = read.ok().and_then(|b| serde_json::from_slice::<ConnectorInfo>(&b).ok()).filter(|i| i.id == id) {
-                    found.insert(id, ConnectorInfo { private: true, ..info });
-                }
-            }
-        }
         for dir in [&self.shipped, &self.dir] {
             let Ok(entries) = std::fs::read_dir(dir) else { continue };
             for info in entries
                 .flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
                 .filter_map(|e| serde_json::from_slice::<ConnectorInfo>(&std::fs::read(e.path()).ok()?).ok())
+                .filter(|info| !info.id.starts_with(OWN))
             {
                 found.insert(info.id.clone(), ConnectorInfo { private: false, ..info });
             }
         }
+        // Theirs is told by where the box keeps it and what it is called
+        // there, not by a word in the manifest: the plugin cannot change it.
+        match std::fs::read_dir(self.own()) {
+            Ok(folders) => {
+                for name in folders.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+                    let id = format!("{OWN}{name}");
+                    if own_name(&id).is_none() {
+                        continue;
+                    }
+                    let read = std::fs::read(self.own().join(&name).join(OWN_MANIFEST));
+                    if let Some(info) = read.ok().and_then(|b| serde_json::from_slice::<ConnectorInfo>(&b).ok()).filter(|i| i.id == id) {
+                        found.insert(id, ConnectorInfo { private: true, ..info });
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("sprited: the plugins of your own could not be listed: {e}"),
+        }
         found.into_values().collect()
     }
 
-    /// Where the person's own plugins are kept, each in a folder by its id.
+    /// Where the person's own plugins are kept, each in a folder by its name.
     pub(crate) fn own(&self) -> PathBuf {
         self.dir.join("own")
     }
 
-    /// The folder of one plugin of the person's own.
-    pub(crate) fn own_of(&self, id: &str) -> PathBuf {
-        self.own().join(id)
+    /// Settle what an install or removal of one of the person's own
+    /// plugins left behind when it was cut short. The rule is fixed. A
+    /// plugin being put in place waits in `.<name>.new`, and the one it
+    /// replaces is moved to `.<name>.old` first. So: an `.old` with no
+    /// plugin in place is the plugin, and goes back; with one in place it
+    /// is litter. A `.new` never got there and a `.gone` was being
+    /// removed: both are litter.
+    pub(crate) fn own_settle(&self, name: &str) -> Result<()> {
+        let own = self.own();
+        let (place, old) = (own.join(name), own.join(format!(".{name}.old")));
+        if there(&old)? {
+            if there(&place)? {
+                sweep(&old)?;
+            } else {
+                std::fs::rename(&old, &place).with_context(|| format!("putting {OWN}{name} back in place"))?;
+            }
+        }
+        sweep(&own.join(format!(".{name}.new")))?;
+        sweep(&own.join(format!(".{name}.gone")))
     }
 
-    /// True for a plugin installed from the person's own files, not checked
-    /// against the index: the box keeps it in a folder of its own.
-    pub fn private(&self, id: &str) -> bool {
-        valid_id(id) && self.own_of(id).join(format!("{id}.json")).exists()
-    }
-
-    /// Was this plugin installed from the index while the box ran?
-    pub fn indexed(&self, id: &str) -> bool {
-        valid_id(id) && self.dir.join(format!("{id}.json")).exists()
-    }
-
-    /// Did this plugin come with the box's image, read-only?
-    pub fn shipped(&self, id: &str) -> bool {
-        valid_id(id) && self.shipped.join(format!("{id}.json")).exists()
+    fn own_settle_all(&self) -> Result<()> {
+        let folders = match std::fs::read_dir(self.own()) {
+            Ok(folders) => folders,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut first = Ok(());
+        for left in folders.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            let name = left.strip_prefix('.').and_then(|l| l.rsplit_once('.')).map(|(name, _)| name);
+            if let Some(name) = name.filter(|name| valid_id(name)) {
+                let settled = self.own_settle(name);
+                first = first.and(settled);
+            }
+        }
+        first
     }
 
     /// Was this plugin installed while the box ran, not shipped with it?
     pub fn installed(&self, id: &str) -> bool {
-        self.indexed(id) || self.private(id)
+        id.starts_with(OWN) || (valid_id(id) && self.dir.join(format!("{id}.json")).exists())
     }
 
     /// Drop the compiled copy, after its file changed or went away.
     pub(crate) fn forget(&self, id: &str) {
-        self.loaded.lock().unwrap().remove(id);
+        let mut loaded = self.loaded.lock().unwrap();
+        loaded.forgets += 1;
+        loaded.by_id.remove(id);
     }
 
     pub(crate) fn plain(&self) -> bool {
@@ -128,21 +204,54 @@ impl Connectors {
     /// The compiled connector. Compiling takes a moment the first time; call
     /// this off the async workers.
     fn loaded(&self, id: &str) -> Result<(Runtime, Loaded)> {
+        self.loaded_then(id, || ())
+    }
+
+    /// As `loaded`; `compiled` is called after each compile, before it is
+    /// kept, so a test can have something happen just then.
+    fn loaded_then(&self, id: &str, mut compiled: impl FnMut()) -> Result<(Runtime, Loaded)> {
         let runtime = self.runtime()?;
-        if let Some(loaded) = self.loaded.lock().unwrap().get(id) {
-            return Ok((runtime, loaded.clone()));
+        loop {
+            let began = {
+                let loaded = self.loaded.lock().unwrap();
+                if let Some(loaded) = loaded.by_id.get(id) {
+                    return Ok((runtime, loaded.clone()));
+                }
+                loaded.forgets
+            };
+            let wasm = self.component(id)?;
+            let fresh = runtime.load(&wasm)?;
+            compiled();
+            let mut loaded = self.loaded.lock().unwrap();
+            // Forgotten meanwhile: the file changed or went away while this
+            // compiled, so it is not kept or run. Read what is there now.
+            if loaded.forgets == began {
+                loaded.by_id.insert(id.to_string(), fresh.clone());
+                return Ok((runtime, fresh));
+            }
         }
+    }
+
+    /// A plugin's component, from the folder its manifest is in and no
+    /// other: a component with no manifest beside it is not run.
+    fn component(&self, id: &str) -> Result<Vec<u8>> {
         if !valid_id(id) {
             bail!("no connector called {id}");
         }
-        let file = format!("{id}.wasm");
-        let wasm = std::fs::read(self.dir.join(&file))
-            .or_else(|_| std::fs::read(self.shipped.join(&file)))
-            .or_else(|_| std::fs::read(self.own_of(id).join(&file)))
-            .with_context(|| format!("this box has no connector called {id}"))?;
-        let loaded = runtime.load(&wasm)?;
-        self.loaded.lock().unwrap().insert(id.to_string(), loaded.clone());
-        Ok((runtime, loaded))
+        if id.starts_with(OWN) {
+            let folder = self.own().join(own_name(id).ok_or_else(|| anyhow!("no connector called {id}"))?);
+            return match there(&folder.join(OWN_MANIFEST)) {
+                Ok(true) => std::fs::read(folder.join(OWN_COMPONENT)).with_context(|| format!("{id}'s component could not be read")),
+                Ok(false) => bail!("this box has no connector called {id}"),
+                Err(e) => Err(e).with_context(|| format!("{id} could not be looked up")),
+            };
+        }
+        for dir in [&self.dir, &self.shipped] {
+            if there(&dir.join(format!("{id}.json"))).with_context(|| format!("{id} could not be looked up"))? {
+                return std::fs::read(dir.join(format!("{id}.wasm"))).with_context(|| format!("{id}'s component could not be read"));
+            }
+        }
+        bail!("this box has no connector called {id}")
     }
 }
 
@@ -958,4 +1067,56 @@ pub fn spawn(hub: Arc<Hub>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn built(file: &str) -> Vec<u8> {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+        std::fs::read(from.join(file)).expect("fetch the plugins first: scripts/fetch-plugins.sh")
+    }
+
+    /// A plugin removed, or replaced, while a load of it was compiling is
+    /// not put back among the compiled ones by that load.
+    #[test]
+    fn a_compile_that_a_forget_overtook_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("own/weather");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(OWN_MANIFEST), built("weather.json")).unwrap();
+        std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+
+        // Removed while it compiled: the load fails, and nothing is kept.
+        let mut compiles = 0;
+        let got = connectors.loaded_then("own-weather", || {
+            compiles += 1;
+            std::fs::rename(&folder, dir.path().join("away")).unwrap();
+            connectors.forget("own-weather");
+        });
+        assert!(got.is_err(), "what was removed is not run");
+        assert_eq!(compiles, 1);
+        assert!(connectors.loaded.lock().unwrap().by_id.is_empty());
+
+        // Replaced while it compiled: it is compiled again from what is
+        // there now, and that is what is kept.
+        std::fs::rename(dir.path().join("away"), &folder).unwrap();
+        let mut compiles = 0;
+        let got = connectors.loaded_then("own-weather", || {
+            compiles += 1;
+            if compiles == 1 {
+                connectors.forget("own-weather");
+            }
+        });
+        assert!(got.is_ok());
+        assert_eq!(compiles, 2, "the overtaken compile was dropped and done again");
+        assert!(connectors.loaded.lock().unwrap().by_id.contains_key("own-weather"));
+
+        // Untouched, the kept one is used.
+        let mut compiles = 0;
+        assert!(connectors.loaded_then("own-weather", || compiles += 1).is_ok());
+        assert_eq!(compiles, 0);
+    }
 }
