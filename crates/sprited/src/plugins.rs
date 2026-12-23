@@ -8,7 +8,7 @@
 //! again; removing deletes the files. Nothing here needs a restart.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,7 +16,7 @@ use sha2::Digest;
 use sprite_proto::{ConnectorInfo, PluginEntry, PluginFiles, PluginList, PluginOffer};
 
 use crate::hub::Hub;
-use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, sweep, there, valid_id};
+use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, own_was, sweep, there, valid_id};
 
 /// The index of first-party plugins.
 pub const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/contextsprite/hub/main/plugins.json";
@@ -27,10 +27,6 @@ const MAX_FILE: usize = 32 << 20;
 /// The most the two hand-held files may take as one request: both base64,
 /// with room for the JSON around them.
 pub(crate) const FILES_MOST: usize = (MAX_FILE + (1 << 20)) / 3 * 4 + 65_536;
-
-/// One at a time: what is checked about the plugin folder just before
-/// files are put there or taken away still holds while they are.
-static PUBLISHING: Mutex<()> = Mutex::new(());
 
 /// A newer file of a person's own plugin asks for something else than the
 /// one on the box does. Nothing was replaced; installing it again with
@@ -189,7 +185,7 @@ impl Hub {
         }
         self.plugin_try(id, &wasm).await?;
         {
-            let _one = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = self.connectors.publishing();
             let dir = &self.connectors.dir;
             std::fs::create_dir_all(dir)?;
             for (name, bytes) in [(format!("{id}.wasm"), &wasm), (format!("{id}.json"), &manifest)] {
@@ -227,13 +223,16 @@ impl Hub {
         {
             // Compiling took a while: what is there is looked at only now,
             // with everyone else held off until the files are in place.
-            let _one = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = self.connectors.publishing();
             (|| {
                 self.connectors.own_settle(name)?;
                 self.plugin_approved(name, &info, &manifest, files.approve.trim())?;
-                publish_own(&self.connectors.own(), name, &manifest, &wasm)
+                publish_own(&self.connectors.own(), name, &manifest, &wasm)?;
+                // The one in place says what was agreed to from here on.
+                let _ = sweep(&own_was(&self.connectors.own(), name));
+                Ok(())
             })()
-            .map_err(|e| match e.downcast_ref::<NeedsApproval>() {
+            .map_err(|e: anyhow::Error| match e.downcast_ref::<NeedsApproval>() {
                 Some(_) => e,
                 None => e.context(format!("{id} could not be kept; what was there is as it was")),
             })?;
@@ -254,14 +253,23 @@ impl Hub {
     /// A newer file of a person's own plugin that asks for something else
     /// than the one on the box is not put in its place, and so does not
     /// run, until the person has approved that very manifest. The one on
-    /// the box keeps running meanwhile.
+    /// the box keeps running meanwhile. One that was removed counts as the
+    /// one on the box: sources set up with it may still be there, in the
+    /// data of someone who is locked too, and would start again with
+    /// whatever takes its id. Only an id this box never had a plugin under
+    /// is installed without the question: nothing is set up with it yet.
     fn plugin_approved(&self, name: &str, info: &ConnectorInfo, manifest: &[u8], approved: &str) -> Result<()> {
-        let folder = self.connectors.own().join(name);
-        if !there(&folder)? {
+        let own = self.connectors.own();
+        let (folder, was) = (own.join(name), own_was(&own, name));
+        let agreed = if there(&folder)? {
+            folder.join(OWN_MANIFEST)
+        } else if there(&was)? {
+            was
+        } else {
             return Ok(());
-        }
+        };
         // One that cannot be read is not known to ask for the same.
-        let now = std::fs::read(folder.join(OWN_MANIFEST))
+        let now = std::fs::read(agreed)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ConnectorInfo>(&bytes).ok());
         let approve = hex::encode(sha2::Sha256::digest(manifest));
@@ -272,14 +280,16 @@ impl Hub {
     }
 
     /// Remove a plugin that was installed. People's sources of it stay, and
-    /// rest until it is installed again. False when there was nothing of it
+    /// rest until it is installed again; of a person's own, what it asked
+    /// for is kept, so one that asks for something else is not installed
+    /// in its place without their approval. False when there was nothing of it
     /// to remove. When it cannot be looked up or a file cannot be deleted
     /// that is an error, and removing it again finishes what is left.
     pub fn plugin_remove(self: &Arc<Self>, id: &str) -> Result<bool> {
         if !valid_id(id) {
             return Ok(false);
         }
-        let _one = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.connectors.publishing();
         let done = if id.starts_with(OWN) {
             self.plugin_delete_own(id)
         } else {
@@ -294,8 +304,9 @@ impl Hub {
         Ok(removed)
     }
 
-    /// The person's own: out of the way in one step, so it is whole or
-    /// gone, and then deleted.
+    /// The person's own: what it asked for is written down first, then it
+    /// is out of the way in one step, so it is whole or gone, and then
+    /// deleted. If the note cannot be written it is not removed.
     fn plugin_delete_own(&self, id: &str) -> Result<bool> {
         let Some(name) = own_name(id) else { return Ok(false) };
         let own = self.connectors.own();
@@ -303,6 +314,18 @@ impl Hub {
         // What an earlier try could not delete is finished now, and counts.
         let left = there(&gone)?;
         self.connectors.own_settle(name)?;
+        if there(&place)? {
+            // One with no manifest is not known to have asked for anything
+            // a newer one does: the empty note says so.
+            let asked = match std::fs::read(place.join(OWN_MANIFEST)) {
+                Ok(asked) => asked,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).context("reading what it asks for"),
+            };
+            let mut note = std::fs::File::create(own_was(&own, name)).context("noting what it asked for")?;
+            std::io::Write::write_all(&mut note, &asked).context("noting what it asked for")?;
+            note.sync_all().context("noting what it asked for")?;
+        }
         match std::fs::rename(&place, &gone) {
             Ok(()) => sweep(&gone).map(|_| true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(left),
