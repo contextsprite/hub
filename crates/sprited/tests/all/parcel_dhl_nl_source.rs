@@ -112,7 +112,7 @@ async fn a_parcel_is_found_with_and_without_the_postcode() {
 }
 
 /// The same against DHL itself, with the plugin as shipped:
-///   cargo test -p sprited --test parcel_dhl_nl_source -- --ignored --nocapture
+///   cargo test -p sprited --test all parcel_dhl_nl_source:: -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "asks DHL itself"]
 async fn the_real_dhl_answers() {
