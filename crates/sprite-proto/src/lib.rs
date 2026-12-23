@@ -542,6 +542,10 @@ fn yes() -> bool {
     true
 }
 
+fn no(b: &bool) -> bool {
+    !*b
+}
+
 impl ConnectorInfo {
     /// The grant an assistant needs to use this connector.
     pub fn grant(&self) -> String {
@@ -637,6 +641,10 @@ pub struct PluginOffer {
     pub available: String,
     /// False for a plugin that came with the box's image.
     pub removable: bool,
+    /// True for a plugin of the person's own, installed from their files
+    /// and not checked by Sprite.
+    #[serde(default, skip_serializing_if = "no")]
+    pub private: bool,
     /// The other plugins it uses, by name: they are installed and set up
     /// with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -651,6 +659,32 @@ pub struct PluginList {
     /// plugins are listed all the same.
     #[serde(default)]
     pub problem: String,
+}
+
+/// A plugin's two files, handed to the box to install as the person's own:
+/// the manifest and the component, each base64. `PUT /v1/plugins/{id}`,
+/// where the id, the manifest's too, starts with `own-`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginFiles {
+    pub manifest: String,
+    pub component: String,
+    /// Empty at first. The box then answers 409 and installs nothing: the
+    /// person is shown what the answer's `asks` says, and if they agree
+    /// the same files are sent again with the answer's `approve` here.
+    /// Every install is approved this way.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approve: String,
+}
+
+impl PluginFiles {
+    /// The two files as they travel to the box.
+    pub fn new(manifest: &[u8], component: &[u8]) -> Self {
+        PluginFiles {
+            manifest: b64(manifest),
+            component: b64(component),
+            approve: String::new(),
+        }
+    }
 }
 
 /// How much room a plugin has on the box. Every plugin gets the usual
@@ -755,6 +789,13 @@ pub struct ConnectorInfo {
     /// What it adds to the person's daily report once it is connected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ReportSection>,
+    /// True for a plugin of the person's own, installed from their files
+    /// and not checked against the index. Its id starts with `own-`, as
+    /// no other plugin's does. The box sets this when it lists them, from
+    /// where it keeps the plugin, so a word in a manifest cannot set it or
+    /// take it off.
+    #[serde(default, skip_serializing_if = "no")]
+    pub private: bool,
 }
 
 /// One item a phone sends into a source it feeds, or reads back from it.

@@ -7,7 +7,7 @@
 //! connectors do not run, because there is nowhere to put what they bring.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,27 +21,87 @@ use crate::store::{ApprovalRow, SourceRow, Store};
 
 pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
 
-/// The plugins this box can run: `<id>.wasm` and `<id>.json`, in the
-/// folder they are installed into or, read-only, the folder that came with
-/// the box. An installed one stands in front of a shipped one.
+/// A plugin of the person's own has an id that starts with this, and no
+/// other plugin does: the index's and the shipped ones are refused it. So
+/// whose a plugin is never has to be found out from what is on the disk.
+pub(crate) const OWN: &str = "own-";
+
+/// The two files of a plugin of the person's own, in its folder.
+pub(crate) const OWN_MANIFEST: &str = "manifest.json";
+pub(crate) const OWN_COMPONENT: &str = "component.wasm";
+
+/// The name of a plugin of the person's own: its id without `own-`.
+pub(crate) fn own_name(id: &str) -> Option<&str> {
+    id.strip_prefix(OWN).filter(|name| valid_id(id) && valid_id(name))
+}
+
+/// Is it there? Anything but "not found" is an error, never a no.
+pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete a folder or file, if it is there.
+pub(crate) fn sweep(path: &Path) -> Result<()> {
+    let gone = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+    };
+    gone.with_context(|| format!("deleting {}", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// The compiled plugins, each with the manifest that was beside its
+/// component when it was read: the two are one revision, and what a plugin
+/// may do is worked out from that manifest and no other. And how often one
+/// was forgotten: a compile that began before a forget is of a file that
+/// may be gone, and is not kept.
+#[derive(Default)]
+struct Compiled {
+    forgets: u64,
+    by_id: HashMap<String, (ConnectorInfo, Loaded)>,
+}
+
+/// The plugins this box can run. The index's and the shipped ones are
+/// `<id>.wasm` and `<id>.json`, in the folder they are installed into or,
+/// read-only, the folder that came with the box; an installed one stands in
+/// front of a shipped one. A plugin of the person's own, not checked by
+/// Sprite, has an id `own-<name>` and lives only in `own/<name>/`, both
+/// files in the one folder, which comes and goes as one. The two kinds
+/// share no id and no folder.
 pub struct Connectors {
     pub(crate) dir: PathBuf,
     shipped: PathBuf,
     /// For tests against a local stand-in: connect without TLS.
     plain: bool,
     runtime: OnceLock<std::result::Result<Runtime, String>>,
-    loaded: Mutex<HashMap<String, Loaded>>,
+    loaded: Mutex<Compiled>,
+    /// One at a time: what is checked about the plugin folders just before
+    /// files are put there or taken away still holds while they are, and a
+    /// plugin's two files are read as the pair they were put there as.
+    publishing: Mutex<()>,
 }
 
 impl Connectors {
     pub fn new(dir: PathBuf, shipped: PathBuf, plain: bool) -> Self {
-        Connectors {
+        let connectors = Connectors {
             dir,
             shipped,
             plain,
             runtime: OnceLock::new(),
-            loaded: Mutex::new(HashMap::new()),
+            loaded: Mutex::new(Compiled::default()),
+            publishing: Mutex::new(()),
+        };
+        // Before anything is listed or loaded: what an install or removal
+        // that was cut short left behind is settled.
+        if let Err(e) = connectors.own_settle_all() {
+            eprintln!("sprited: what was left of installing a plugin of your own could not be settled: {e:#}");
         }
+        connectors
     }
 
     pub fn list(&self) -> Vec<ConnectorInfo> {
@@ -52,21 +112,80 @@ impl Connectors {
                 .flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
                 .filter_map(|e| serde_json::from_slice::<ConnectorInfo>(&std::fs::read(e.path()).ok()?).ok())
+                .filter(|info| !info.id.starts_with(OWN))
             {
-                found.insert(info.id.clone(), info);
+                found.insert(info.id.clone(), ConnectorInfo { private: false, ..info });
             }
+        }
+        // Theirs is told by where the box keeps it and what it is called
+        // there, not by a word in the manifest: the plugin cannot change it.
+        match std::fs::read_dir(self.own()) {
+            Ok(folders) => {
+                for name in folders.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+                    let id = format!("{OWN}{name}");
+                    if own_name(&id).is_none() {
+                        continue;
+                    }
+                    let read = std::fs::read(self.own().join(&name).join(OWN_MANIFEST));
+                    if let Some(info) = read.ok().and_then(|b| serde_json::from_slice::<ConnectorInfo>(&b).ok()).filter(|i| i.id == id) {
+                        found.insert(id, ConnectorInfo { private: true, ..info });
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("sprited: the plugins of your own could not be listed: {e}"),
         }
         found.into_values().collect()
     }
 
+    /// Where the person's own plugins are kept, each in a folder by its name.
+    pub(crate) fn own(&self) -> PathBuf {
+        self.dir.join("own")
+    }
+
+    /// Delete what an install or removal of one of the person's own
+    /// plugins left behind when it was cut short. A plugin being put in
+    /// place waits in `.<name>.new` and never got there; one being removed
+    /// is in `.<name>.gone`. Neither is a plugin: both are litter.
+    pub(crate) fn own_settle(&self, name: &str) -> Result<()> {
+        let own = self.own();
+        sweep(&own.join(format!(".{name}.new")))?;
+        sweep(&own.join(format!(".{name}.gone")))
+    }
+
+    fn own_settle_all(&self) -> Result<()> {
+        let folders = match std::fs::read_dir(self.own()) {
+            Ok(folders) => folders,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut first = Ok(());
+        for left in folders.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            let name = left.strip_prefix('.').and_then(|l| l.rsplit_once('.')).map(|(name, _)| name);
+            if let Some(name) = name.filter(|name| valid_id(name)) {
+                let settled = self.own_settle(name);
+                first = first.and(settled);
+            }
+        }
+        first
+    }
+
+    /// Held while plugin files are put in place, taken away, or read as a
+    /// pair.
+    pub(crate) fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publishing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Was this plugin installed while the box ran, not shipped with it?
     pub fn installed(&self, id: &str) -> bool {
-        valid_id(id) && self.dir.join(format!("{id}.json")).exists()
+        id.starts_with(OWN) || (valid_id(id) && self.dir.join(format!("{id}.json")).exists())
     }
 
     /// Drop the compiled copy, after its file changed or went away.
     pub(crate) fn forget(&self, id: &str) {
-        self.loaded.lock().unwrap().remove(id);
+        let mut loaded = self.loaded.lock().unwrap();
+        loaded.forgets += 1;
+        loaded.by_id.remove(id);
     }
 
     pub(crate) fn plain(&self) -> bool {
@@ -85,24 +204,86 @@ impl Connectors {
         self.list().into_iter().find(|c| c.id == id)
     }
 
-    /// The compiled connector. Compiling takes a moment the first time; call
-    /// this off the async workers.
-    fn loaded(&self, id: &str) -> Result<(Runtime, Loaded)> {
+    /// The compiled connector and the manifest it came with, one revision
+    /// of the plugin. Compiling takes a moment the first time; call this
+    /// off the async workers.
+    fn loaded(&self, id: &str) -> Result<(Runtime, Loaded, ConnectorInfo)> {
+        self.loaded_then(id, || ())
+    }
+
+    /// As `loaded`; `compiled` is called after each compile, before it is
+    /// kept, so a test can have something happen just then.
+    fn loaded_then(&self, id: &str, mut compiled: impl FnMut()) -> Result<(Runtime, Loaded, ConnectorInfo)> {
         let runtime = self.runtime()?;
-        if let Some(loaded) = self.loaded.lock().unwrap().get(id) {
-            return Ok((runtime, loaded.clone()));
+        loop {
+            let began = {
+                let loaded = self.loaded.lock().unwrap();
+                if let Some((info, loaded)) = loaded.by_id.get(id) {
+                    return Ok((runtime, loaded.clone(), info.clone()));
+                }
+                loaded.forgets
+            };
+            let (info, wasm) = self.pair(id)?;
+            let fresh = runtime.load(&wasm)?;
+            compiled();
+            let mut loaded = self.loaded.lock().unwrap();
+            // Forgotten meanwhile: the files changed or went away while this
+            // compiled, so it is not kept or run. Read what is there now,
+            // manifest and all.
+            if loaded.forgets == began {
+                loaded.by_id.insert(id.to_string(), (info.clone(), fresh.clone()));
+                return Ok((runtime, fresh, info));
+            }
         }
+    }
+
+    /// A plugin's manifest and component, from the one folder and read
+    /// with installing held off, so they are the pair that was put there:
+    /// never one plugin's manifest with another's component. A component
+    /// with no manifest beside it is not run.
+    fn pair(&self, id: &str) -> Result<(ConnectorInfo, Vec<u8>)> {
         if !valid_id(id) {
             bail!("no connector called {id}");
         }
-        let file = format!("{id}.wasm");
-        let wasm = std::fs::read(self.dir.join(&file))
-            .or_else(|_| std::fs::read(self.shipped.join(&file)))
-            .with_context(|| format!("this box has no connector called {id}"))?;
-        let loaded = runtime.load(&wasm)?;
-        self.loaded.lock().unwrap().insert(id.to_string(), loaded.clone());
-        Ok((runtime, loaded))
+        let _one = self.publishing();
+        let read = |manifest: &Path, component: &Path, private: bool| -> Result<(ConnectorInfo, Vec<u8>)> {
+            let info = std::fs::read(manifest).with_context(|| format!("{id}'s manifest could not be read"))?;
+            let info: ConnectorInfo = serde_json::from_slice(&info).with_context(|| format!("{id}'s manifest is not readable"))?;
+            if info.id != id {
+                bail!("{id}'s manifest is of the plugin {}", info.id);
+            }
+            let wasm = std::fs::read(component).with_context(|| format!("{id}'s component could not be read"))?;
+            Ok((ConnectorInfo { private, ..info }, wasm))
+        };
+        if id.starts_with(OWN) {
+            let folder = self.own().join(own_name(id).ok_or_else(|| anyhow!("no connector called {id}"))?);
+            return match there(&folder.join(OWN_MANIFEST)) {
+                Ok(true) => read(&folder.join(OWN_MANIFEST), &folder.join(OWN_COMPONENT), true),
+                Ok(false) => bail!("this box has no connector called {id}"),
+                Err(e) => Err(e).with_context(|| format!("{id} could not be looked up")),
+            };
+        }
+        for dir in [&self.dir, &self.shipped] {
+            if there(&dir.join(format!("{id}.json"))).with_context(|| format!("{id} could not be looked up"))? {
+                return read(&dir.join(format!("{id}.json")), &dir.join(format!("{id}.wasm")), false);
+            }
+        }
+        bail!("this box has no connector called {id}")
     }
+}
+
+/// An action was let through on one manifest: its approval, what it may
+/// reach. It is carried out only by the component that came with that very
+/// manifest. A plugin that was installed again meanwhile is another
+/// revision, and the action stops there.
+fn same_revision(asked: &ConnectorInfo, now: &ConnectorInfo) -> std::result::Result<(), String> {
+    if serde_json::to_value(asked).ok() == serde_json::to_value(now).ok() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} was changed on this box while this was asked for; nothing was done. Ask again",
+        asked.name
+    ))
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -690,12 +871,15 @@ impl Hub {
         input: &str,
         used: bool,
     ) -> std::result::Result<String, String> {
-        let (backend, grants) = self.backend(store, info, source, used);
         let (hub, connector) = (self.clone(), source.connector.clone());
-        let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
+        let (runtime, loaded, now) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        // What it may do is worked out only now, from the manifest the
+        // code came with, and only if that is the one the caller went by.
+        same_revision(info, &now)?;
+        let (backend, grants) = self.backend(store, &now, source, used);
         let act = runtime.act(&loaded, grants, backend, Arc::new(Ledger::default()), action, input);
         match tokio::time::timeout(Duration::from_secs(120), act).await {
             Ok(Ok(result)) => result,
@@ -857,12 +1041,16 @@ impl Hub {
                 if !info.runs {
                     return Ok(());
                 }
-                let (backend, grants) = self.backend(&store, &info, &row, false);
                 let (hub, connector) = (self.clone(), row.connector.clone());
-                let (runtime, loaded) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
+                let (runtime, loaded, info) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+                // The manifest the code came with says what it may do.
+                if !info.runs {
+                    return Ok(());
+                }
+                let (backend, grants) = self.backend(&store, &info, &row, false);
                 runtime
                     .run(&loaded, grants, backend, Arc::new(Ledger::default()))
                     .await
@@ -917,4 +1105,123 @@ pub fn spawn(hub: Arc<Hub>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn built(file: &str) -> Vec<u8> {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+        std::fs::read(from.join(file)).expect("fetch the plugins first: scripts/fetch-plugins.sh")
+    }
+
+    /// A plugin removed, or replaced, while a load of it was compiling is
+    /// not put back among the compiled ones by that load.
+    #[test]
+    fn a_compile_that_a_forget_overtook_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("own/weather");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
+        manifest["id"] = "own-weather".into();
+        std::fs::write(folder.join(OWN_MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+
+        // Removed while it compiled: the load fails, and nothing is kept.
+        let mut compiles = 0;
+        let got = connectors.loaded_then("own-weather", || {
+            compiles += 1;
+            std::fs::rename(&folder, dir.path().join("away")).unwrap();
+            connectors.forget("own-weather");
+        });
+        assert!(got.is_err(), "what was removed is not run");
+        assert_eq!(compiles, 1);
+        assert!(connectors.loaded.lock().unwrap().by_id.is_empty());
+
+        // Replaced while it compiled: it is compiled again from what is
+        // there now, and that is what is kept.
+        std::fs::rename(dir.path().join("away"), &folder).unwrap();
+        let mut compiles = 0;
+        let got = connectors.loaded_then("own-weather", || {
+            compiles += 1;
+            if compiles == 1 {
+                connectors.forget("own-weather");
+            }
+        });
+        assert!(got.is_ok());
+        assert_eq!(compiles, 2, "the overtaken compile was dropped and done again");
+        assert!(connectors.loaded.lock().unwrap().by_id.contains_key("own-weather"));
+
+        // Untouched, the kept one is used.
+        let mut compiles = 0;
+        assert!(connectors.loaded_then("own-weather", || compiles += 1).is_ok());
+        assert_eq!(compiles, 0);
+    }
+
+    /// An action is let through on one manifest. A plugin removed and
+    /// installed again while it compiles, here one that no longer asks for a host, does not get
+    /// the new code run with what the old manifest allowed: the code comes
+    /// back with the manifest beside it, and the action stops.
+    #[test]
+    fn a_reinstall_that_overtakes_a_compile_does_not_run_with_the_old_grants() {
+        let own = |change: &dyn Fn(&mut Value)| {
+            let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
+            manifest["id"] = "own-weather".into();
+            change(&mut manifest);
+            serde_json::to_vec(&manifest).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("own/weather");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(OWN_MANIFEST),
+            own(&|m| m["hosts"].as_array_mut().unwrap().push("old.example:443".into())),
+        )
+        .unwrap();
+        std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+
+        // What the caller went by: the manifest that reaches old.example.
+        let asked = connectors.info("own-weather").unwrap();
+        let reaches = |info: &ConnectorInfo| {
+            grants_of(info, &HashMap::new(), Room::default(), false)
+                .hosts
+                .contains(&"old.example:443".to_string())
+        };
+        assert!(reaches(&asked));
+
+        // Removed, then installed again, as the box does it: the folder
+        // out of the way, the new one in place in one step, the compiled
+        // copy forgotten.
+        let mut compiles = 0;
+        let (_, _, now) = connectors
+            .loaded_then("own-weather", || {
+                compiles += 1;
+                if compiles == 1 {
+                    let _one = connectors.publishing();
+                    let new = dir.path().join("own/.weather.new");
+                    std::fs::create_dir(&new).unwrap();
+                    std::fs::write(new.join(OWN_MANIFEST), own(&|m| m["version"] = "9.9.9".into())).unwrap();
+                    std::fs::write(new.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+                    std::fs::rename(&folder, dir.path().join("own/.weather.gone")).unwrap();
+                    std::fs::rename(&new, &folder).unwrap();
+                    drop(_one);
+                    connectors.forget("own-weather");
+                }
+            })
+            .unwrap();
+        assert_eq!(compiles, 2, "the overtaken compile was dropped");
+        assert_eq!(now.version, "9.9.9", "the code comes with the manifest that was beside it");
+        assert!(now.private);
+        assert!(!reaches(&now), "what was taken back is not granted to the new code");
+        let stopped = same_revision(&asked, &now).unwrap_err();
+        assert!(stopped.contains("nothing was done"), "{stopped}");
+
+        // Unchanged, an action goes on, and the kept pair is the new one.
+        assert!(same_revision(&now, &connectors.info("own-weather").unwrap()).is_ok());
+        let (_, _, kept) = connectors.loaded_then("own-weather", || compiles += 1).unwrap();
+        assert_eq!((compiles, kept.version.as_str()), (2, "9.9.9"));
+    }
 }

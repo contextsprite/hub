@@ -25,6 +25,7 @@ mod parcel_dhl_nl_source;
 mod parcel_postnl_source;
 mod parcels;
 mod plugin_install;
+mod private_plugins;
 mod problems;
 mod restart_and_update;
 mod tables;

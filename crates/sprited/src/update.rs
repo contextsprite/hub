@@ -165,13 +165,15 @@ impl Hub {
 
     /// The installed plugins the index has a newer version of, as
     /// "Bank accounts 0.2.0", by name. None when the index cannot be read.
+    /// A plugin of the person's own is left alone: the index has no say
+    /// on it.
     pub(crate) async fn plugin_updates(&self) -> Vec<String> {
         let mut found: Vec<String> = self
             .plugin_offers()
             .await
             .plugins
             .into_iter()
-            .filter(|p| !p.installed.is_empty() && !p.available.is_empty() && p.available != p.installed)
+            .filter(|p| !p.private && !p.installed.is_empty() && !p.available.is_empty() && p.available != p.installed)
             .map(|p| format!("{} {}", p.name, p.available))
             .collect();
         found.sort();
