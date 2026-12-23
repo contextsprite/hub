@@ -1454,6 +1454,90 @@ pub struct ModelUse {
     pub took_ms: u64,
 }
 
+/// The longest sentence a problem report may carry, in characters.
+pub const PROBLEM_SAID_MAX: usize = 500;
+
+/// Something the box does differently for a while, to see whether it is
+/// better. `GET /v1/experiments` lists them all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Experiment {
+    /// The name it is set by and that a problem report records: `request_recording`.
+    pub name: String,
+    /// The name for a person to read.
+    pub title: String,
+    pub on: bool,
+}
+
+/// `PUT /v1/experiments`: switch one on or off. Answers the whole list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentSet {
+    pub name: String,
+    pub on: bool,
+}
+
+/// What went wrong, as the person chose it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemKind {
+    WrongAnswer,
+    MissingInformation,
+    RefusedOrStuck,
+    Slower,
+    #[default]
+    Other,
+}
+
+/// `POST /v1/problems`: a person says something went wrong. Answers the
+/// stored [`ProblemReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemNew {
+    /// Where in the app it was made: `chat`, `workflow`, `card`, or a
+    /// screen's name. At most 64 characters.
+    pub place: String,
+    /// What it is about, when there is one: the number of a request to the
+    /// model (`ModelCall::id`) or the `run` that several share. At most 128 characters.
+    #[serde(default)]
+    pub about: String,
+    pub kind: ProblemKind,
+    /// A sentence in the person's words, at most [`PROBLEM_SAID_MAX`] characters.
+    #[serde(default)]
+    pub said: String,
+}
+
+/// A person's report that something went wrong, as the box keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemReport {
+    pub id: u64,
+    pub at: u64,
+    pub place: String,
+    #[serde(default)]
+    pub about: String,
+    /// The experiments that were on when it was made, by name. Written
+    /// then, and not changed when an experiment is switched later.
+    #[serde(default)]
+    pub experiments: Vec<String>,
+    pub kind: ProblemKind,
+    #[serde(default)]
+    pub said: String,
+    /// Somebody has looked at it.
+    #[serde(default)]
+    pub seen: bool,
+}
+
+/// `GET /v1/problems/groups`: how many reports of one kind were made
+/// while one experiment was on. A report made with several on counts
+/// under each; one made with none on counts under the empty name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemGroup {
+    pub experiment: String,
+    pub kind: ProblemKind,
+    pub count: u64,
+    /// How many of them nobody has looked at yet.
+    pub unseen: u64,
+    /// When the latest of them was made.
+    pub latest: u64,
+}
+
 /// The machine the box runs on, as far as the box can tell from inside.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {

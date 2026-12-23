@@ -116,6 +116,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/model/calls/{id}", get(model_call))
         .route("/v1/model/use", get(model_use))
         .route("/v1/machine", get(machine))
+        .route("/v1/experiments", get(experiments).put(experiment_set))
+        .route("/v1/problems", get(problems).post(problem_add))
+        .route("/v1/problems/groups", get(problem_groups))
+        .route("/v1/problems/{id}/seen", post(problem_seen))
         .route("/v1/access_log", get(access_log))
         .route("/v1/access_log/{id}", get(access_sent))
         .route("/v1/connect", get(connect_state).post(connect_open))
@@ -1139,6 +1143,55 @@ async fn model_use(State(hub): State<Arc<Hub>>, Query(q): Query<UseQuery>, metho
 async fn machine(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Machine> {
     authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(crate::machine::look(&hub.dir)))
+}
+
+/// The experiments, each on or off.
+async fn experiments(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Experiment>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::problems::experiments(store_for(&hub, &device)?.as_ref())))
+}
+
+/// Switch an experiment on or off: the list as it is then.
+async fn experiment_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Vec<Experiment>> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let set: ExperimentSet = parse(&body)?;
+    if !crate::problems::set(&store, &set.name, set.on)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such experiment"));
+    }
+    hub.bump();
+    Ok(Json(crate::problems::experiments(&store)))
+}
+
+/// The person says something went wrong: kept with the experiments that are on now.
+async fn problem_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ProblemReport> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let report = crate::problems::add(&store, parse(&body)?)?;
+    hub.bump();
+    Ok(Json(report))
+}
+
+/// The latest reports of something going wrong, newest first.
+async fn problems(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ProblemReport>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(store_for(&hub, &device)?.problems(q.limit.unwrap_or(100).min(1000))?))
+}
+
+/// The reports counted by experiment and kind.
+async fn problem_groups(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ProblemGroup>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::problems::groups(store_for(&hub, &device)?.as_ref())?))
+}
+
+/// Somebody looked at a report.
+async fn problem_seen(State(hub): State<Arc<Hub>>, Path(id): Path<u64>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    if !store_for(&hub, &device)?.problem_seen(id)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such report"));
+    }
+    hub.bump();
+    Ok(Json(serde_json::json!({})))
 }
 
 /// One call of an assistant, with everything it was sent.

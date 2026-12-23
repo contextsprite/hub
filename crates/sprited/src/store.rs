@@ -314,6 +314,9 @@ impl Store {
                calls INTEGER NOT NULL, failed INTEGER NOT NULL, tokens_in INTEGER NOT NULL,
                tokens_out INTEGER NOT NULL, cached INTEGER NOT NULL, took_ms INTEGER NOT NULL,
                PRIMARY KEY (day, task, step, model));
+             CREATE TABLE IF NOT EXISTS problems (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, place TEXT NOT NULL, about TEXT NOT NULL,
+               experiments TEXT NOT NULL, kind TEXT NOT NULL, said TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS graph_entity (
                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
              CREATE TABLE IF NOT EXISTS graph_link (
@@ -1750,6 +1753,59 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---- what a person said went wrong ----
+
+    /// Keep a report, with the experiments that are on now.
+    pub fn problem_add(&self, new: &sprite_proto::ProblemNew, experiments: &[String]) -> Result<sprite_proto::ProblemReport> {
+        let at = crate::now();
+        let db = self.db();
+        db.execute(
+            "INSERT INTO problems (at, place, about, experiments, kind, said) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                at as i64,
+                new.place,
+                new.about,
+                serde_json::to_string(experiments)?,
+                problem_kind(new.kind),
+                new.said
+            ],
+        )?;
+        Ok(sprite_proto::ProblemReport {
+            id: db.last_insert_rowid() as u64,
+            at,
+            place: new.place.clone(),
+            about: new.about.clone(),
+            experiments: experiments.to_vec(),
+            kind: new.kind,
+            said: new.said.clone(),
+            seen: false,
+        })
+    }
+
+    /// The latest reports, newest first.
+    pub fn problems(&self, limit: usize) -> Result<Vec<sprite_proto::ProblemReport>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, at, place, about, experiments, kind, said, seen FROM problems ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(sprite_proto::ProblemReport {
+                id: r.get::<_, i64>(0)? as u64,
+                at: r.get::<_, i64>(1)? as u64,
+                place: r.get(2)?,
+                about: r.get(3)?,
+                experiments: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                kind: serde_json::from_value(serde_json::Value::String(r.get(5)?)).unwrap_or_default(),
+                said: r.get(6)?,
+                seen: r.get::<_, i64>(7)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Somebody looked at a report. False when there is none with this number.
+    pub fn problem_seen(&self, id: u64) -> Result<bool> {
+        Ok(self.db().execute("UPDATE problems SET seen = 1 WHERE id = ?1", [id as i64])? > 0)
+    }
+
     // ---- what the box did by itself ----
 
     /// Keep what a round by the box itself came to.
@@ -2298,6 +2354,11 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+/// A kind of problem as it is written in a row: the word the API uses.
+fn problem_kind(kind: sprite_proto::ProblemKind) -> String {
+    serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 const MODEL_CALL: &str = "id, at, task, step, run, model, maker, tokens_in, tokens_out, cached, took_ms, stop, ok, error, tools, again, sent_chars";
