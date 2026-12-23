@@ -168,7 +168,7 @@ async fn a_key_is_explained_and_tried_when_connecting() {
 }
 
 /// The same against NS itself, with the plugin as shipped and a real key:
-///   NS_KEY=<key> cargo test -p sprited --test train_ns_source -- --ignored --nocapture
+///   NS_KEY=<key> cargo test -p sprited --test all train_ns_source:: -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a key from NS, see above"]
 async fn the_real_ns_answers() {

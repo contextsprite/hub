@@ -137,7 +137,7 @@ async fn a_plugin_uses_another_and_says_so() {
 
 /// The same against PostNL itself, with both plugins as shipped: the
 /// Browser reaches a public site, and nothing on this machine.
-///   cargo test -p sprited --test parcel_postnl_source -- --ignored --nocapture
+///   cargo test -p sprited --test all parcel_postnl_source:: -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "asks PostNL itself"]
 async fn the_real_postnl_answers() {

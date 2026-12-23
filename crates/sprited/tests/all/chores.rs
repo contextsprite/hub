@@ -165,7 +165,7 @@ async fn reminders_and_chores_start_workflows() {
     let review: WorkflowInfo = phone
         .post(
             "/v1/workflows",
-            serde_json::from_str::<Value>(include_str!("../../../workflows/weekly-review.json")).unwrap(),
+            serde_json::from_str::<Value>(include_str!("../../../../workflows/weekly-review.json")).unwrap(),
         )
         .await;
     assert!(
