@@ -668,10 +668,10 @@ pub struct PluginList {
 pub struct PluginFiles {
     pub manifest: String,
     pub component: String,
-    /// Empty at first. When the box answers 409 because a newer file asks
-    /// for something else than the one it has, the person is shown what
-    /// the answer's `asks` says, and if they agree the files are sent
-    /// again with the answer's `approve` here.
+    /// Empty at first. The box then answers 409 and installs nothing: the
+    /// person is shown what the answer's `asks` says, and if they agree
+    /// the same files are sent again with the answer's `approve` here.
+    /// Every install is approved this way.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approve: String,
 }

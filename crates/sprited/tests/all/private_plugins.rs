@@ -2,13 +2,13 @@
 //! the box. Its id starts with `own-`, which no plugin of the index's or
 //! the box's may, and it lives in a folder of its own: that is what says
 //! it is theirs, not checked by Sprite, and the plugin cannot change it.
-//! Any other id is refused, so theirs never takes the place of an index's;
-//! updating is installing a newer file, and the index's update check leaves
-//! it alone. A newer file that asks for something else waits for the
-//! person's approval; the pair is put in place and taken away as one, and
-//! what a cut-short install left is settled when the box starts. Also
-//! confirmed: files copied into the plugin folder by hand load today, but
-//! are not marked as theirs.
+//! Any other id is refused, so theirs never takes the place of an index's,
+//! and the index's update check leaves it alone. Every install waits for
+//! the person's approval of the two files. There is no update in place:
+//! one that is installed is removed first. The pair is put in place and
+//! taken away as one, and what a cut-short install or removal left is
+//! deleted when the box starts. Also confirmed: files copied into the
+//! plugin folder by hand load today, but are not marked as theirs.
 //!
 //! Fetch the plugins first: scripts/fetch-plugins.sh
 
@@ -64,6 +64,19 @@ fn weather_with(change: impl FnOnce(&mut Value)) -> Vec<u8> {
     own_with("weather", change)
 }
 
+/// Install one of the person's own as the app does: the first answer is
+/// the question, and the same files sent again with its `approve` are
+/// installed. Any other first answer is given back as it is.
+async fn install(phone: &Phone, id: &str, manifest: &[u8], component: &[u8]) -> (u16, Value) {
+    let mut files = PluginFiles::new(manifest, component);
+    let (status, said) = phone.send("PUT", &format!("/v1/plugins/{id}"), Some(json!(files))).await;
+    let Some(approve) = said["approve"].as_str().filter(|_| status == 409) else {
+        return (status, said);
+    };
+    files.approve = approve.to_string();
+    phone.send("PUT", &format!("/v1/plugins/{id}"), Some(json!(files))).await
+}
+
 fn names_in(folder: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
@@ -74,7 +87,7 @@ fn names_in(folder: &std::path::Path) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
+async fn a_private_plugin_is_installed_from_files_once_approved_marked_and_removed() {
     let dir = tempfile::tempdir().unwrap();
     // A stand-in for the index: it offers mail only, not weather.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -104,9 +117,36 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     let sprite = BoxProc::start_with(SPRITED, &data, &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
 
-    // Install from the two files: checked as far as a file can be, kept,
-    // marked as theirs, and the person told once what the mark means.
-    let files = PluginFiles::new(&weather_with(|_| ()), &built("weather.wasm"));
+    // Handed the two files, the box installs nothing and runs nothing of
+    // them: it answers with what the plugin asks for, for the person to see.
+    let mut files = PluginFiles::new(&weather_with(|_| ()), &built("weather.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    assert_eq!(status, 409, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("nothing was installed"), "{said}");
+    assert!(
+        said["asks"]["hosts"].as_array().unwrap().contains(&json!("api.open-meteo.com:443")),
+        "the person is shown what it asks for: {said}"
+    );
+    let approve = said["approve"].as_str().unwrap().to_string();
+    assert!(!data.join("plugins/own/weather").exists(), "nothing was kept");
+    let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert!(have.is_empty());
+    let (_, all) = phone.send("GET", "/v1/notices", None).await;
+    assert!(!all.as_array().unwrap().iter().any(|n| n["by"] == "plugins"), "{all}");
+    // The approval is of these two files. It is none of another component
+    // under the same manifest, and a hash of the manifest alone is none.
+    let mut swapped = PluginFiles::new(&weather_with(|_| ()), &built("calendar.wasm"));
+    swapped.approve = approve.clone();
+    let (status, other) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(swapped))).await;
+    assert_eq!(status, 409, "{other}");
+    assert_ne!(other["approve"], said["approve"]);
+    files.approve = hash(&weather_with(|_| ()));
+    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
+    assert!(!data.join("plugins/own/weather").exists(), "nothing was kept");
+
+    // Approved: checked as far as a file can be, kept, marked as theirs,
+    // and the person told once what the mark means.
+    files.approve = approve.clone();
     let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
     assert_eq!(
         (status, got["id"].as_str(), got["private"].as_bool()),
@@ -164,115 +204,61 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     assert_eq!(names_in(&data.join("plugins")), ["own"]);
     assert_eq!(names_in(&own), ["weather"]);
 
-    // A component that does not compile is refused, and the old files stay.
-    let files = PluginFiles::new(&weather_with(|_| ()), b"this is not a component");
-    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    // A component that does not compile is refused, before the person is
+    // asked anything.
+    let files = PluginFiles::new(&own_with("calendar", |_| ()), b"this is not a component");
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-calendar", Some(json!(files))).await;
     assert_eq!(status, 400);
     assert!(said["error"].as_str().unwrap().contains("not a plugin this box can run"), "{said}");
 
     // A manifest that names another plugin is refused.
-    let files = PluginFiles::new(&built("mail.json"), &built("weather.wasm"));
-    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    let files = PluginFiles::new(&built("mail.json"), &built("calendar.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-calendar", Some(json!(files))).await;
     assert_eq!(status, 400);
-    assert!(said["error"].as_str().unwrap().contains("the plugin mail, not own-weather"), "{said}");
-    // So is the weather plugin's own manifest: its id is not theirs.
-    let files = PluginFiles::new(&built("weather.json"), &built("weather.wasm"));
-    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    assert!(said["error"].as_str().unwrap().contains("the plugin mail, not own-calendar"), "{said}");
+    // So is the calendar plugin's own manifest: its id is not theirs.
+    let files = PluginFiles::new(&built("calendar.json"), &built("calendar.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-calendar", Some(json!(files))).await;
     assert_eq!(status, 400);
-    assert!(said["error"].as_str().unwrap().contains("the plugin weather, not own-weather"), "{said}");
-
-    // Update is installing a newer file: the mark stays, the warning comes
-    // once more.
-    let files = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.2.0")), &built("weather.wasm"));
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
-    assert_eq!(
-        (status, got["version"].as_str(), got["private"].as_bool()),
-        (200, Some("0.2.0"), Some(true)),
-        "{got}"
-    );
-    let list: PluginList = phone.get("/v1/plugins").await;
-    let weather = list.plugins.iter().find(|p| p.id == "own-weather").unwrap();
-    assert_eq!(weather.installed, "0.2.0");
-    assert!(weather.private);
-    let (_, all) = phone.send("GET", "/v1/notices", None).await;
-    assert_eq!(
-        all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(),
-        2,
-        "once per install: {all}"
-    );
-
-    // A newer file that asks for something else, here another host to
-    // reach, replaces nothing and does not run until the person has seen
-    // what it asks for and approved it. The one on the box keeps running.
-    let wider = weather_with(|m| {
-        m["version"] = json!("0.3.0");
-        m["hosts"].as_array_mut().unwrap().push(json!("elsewhere.example:443"));
-    });
-    let mut files = PluginFiles::new(&wider, &built("weather.wasm"));
-    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
-    assert_eq!(status, 409, "{said}");
-    assert!(said["error"].as_str().unwrap().contains("nothing was replaced"), "{said}");
-    assert!(
-        said["asks"]["hosts"].as_array().unwrap().contains(&json!("elsewhere.example:443")),
-        "the person is shown what it asks for: {said}"
-    );
-    let on_box: Value = serde_json::from_slice(&std::fs::read(own.join("weather/manifest.json")).unwrap()).unwrap();
-    assert_eq!(on_box["version"], "0.2.0", "the file on the box is the one that was approved");
+    assert!(said["error"].as_str().unwrap().contains("the plugin calendar, not own-calendar"), "{said}");
     assert_eq!(names_in(&own), ["weather"]);
+
+    // There is no update in place. A second install of an id that is
+    // installed is refused, the same files or newer ones, approved or not:
+    // it is removed first. What is on the box is untouched and runs on.
+    let newer = weather_with(|m| m["version"] = json!("0.2.0"));
+    for (manifest, approve) in [(weather_with(|_| ()), approve.clone()), (newer.clone(), String::new())] {
+        let mut files = PluginFiles::new(&manifest, &built("weather.wasm"));
+        files.approve = approve;
+        let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+        assert_eq!(status, 400, "{said}");
+        let said = said["error"].as_str().unwrap();
+        assert!(said.contains("already installed") && said.contains("Remove it first"), "{said}");
+    }
+    let on_box: Value = serde_json::from_slice(&std::fs::read(own.join("weather/manifest.json")).unwrap()).unwrap();
+    assert_eq!(on_box["version"], "0.1.0");
+    assert_eq!(names_in(&own), ["weather"]);
+    assert_eq!(names_in(&own.join("weather")), ["component.wasm", "manifest.json"]);
     let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
     assert_eq!(sources[0].state, "working", "the one on the box keeps running");
     let (_, all) = phone.send("GET", "/v1/notices", None).await;
-    assert_eq!(all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(), 2, "{all}");
-    // An approval of some other file is no approval of this one.
-    files.approve = hash(&weather_with(|_| ()));
-    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
-    files.approve = said["approve"].as_str().unwrap().to_string();
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
     assert_eq!(
-        (status, got["version"].as_str(), got["private"].as_bool()),
-        (200, Some("0.3.0"), Some(true)),
-        "{got}"
+        all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(),
+        1,
+        "once per install: {all}"
     );
-
-    // Several installs at once: one after the other, each whole. What is
-    // left is one of them, both files and the mark, and no litter.
-    let (a, b) = (
-        PluginFiles::new(&weather_with(|m| m["version"] = json!("0.4.0")), &built("weather.wasm")),
-        PluginFiles::new(&weather_with(|m| m["version"] = json!("0.5.0")), &built("weather.wasm")),
-    );
-    let (a, b) = (
-        json!({ "manifest": a.manifest, "component": a.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.4.0"))) }),
-        json!({ "manifest": b.manifest, "component": b.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.5.0"))) }),
-    );
-    let done = tokio::join!(
-        phone.send("PUT", "/v1/plugins/own-weather", Some(a.clone())),
-        phone.send("PUT", "/v1/plugins/own-weather", Some(b.clone())),
-        phone.send("PUT", "/v1/plugins/own-weather", Some(a.clone())),
-        phone.send("PUT", "/v1/plugins/own-weather", Some(b.clone())),
-    );
-    assert_eq!((done.0.0, done.1.0, done.2.0, done.3.0), (200, 200, 200, 200), "{done:?}");
-    assert_eq!(names_in(&own), ["weather"]);
-    assert_eq!(names_in(&own.join("weather")), ["component.wasm", "manifest.json"]);
-    let list: PluginList = phone.get("/v1/plugins").await;
-    let weather = list.plugins.iter().find(|p| p.id == "own-weather").unwrap();
-    assert!(weather.private && ["0.4.0", "0.5.0"].contains(&weather.installed.as_str()), "{weather:?}");
-    let was = weather.installed.clone();
 
     let failing = shutting_works(dir.path());
     if failing {
-        // An install that fails on the way leaves what was there, whole
-        // and marked, and nothing half done beside it.
+        // An install that fails on the way leaves nothing half done.
         shut(&own, true);
-        let files = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.6.0")), &built("weather.wasm"));
-        let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+        let (status, said) = install(&phone, "own-calendar", &own_with("calendar", |_| ()), &built("calendar.wasm")).await;
         shut(&own, false);
         assert_eq!(status, 400, "{said}");
-        assert!(said["error"].as_str().unwrap().contains("what was there is as it was"), "{said}");
+        assert!(said["error"].as_str().unwrap().contains("could not be installed"), "{said}");
         assert_eq!(names_in(&own), ["weather"]);
-        assert_eq!(names_in(&own.join("weather")), ["component.wasm", "manifest.json"]);
-        let list: PluginList = phone.get("/v1/plugins").await;
-        let weather = list.plugins.iter().find(|p| p.id == "own-weather").unwrap();
-        assert!(weather.private && weather.installed == was, "{weather:?}");
+        let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+        assert!(!have.iter().any(|c| c.id == "own-calendar"));
     }
 
     // Remove works as today, mark and all.
@@ -283,22 +269,19 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     if failing {
         // The box cannot look at where it is kept: that is an error, never
         // read as "not there". Removing does not say there was nothing,
-        // and installing does not take it for a first install.
+        // and installing does not take the id for a free one.
         std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o000)).unwrap();
         let (status, said) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
-        let wider = weather_with(|m| m["hosts"].as_array_mut().unwrap().push(json!("other.example:443")));
-        let (put, put_said) = phone
-            .send("PUT", "/v1/plugins/own-weather", Some(json!(PluginFiles::new(&wider, &built("weather.wasm")))))
-            .await;
+        let (put, put_said) = install(&phone, "own-weather", &newer, &built("weather.wasm")).await;
         shut(&own, false);
         assert_eq!(status, 500, "{said}");
         assert!(said["error"].as_str().unwrap().contains("remove it again to finish"), "{said}");
         assert_eq!(put, 400, "{put_said}");
-        assert!(put_said["error"].as_str().unwrap().contains("what was there is as it was"), "{put_said}");
+        assert!(put_said["error"].as_str().unwrap().contains("could not be looked up"), "{put_said}");
         assert_eq!(names_in(&own), ["weather"]);
         let list: PluginList = phone.get("/v1/plugins").await;
         let weather = list.plugins.iter().find(|p| p.id == "own-weather").unwrap();
-        assert!(weather.private && weather.installed == was, "{weather:?}");
+        assert!(weather.private && weather.installed == "0.1.0", "{weather:?}");
 
         // Its files cannot be deleted: the person is told, it is not
         // called removed, and it no longer loads.
@@ -308,56 +291,49 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
         assert!(said["error"].as_str().unwrap().contains("remove it again to finish"), "{said}");
         let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
         assert!(have.is_empty(), "half removed, it does not load");
-        assert_eq!(names_in(&own), [".weather.gone", ".weather.was"]);
+        assert_eq!(names_in(&own), [".weather.gone"]);
         // Removing it again finishes, and says it removed it, not that
         // there was nothing.
         shut(&own.join(".weather.gone"), false);
     }
     let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
     assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
-    assert_eq!(names_in(&own), [".weather.was"], "nothing of it is left but what it asked for");
+    assert!(names_in(&own).is_empty(), "nothing of it is left");
     assert_eq!(names_in(&data.join("plugins")), ["own"], "nothing of it among the index's plugins");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert!(have.is_empty());
     let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
     assert_eq!((status, gone["removed"].as_bool()), (200, Some(false)), "{gone}");
 
-    // Removed is not forgotten. Sources set up with it may still be on the
-    // box, in the data of someone who is locked too, and start again with
-    // whatever is installed under its id. So one that asks for something
-    // else than the removed one did, here another host to reach, is not
-    // installed until the person has seen what it asks for and approved it.
-    let wider = weather_with(|m| m["hosts"].as_array_mut().unwrap().push(json!("elsewhere.example:443")));
-    let mut files = PluginFiles::new(&wider, &built("weather.wasm"));
-    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
-    assert_eq!(status, 409, "{said}");
-    assert!(
-        said["asks"]["hosts"].as_array().unwrap().contains(&json!("elsewhere.example:443")),
-        "the person is shown what it asks for: {said}"
-    );
-    assert_eq!(names_in(&own), [".weather.was"], "nothing was installed");
+    // A change is remove, then install, and the install needs the person's
+    // approval again: the very files that were approved and installed
+    // before are a question once more, and so are newer ones.
+    for manifest in [weather_with(|_| ()), newer.clone()] {
+        let files = PluginFiles::new(&manifest, &built("weather.wasm"));
+        let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["asks"]["hosts"].is_array(), "the person is shown what it asks for: {said}");
+    }
+    assert!(names_in(&own).is_empty(), "nothing was installed");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert!(have.is_empty());
-    files.approve = hash(&weather_with(|_| ()));
+    // An approval of the earlier files is none of the newer ones.
+    let mut files = PluginFiles::new(&newer, &built("weather.wasm"));
+    files.approve = approve;
     assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
-    // One that asks for what the removed one did goes back without the
-    // question, as an update would.
-    let same = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.7.0")), &built("weather.wasm"));
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(same))).await;
-    assert_eq!((status, got["version"].as_str()), (200, Some("0.7.0")), "{got}");
+    let (status, got) = install(&phone, "own-weather", &newer, &built("weather.wasm")).await;
+    assert_eq!(
+        (status, got["version"].as_str(), got["private"].as_bool()),
+        (200, Some("0.2.0"), Some(true)),
+        "{got}"
+    );
     assert_eq!(names_in(&own), ["weather"]);
-    // Removed again, the wider one is installed once it is approved.
-    let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
-    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
-    files.approve = said["approve"].as_str().unwrap().to_string();
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
-    assert_eq!((status, got["private"].as_bool()), (200, Some(true)), "{got}");
-    assert_eq!(names_in(&own), ["weather"]);
-    // An id the box never had a plugin under has nothing set up with it,
-    // and is installed without the question.
-    let files = PluginFiles::new(&own_with("mail", |_| ()), &built("mail.wasm"));
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-mail", Some(json!(files))).await;
-    assert_eq!((status, got["id"].as_str()), (200, Some("own-mail")), "{got}");
+    let (_, all) = phone.send("GET", "/v1/notices", None).await;
+    assert_eq!(
+        all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(),
+        2,
+        "once per install: {all}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -435,9 +411,7 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
     // The index cannot be read and the box has never read it. Whose an id
     // is does not hang on the index: one of their own is installed, and
     // one without `own-` is refused, whatever the index would say.
-    let (status, got) = phone
-        .send("PUT", "/v1/plugins/own-weather", Some(json!(PluginFiles::new(&theirs, &built("weather.wasm")))))
-        .await;
+    let (status, got) = install(&phone, "own-weather", &theirs, &built("weather.wasm")).await;
     assert_eq!((status, got["private"].as_bool()), (200, Some(true)), "{got}");
     let files = PluginFiles::new(&built("mail.json"), &built("mail.wasm"));
     assert_eq!(phone.send("PUT", "/v1/plugins/mail", Some(json!(files))).await.0, 400);
@@ -535,26 +509,19 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
         );
     }
 
-    // A second one of their own, then the box stops as if in the middle of
-    // two updates. Weather's was cut between its two steps: the one that
-    // was there is moved aside and the new one never got into place.
-    // Calendar's got into place, with the old one not yet deleted. A
-    // removal of a third was cut short too.
-    let files = PluginFiles::new(&own_with("calendar", |_| ()), &built("calendar.wasm"));
-    assert_eq!(phone.send("PUT", "/v1/plugins/own-calendar", Some(json!(files))).await.0, 200);
+    // A second one of their own, then the box stops as if an install of a
+    // third was cut short before it got into place, and a removal of a
+    // fourth before it was deleted.
+    let (status, got) = install(&phone, "own-calendar", &own_with("calendar", |_| ()), &built("calendar.wasm")).await;
+    assert_eq!(status, 200, "{got}");
     sprite.stop();
-    std::fs::rename(own.join("weather"), own.join(".weather.old")).unwrap();
-    std::fs::create_dir(own.join(".weather.new")).unwrap();
-    std::fs::write(own.join(".weather.new/component.wasm"), b"half a file").unwrap();
-    std::fs::create_dir(own.join(".calendar.old")).unwrap();
-    std::fs::write(own.join(".calendar.old/manifest.json"), own_with("calendar", |m| m["version"] = json!("0.0.1"))).unwrap();
-    std::fs::write(own.join(".calendar.old/component.wasm"), built("calendar.wasm")).unwrap();
+    std::fs::create_dir(own.join(".bank.new")).unwrap();
+    std::fs::write(own.join(".bank.new/component.wasm"), b"half a file").unwrap();
     std::fs::create_dir(own.join(".mail.gone")).unwrap();
     std::fs::write(own.join(".mail.gone/manifest.json"), own_with("mail", |_| ())).unwrap();
 
-    // When it starts, before anything is listed or run, each is settled by
-    // the one rule: weather's old one is back, whole and still theirs;
-    // calendar's new one stays; the litter is gone.
+    // When it starts, before anything is listed or run, the litter is
+    // deleted and the two that were installed are as they were.
     up.store(false, Ordering::SeqCst);
     let sprite = BoxProc::start_on(SPRITED, &data, at, &env).await;
     let phone = phone.at(at, &cert_pem);
@@ -573,12 +540,12 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     let of = |id: &str| have.iter().find(|c| c.id == id).unwrap();
     assert!(of("own-weather").private && of("own-weather").version == "0.1.0");
-    assert!(of("own-calendar").private && of("own-calendar").version != "0.0.1");
-    assert!(!have.iter().any(|c| c.id == "own-mail"));
+    assert!(of("own-calendar").private);
+    assert!(!have.iter().any(|c| c.id == "own-mail" || c.id == "own-bank"));
     // The index's plugin of the like name could not take the id meanwhile:
     // it is not the same id.
     assert!(!of("weather").private);
-    // It runs again, and can be updated and removed as before.
+    // It runs again, and can be removed as before.
     let mut working = String::new();
     for _ in 0..100 {
         let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
@@ -589,19 +556,10 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(working, "working");
-    let newer = own_with("weather", |m| m["version"] = json!("0.2.0"));
-    let (status, got) = phone
-        .send("PUT", "/v1/plugins/own-weather", Some(json!(PluginFiles::new(&newer, &built("weather.wasm")))))
-        .await;
-    assert_eq!((status, got["version"].as_str()), (200, Some("0.2.0")), "{got}");
     assert_eq!(phone.send("DELETE", &format!("/v1/sources/{}", source.id), None).await.0, 200);
     let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
     assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
-    assert_eq!(
-        names_in(&own),
-        [".weather.was", "calendar"],
-        "what it asked for is kept, and nothing else of it"
-    );
+    assert_eq!(names_in(&own), ["calendar"], "nothing of it is left");
     assert!(plugins.join("weather.json").exists(), "removing theirs leaves the index's of the like name");
     drop(sprite);
 }
@@ -635,4 +593,94 @@ async fn files_copied_by_hand_load_but_carry_no_mark() {
         !all.as_array().unwrap().iter().any(|n| n["by"] == "plugins"),
         "no warning for a hand copy: {all}"
     );
+}
+
+/// Removing a plugin while sources set up with it survive, as those of
+/// another person of the household do: what runs of it is stopped, the
+/// sources rest, and whatever is installed under its id afterwards does
+/// not start with them until the person has approved it.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approval() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let mut config = sprited::Config::new(dir.path(), addr);
+    config.connectors = dir.path().join("none");
+    config.plain_connections = true;
+    let hub = sprited::hub::Hub::open(&config, None).unwrap();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
+        .await
+        .unwrap();
+    let app = sprited::api::router(hub.clone());
+    let serving = tokio::spawn(async move {
+        axum_server::bind_rustls(addr, tls).serve(app.into_make_service()).await.unwrap();
+    });
+    sprited::sources::spawn(hub.clone());
+    wait_until_up(addr).await;
+    let link = ClaimLink::parse(std::fs::read_to_string(dir.path().join("claim.txt")).unwrap().lines().nth(1).unwrap()).unwrap();
+    let phone = Phone::claim(addr, &link, "Noor").await;
+    let own = dir.path().join("plugins/own");
+
+    // The calendar plugin as their own: it runs for as long as it has a
+    // source. Its calendar is at an address nothing answers on, so each
+    // run ends in trouble of its own and then waits half a minute.
+    let (manifest, component) = (own_with("calendar", |_| ()), built("calendar.wasm"));
+    let (status, got) = install(&phone, "own-calendar", &manifest, &component).await;
+    assert_eq!(status, 200, "{got}");
+    let (status, source) = phone
+        .send(
+            "POST",
+            "/v1/sources",
+            Some(json!({ "connector": "own-calendar", "name": "", "settings": { "url": "http://127.0.0.1:1/home.ics" } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{source}");
+    let id = source["id"].as_str().unwrap().to_string();
+    let trouble = async |want: &dyn Fn(&str) -> bool| {
+        let mut error = String::new();
+        for _ in 0..150 {
+            let source: SourceInfo = phone.get(&format!("/v1/sources/{id}")).await;
+            error = source.error;
+            if want(&error) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        error
+    };
+    let gone = |error: &str| error.contains("does not have the own-calendar plugin");
+    let ran = trouble(&|error| !error.is_empty()).await;
+    assert!(!ran.is_empty() && !gone(&ran), "the plugin ran and could not reach the calendar: {ran}");
+
+    // Removed with the source still there, as the box does when the source
+    // is another person's. Its run, waiting to try again, is stopped
+    // there and then; the next one finds no plugin, and nothing of the
+    // removed one is left on the disk or runs.
+    assert!(hub.plugin_remove("own-calendar").unwrap());
+    assert!(names_in(&own).is_empty());
+    let rests = trouble(&gone).await;
+    assert!(gone(&rests), "the run was stopped and the source rests: {rests}");
+    let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert!(have.is_empty());
+    let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
+    assert_eq!(sources.len(), 1, "the source survives");
+    // Removing again: there is nothing more to remove, and that is no error.
+    assert!(!hub.plugin_remove("own-calendar").unwrap());
+
+    // Installed again under the id the source waits on: a question first,
+    // and the source goes on resting, whatever the files are.
+    let files = PluginFiles::new(&manifest, &component);
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-calendar", Some(json!(files))).await;
+    assert_eq!(status, 409, "{said}");
+    assert!(names_in(&own).is_empty(), "nothing was installed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let source: SourceInfo = phone.get(&format!("/v1/sources/{id}")).await;
+    assert!(gone(&source.error), "nothing runs before the approval: {}", source.error);
+
+    // Approved, the source starts again with it.
+    let (status, got) = install(&phone, "own-calendar", &manifest, &component).await;
+    assert_eq!((status, got["private"].as_bool()), (200, Some(true)), "{got}");
+    let again = trouble(&|error| !gone(error)).await;
+    assert!(!gone(&again), "the source runs again: {again}");
+    serving.abort();
 }

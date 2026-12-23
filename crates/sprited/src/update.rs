@@ -165,8 +165,8 @@ impl Hub {
 
     /// The installed plugins the index has a newer version of, as
     /// "Bank accounts 0.2.0", by name. None when the index cannot be read.
-    /// A plugin of the person's own is left alone: its files are updated
-    /// by hand, never from the index.
+    /// A plugin of the person's own is left alone: the index has no say
+    /// on it.
     pub(crate) async fn plugin_updates(&self) -> Vec<String> {
         let mut found: Vec<String> = self
             .plugin_offers()

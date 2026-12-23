@@ -4,8 +4,10 @@
 //! in its data folder. A person can also hand the box a plugin's two files
 //! directly, as their own: it is tried the same way and kept under an id
 //! that starts with `own-`, in a folder of its own. No plugin of the
-//! index's has such an id, so the two never meet. Updating is installing
-//! again; removing deletes the files. Nothing here needs a restart.
+//! index's has such an id, so the two never meet. Updating one of the
+//! index's is installing it again; one of the person's own is installed
+//! and removed, never replaced in place. Removing deletes the files.
+//! Nothing here needs a restart.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use sha2::Digest;
 use sprite_proto::{ConnectorInfo, PluginEntry, PluginFiles, PluginList, PluginOffer};
 
 use crate::hub::Hub;
-use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, own_was, sweep, there, valid_id};
+use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, sweep, there, valid_id};
 
 /// The index of first-party plugins.
 pub const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/contextsprite/hub/main/plugins.json";
@@ -28,14 +30,15 @@ const MAX_FILE: usize = 32 << 20;
 /// with room for the JSON around them.
 pub(crate) const FILES_MOST: usize = (MAX_FILE + (1 << 20)) / 3 * 4 + 65_536;
 
-/// A newer file of a person's own plugin asks for something else than the
-/// one on the box does. Nothing was replaced; installing it again with
-/// `approve` says the person saw what it asks for and agrees.
+/// A plugin of the person's own is installed only once they have seen
+/// what it asks for and agreed, every time. Nothing was installed;
+/// installing it again with `approve` says they agree to these two files.
 #[derive(Debug)]
 pub struct NeedsApproval {
-    /// What to send back as `PluginFiles::approve`.
+    /// What to send back as `PluginFiles::approve`: it stands for these
+    /// two files and no others.
     pub approve: String,
-    /// The newer file's manifest: what it asks for.
+    /// The manifest: what the plugin asks for.
     pub asks: ConnectorInfo,
 }
 
@@ -43,7 +46,7 @@ impl std::fmt::Display for NeedsApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} {} asks for something else than the one on the box; nothing was replaced. Look at what it asks for and approve it to install it",
+            "{} {} is yours, not checked by Sprite; nothing was installed. Look at what it asks for and approve it to install it",
             self.asks.name, self.asks.version
         )
     }
@@ -204,9 +207,12 @@ impl Hub {
     /// id starts with `own-`, which no plugin of the index's or the box's
     /// does, and that is what says it is theirs, not checked by Sprite; any
     /// other id is refused. It is tried as the index's are and kept in a
-    /// folder of its own. Installing again with a newer file updates it; a
-    /// newer file that asks for something else is a `NeedsApproval` error
-    /// until the person approves it.
+    /// folder of its own. One that is installed is never replaced: it is
+    /// removed first. And every install is a `NeedsApproval` error until
+    /// the person has approved these two files, whether or not the id was
+    /// installed before: sources set up with an earlier one may still be
+    /// there and would start with whatever takes its id. Compiling runs
+    /// nothing of the plugin, and nothing of it runs before the approval.
     pub async fn plugin_install_files(self: &Arc<Self>, id: &str, files: &PluginFiles) -> Result<ConnectorInfo> {
         let Some(name) = own_name(id) else {
             bail!(
@@ -219,23 +225,25 @@ impl Hub {
         if info.id != id {
             bail!("that file is the plugin {}, not {id}", info.id);
         }
+        let place = self.connectors.own().join(name);
+        let taken = || anyhow!("{id} is already installed; nothing was changed. Remove it first, then install this one");
+        if there(&place).with_context(|| format!("{id} could not be looked up"))? {
+            return Err(taken());
+        }
         self.plugin_try(id, &wasm).await?;
+        let approve = approval(&manifest, &wasm);
+        if !files.approve.trim().eq_ignore_ascii_case(&approve) {
+            return Err(NeedsApproval { approve, asks: info }.into());
+        }
         {
-            // Compiling took a while: what is there is looked at only now,
+            // Compiling took a while: what is there is looked at again,
             // with everyone else held off until the files are in place.
             let _one = self.connectors.publishing();
-            (|| {
-                self.connectors.own_settle(name)?;
-                self.plugin_approved(name, &info, &manifest, files.approve.trim())?;
-                publish_own(&self.connectors.own(), name, &manifest, &wasm)?;
-                // The one in place says what was agreed to from here on.
-                let _ = sweep(&own_was(&self.connectors.own(), name));
-                Ok(())
-            })()
-            .map_err(|e: anyhow::Error| match e.downcast_ref::<NeedsApproval>() {
-                Some(_) => e,
-                None => e.context(format!("{id} could not be kept; what was there is as it was")),
-            })?;
+            self.connectors.own_settle(name).with_context(|| format!("{id} could not be installed"))?;
+            if there(&place).with_context(|| format!("{id} could not be looked up"))? {
+                return Err(taken());
+            }
+            publish_own(&self.connectors.own(), name, &manifest, &wasm).with_context(|| format!("{id} could not be installed"))?;
         }
         self.plugin_kept(id);
         println!("sprited: installed plugin {id} {} (yours, not checked by Sprite)", info.version);
@@ -250,39 +258,8 @@ impl Hub {
             .with_context(|| format!("{id} is not a plugin this box can run"))
     }
 
-    /// A newer file of a person's own plugin that asks for something else
-    /// than the one on the box is not put in its place, and so does not
-    /// run, until the person has approved that very manifest. The one on
-    /// the box keeps running meanwhile. One that was removed counts as the
-    /// one on the box: sources set up with it may still be there, in the
-    /// data of someone who is locked too, and would start again with
-    /// whatever takes its id. Only an id this box never had a plugin under
-    /// is installed without the question: nothing is set up with it yet.
-    fn plugin_approved(&self, name: &str, info: &ConnectorInfo, manifest: &[u8], approved: &str) -> Result<()> {
-        let own = self.connectors.own();
-        let (folder, was) = (own.join(name), own_was(&own, name));
-        let agreed = if there(&folder)? {
-            folder.join(OWN_MANIFEST)
-        } else if there(&was)? {
-            was
-        } else {
-            return Ok(());
-        };
-        // One that cannot be read is not known to ask for the same.
-        let now = std::fs::read(agreed)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ConnectorInfo>(&bytes).ok());
-        let approve = hex::encode(sha2::Sha256::digest(manifest));
-        if now.is_some_and(|now| asks(&now) == asks(info)) || approved.eq_ignore_ascii_case(&approve) {
-            return Ok(());
-        }
-        Err(NeedsApproval { approve, asks: info.clone() }.into())
-    }
-
     /// Remove a plugin that was installed. People's sources of it stay, and
-    /// rest until it is installed again; of a person's own, what it asked
-    /// for is kept, so one that asks for something else is not installed
-    /// in its place without their approval. False when there was nothing of it
+    /// rest until it is installed again. False when there was nothing of it
     /// to remove. When it cannot be looked up or a file cannot be deleted
     /// that is an error, and removing it again finishes what is left.
     pub fn plugin_remove(self: &Arc<Self>, id: &str) -> Result<bool> {
@@ -293,10 +270,13 @@ impl Hub {
         let done = if id.starts_with(OWN) {
             self.plugin_delete_own(id)
         } else {
-            self.plugin_delete(id)
+            let done = self.plugin_delete(id);
+            if !matches!(done, Ok(false)) {
+                // Whatever went: it must not keep running from the compiled copy.
+                self.plugin_kept(id);
+            }
+            done
         };
-        // Whatever went: it must not keep running from the compiled copy.
-        self.plugin_kept(id);
         let removed = done.with_context(|| format!("{id} could not be removed completely; remove it again to finish"))?;
         if removed {
             println!("sprited: removed plugin {id}");
@@ -304,33 +284,28 @@ impl Hub {
         Ok(removed)
     }
 
-    /// The person's own: what it asked for is written down first, then it
-    /// is out of the way in one step, so it is whole or gone, and then
-    /// deleted. If the note cannot be written it is not removed.
+    /// The person's own: it is moved out of the way in one step, so it is
+    /// whole or gone and nothing can load it again; then what runs of it
+    /// is stopped, in every person's sources that are open; and only then
+    /// is it deleted. What an earlier try could not delete is finished
+    /// first, and counts as removing it.
     fn plugin_delete_own(&self, id: &str) -> Result<bool> {
         let Some(name) = own_name(id) else { return Ok(false) };
         let own = self.connectors.own();
         let (place, gone) = (own.join(name), own.join(format!(".{name}.gone")));
-        // What an earlier try could not delete is finished now, and counts.
         let left = there(&gone)?;
+        if left {
+            // Out of the way already, but it may still run from the compiled copy.
+            self.plugin_kept(id);
+        }
         self.connectors.own_settle(name)?;
-        if there(&place)? {
-            // One with no manifest is not known to have asked for anything
-            // a newer one does: the empty note says so.
-            let asked = match std::fs::read(place.join(OWN_MANIFEST)) {
-                Ok(asked) => asked,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e).context("reading what it asks for"),
-            };
-            let mut note = std::fs::File::create(own_was(&own, name)).context("noting what it asked for")?;
-            std::io::Write::write_all(&mut note, &asked).context("noting what it asked for")?;
-            note.sync_all().context("noting what it asked for")?;
-        }
         match std::fs::rename(&place, &gone) {
-            Ok(()) => sweep(&gone).map(|_| true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(left),
-            Err(e) => Err(e).context("moving it out of the way"),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(left),
+            Err(e) => return Err(e).context("moving it out of the way"),
         }
+        self.plugin_kept(id);
+        sweep(&gone).map(|_| true)
     }
 
     /// The index's: the manifest first, so what is left of it is not
@@ -379,24 +354,24 @@ fn plugin_bytes(what: &str, encoded: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// What a plugin asks for: its manifest without what only describes it.
-fn asks(info: &ConnectorInfo) -> serde_json::Value {
-    let mut asks = serde_json::to_value(info).unwrap_or_default();
-    if let Some(fields) = asks.as_object_mut() {
-        for told in ["name", "version", "about", "private"] {
-            fields.remove(told);
-        }
-    }
-    asks
+/// What the person approves when they install a plugin of their own: a
+/// hash over both files, so it stands for this manifest with this
+/// component and no other pair.
+fn approval(manifest: &[u8], wasm: &[u8]) -> String {
+    let mut hash = sha2::Sha256::new();
+    hash.update((manifest.len() as u64).to_le_bytes());
+    hash.update(manifest);
+    hash.update(wasm);
+    hex::encode(hash.finalize())
 }
 
-/// Put a person's own plugin in its folder, `own/<name>/`: both files are
-/// written to a folder beside it first and that folder takes the place in
-/// one step, so the pair is there together or not at all. One that is
-/// replaced is moved aside first; if the box stops between the two steps,
-/// `Connectors::own_settle` puts it back. Call that first.
+/// Put a person's own plugin in its folder, `own/<name>/`, where there is
+/// none: both files are written to a folder beside it first and that
+/// folder takes the place in one step, so the pair is there together or
+/// not at all. What a try that was cut short left is deleted by
+/// `Connectors::own_settle`. Call that first.
 fn publish_own(own: &Path, name: &str, manifest: &[u8], wasm: &[u8]) -> Result<()> {
-    let (place, new, old) = (own.join(name), own.join(format!(".{name}.new")), own.join(format!(".{name}.old")));
+    let (place, new) = (own.join(name), own.join(format!(".{name}.new")));
     std::fs::create_dir_all(own)?;
     let staged = (|| -> Result<()> {
         std::fs::create_dir(&new)?;
@@ -405,24 +380,10 @@ fn publish_own(own: &Path, name: &str, manifest: &[u8], wasm: &[u8]) -> Result<(
             std::io::Write::write_all(&mut file, bytes)?;
             file.sync_all()?;
         }
-        let had = there(&place)?;
-        if had {
-            std::fs::rename(&place, &old)?;
-        }
-        if let Err(e) = std::fs::rename(&new, &place) {
-            if had {
-                std::fs::rename(&old, &place).context("and the one that was there could not be put back yet")?;
-            }
-            return Err(e.into());
-        }
-        Ok(())
+        Ok(std::fs::rename(&new, &place)?)
     })();
     if staged.is_err() {
         let _ = sweep(&new);
-        return staged;
     }
-    // The new one is in place; the old one is only litter now, and
-    // settling deletes it if this cannot.
-    let _ = sweep(&old);
-    Ok(())
+    staged
 }

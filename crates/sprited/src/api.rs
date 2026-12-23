@@ -428,12 +428,11 @@ async fn plugin_install(State(hub): State<Arc<Hub>>, Path(id): Path<String>, met
 }
 
 /// Install a plugin from the person's own two files, base64 in
-/// `PluginFiles`, under an id that starts with `own-`. It is kept as
-/// theirs, not checked by Sprite, and
-/// they are told once per install what that means. Installing again with
-/// a newer file updates it. A newer file that asks for something else
-/// than the one on the box is answered 409 with what it asks for, and
-/// replaces nothing until it is sent again with that answer's `approve`.
+/// `PluginFiles`, under an id that starts with `own-`. The first answer
+/// is always 409 with what it asks for; nothing is installed until the
+/// same files are sent again with that answer's `approve`. It is kept as
+/// theirs, not checked by Sprite, and they are told once per install what
+/// that means. One that is installed is not replaced: it is removed first.
 async fn plugin_install_files(
     State(hub): State<Arc<Hub>>,
     Path(id): Path<String>,

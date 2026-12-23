@@ -35,12 +35,6 @@ pub(crate) fn own_name(id: &str) -> Option<&str> {
     id.strip_prefix(OWN).filter(|name| valid_id(id) && valid_id(name))
 }
 
-/// Where what a removed plugin of the person's own asked for is noted, the
-/// manifest it had: `own/.<name>.was`. No plugin's folder has such a name.
-pub(crate) fn own_was(own: &Path, name: &str) -> PathBuf {
-    own.join(format!(".{name}.was"))
-}
-
 /// Is it there? Anything but "not found" is an error, never a no.
 pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
     match path.symlink_metadata() {
@@ -149,23 +143,12 @@ impl Connectors {
         self.dir.join("own")
     }
 
-    /// Settle what an install or removal of one of the person's own
-    /// plugins left behind when it was cut short. The rule is fixed. A
-    /// plugin being put in place waits in `.<name>.new`, and the one it
-    /// replaces is moved to `.<name>.old` first. So: an `.old` with no
-    /// plugin in place is the plugin, and goes back; with one in place it
-    /// is litter. A `.new` never got there and a `.gone` was being
-    /// removed: both are litter.
+    /// Delete what an install or removal of one of the person's own
+    /// plugins left behind when it was cut short. A plugin being put in
+    /// place waits in `.<name>.new` and never got there; one being removed
+    /// is in `.<name>.gone`. Neither is a plugin: both are litter.
     pub(crate) fn own_settle(&self, name: &str) -> Result<()> {
         let own = self.own();
-        let (place, old) = (own.join(name), own.join(format!(".{name}.old")));
-        if there(&old)? {
-            if there(&place)? {
-                sweep(&old)?;
-            } else {
-                std::fs::rename(&old, &place).with_context(|| format!("putting {OWN}{name} back in place"))?;
-            }
-        }
         sweep(&own.join(format!(".{name}.new")))?;
         sweep(&own.join(format!(".{name}.gone")))
     }
@@ -291,7 +274,7 @@ impl Connectors {
 
 /// An action was let through on one manifest: its approval, what it may
 /// reach. It is carried out only by the component that came with that very
-/// manifest. A plugin that was updated or put back meanwhile is another
+/// manifest. A plugin that was installed again meanwhile is another
 /// revision, and the action stops there.
 fn same_revision(asked: &ConnectorInfo, now: &ConnectorInfo) -> std::result::Result<(), String> {
     if serde_json::to_value(asked).ok() == serde_json::to_value(now).ok() {
@@ -1177,12 +1160,12 @@ mod tests {
         assert_eq!(compiles, 0);
     }
 
-    /// An action is let through on one manifest. An update that overtakes
-    /// its compile, here one that no longer asks for a host, does not get
+    /// An action is let through on one manifest. A plugin removed and
+    /// installed again while it compiles, here one that no longer asks for a host, does not get
     /// the new code run with what the old manifest allowed: the code comes
     /// back with the manifest beside it, and the action stops.
     #[test]
-    fn an_update_that_overtakes_a_compile_does_not_run_with_the_old_grants() {
+    fn a_reinstall_that_overtakes_a_compile_does_not_run_with_the_old_grants() {
         let own = |change: &dyn Fn(&mut Value)| {
             let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
             manifest["id"] = "own-weather".into();
@@ -1209,8 +1192,9 @@ mod tests {
         };
         assert!(reaches(&asked));
 
-        // The update, as an install does it: the folder replaced in one
-        // step, then the compiled copy forgotten.
+        // Removed, then installed again, as the box does it: the folder
+        // out of the way, the new one in place in one step, the compiled
+        // copy forgotten.
         let mut compiles = 0;
         let (_, _, now) = connectors
             .loaded_then("own-weather", || {
@@ -1221,7 +1205,7 @@ mod tests {
                     std::fs::create_dir(&new).unwrap();
                     std::fs::write(new.join(OWN_MANIFEST), own(&|m| m["version"] = "9.9.9".into())).unwrap();
                     std::fs::write(new.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
-                    std::fs::rename(&folder, dir.path().join("own/.weather.old")).unwrap();
+                    std::fs::rename(&folder, dir.path().join("own/.weather.gone")).unwrap();
                     std::fs::rename(&new, &folder).unwrap();
                     drop(_one);
                     connectors.forget("own-weather");
