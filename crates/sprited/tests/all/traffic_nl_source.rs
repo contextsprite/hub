@@ -221,7 +221,7 @@ async fn traffic_along_a_route_from_a_table_fetched_once() {
 /// 13 MB packed and over 400 MB unpacked for the table. Give a folder that
 /// holds the three files as downloaded and `line.txt`, a car route's line
 /// at precision 7:
-///   NDW_FILES=<folder> cargo test -p sprited --test traffic_nl_source -- --ignored --nocapture
+///   NDW_FILES=<folder> cargo test -p sprited --test all traffic_nl_source:: -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs NDW's files, see above"]
 async fn the_real_table_fits_in_the_room_it_asks_for() {

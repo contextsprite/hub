@@ -25,7 +25,7 @@ done
 [ "$("$engine" inspect "$name" --format '{{.Config.User}}')" = "65532:65532" ] || { echo "the box does not run as nonroot"; exit 1; }
 
 SPRITE_SMOKE_LINK="$link" SPRITE_SMOKE_RESTART="$flag" \
-  cargo test -p sprited --test container -- --ignored --nocapture &
+  cargo test -p sprited --test all container:: -- --ignored --nocapture &
 test_pid=$!
 while kill -0 "$test_pid" 2>/dev/null; do
   if [ -f "$flag" ]; then

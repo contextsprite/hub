@@ -17,7 +17,7 @@ use sprite_proto::*;
 use sprite_testkit::*;
 
 const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
-const WORKFLOW: &str = include_str!("../../../workflows/leave-on-time.json");
+const WORKFLOW: &str = include_str!("../../../../workflows/leave-on-time.json");
 
 fn connectors(dir: &std::path::Path) -> String {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");

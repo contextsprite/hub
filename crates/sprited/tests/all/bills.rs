@@ -16,8 +16,8 @@ use sprite_testkit::*;
 use sprite_wasm::standin::MailServer;
 
 const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
-const FROM_MAIL: &str = include_str!("../../../workflows/bills-from-mail.json");
-const REMINDERS: &str = include_str!("../../../workflows/bill-reminders.json");
+const FROM_MAIL: &str = include_str!("../../../../workflows/bills-from-mail.json");
+const REMINDERS: &str = include_str!("../../../../workflows/bill-reminders.json");
 const USER: &str = "noor@example.org";
 const PASSWORD: &str = "app-password-for-tests";
 
