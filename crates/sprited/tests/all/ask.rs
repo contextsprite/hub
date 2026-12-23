@@ -146,6 +146,8 @@ async fn measured_chat() {
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Test").await;
     assert_eq!(phone.send("PUT", "/v1/model", Some(json!({"key":"a-key"}))).await.0, 200);
+    assert!(!phone.get::<bool>("/v1/model/recording").await);
+    assert_eq!(phone.send("PUT", "/v1/model/recording", Some(json!(true))).await.0, 200);
     assert!(phone.get::<bool>("/v1/model/recording").await);
     let _: Chat = phone.post("/v1/chat", json!({"text":"List fruit for NL91ABNA0417164300"})).await;
     for _ in 0..100 {

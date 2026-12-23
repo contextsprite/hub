@@ -1,4 +1,4 @@
-//! Optional measurements. Off unless the box operator opts in.
+//! Optional measurements. Requires both box and personal opt-in.
 use crate::{mcp::Step, store::Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use std::{
 
 pub const SETTING: &str = "record_requests";
 pub fn enabled(store: &Store) -> bool {
-    std::env::var("SPRITE_MEASURE_REQUESTS").as_deref() == Ok("1") && store.meta(SETTING).is_ok_and(|v| v.as_deref() != Some("false"))
+    std::env::var("SPRITE_MEASURE_REQUESTS").as_deref() == Ok("1") && store.meta(SETTING).is_ok_and(|v| v.as_deref() == Some("true"))
 }
 
 fn iban(s: &str) -> bool {

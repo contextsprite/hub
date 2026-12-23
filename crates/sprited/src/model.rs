@@ -566,6 +566,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_requires_each_person_to_opt_in() {
+        // Set the box switch in a child so other tests keep their own environment.
+        if std::env::var("SPRITE_MEASURE_REQUESTS").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("SPRITE_MEASURE_REQUESTS", "1")
+                .arg("recording_requires_each_person_to_opt_in")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(&dir.path().join("first.db"), &[1; 32], true).unwrap();
+        let second = Store::open(&dir.path().join("second.db"), &[2; 32], true).unwrap();
+        first.set_meta(crate::measurement::SETTING, "true").unwrap();
+        let asked = Asked {
+            task: "chat",
+            step: "",
+            run: "test",
+        };
+        for (store, opted_in) in [(&first, true), (&second, false)] {
+            let request = json!({"messages":[{"role":"user","content":"test@example.org"}]});
+            record(
+                store,
+                &asked,
+                "test",
+                Instant::now(),
+                request.to_string().len(),
+                request,
+                false,
+                &Ok(json!({})),
+                None,
+            );
+            let call = store.model_call(store.model_call_latest()).unwrap().unwrap();
+            assert_eq!(call.request.is_some(), opted_in);
+        }
+    }
+
+    #[test]
     fn a_conversation_with_tools_goes_to_mistral_and_back() {
         let body = json!({
             "model": "mistral-large-latest", "max_tokens": 4000, "system": "You are the box.", "output_config": { "effort": "low" },

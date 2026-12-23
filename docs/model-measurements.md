@@ -1,9 +1,13 @@
 # Measuring model requests
 
-Set `SPRITE_MEASURE_REQUESTS=1` on the box to enable collection by default.
-Without it, even an explicit personal opt-in has no effect. Authenticated
-`GET /v1/model/recording` returns the effective boolean. PUT a JSON boolean
-to the same path to save a personal preference. Switching off stops new
+Recording defaults to off for each person. Set `SPRITE_MEASURE_REQUESTS=1`
+on the box to allow recording. Each person must also send an authenticated
+`PUT /v1/model/recording` with the JSON boolean `true` to opt in. An unset
+preference or `false` keeps recording off for that person, even if another
+household member opts in. Without the box switch, nobody is recorded.
+
+Authenticated `GET /v1/model/recording` returns the effective boolean.
+Switching off stops new
 measurements. It leaves existing records and the separate access log intact.
 
 `GET /v1/model/measurements?days=7` groups measured requests by task and
