@@ -114,6 +114,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
         .route("/v1/model/calls", get(model_calls))
         .route("/v1/model/calls/{id}", get(model_call))
+        .route("/v1/model/measurements", get(measurements))
+        .route("/v1/model/recording", get(recording).put(set_recording))
         .route("/v1/model/use", get(model_use))
         .route("/v1/machine", get(machine))
         .route("/v1/experiments", get(experiments).put(experiment_set))
@@ -1316,4 +1318,23 @@ async fn browser_shot(State(hub): State<Arc<Hub>>, Path(_id): Path<String>, meth
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     store_for(&hub, &device)?;
     Err(ApiErr::new(StatusCode::NOT_FOUND, "pictures are not captured by this browser"))
+}
+
+async fn measurements(State(hub): State<Arc<Hub>>, Query(q): Query<UseQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let days = q.days.unwrap_or(7).clamp(1, 3660);
+    Ok(Json(crate::measurement::summary(&store, (now() / 86400 + 1 - days) * 86400)?))
+}
+async fn recording(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<bool> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(crate::measurement::enabled(&store)))
+}
+async fn set_recording(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<bool> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let enabled: bool = parse(&body)?;
+    store.set_meta(crate::measurement::SETTING, &enabled.to_string())?;
+    Ok(Json(crate::measurement::enabled(&store)))
 }
