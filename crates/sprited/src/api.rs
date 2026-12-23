@@ -64,7 +64,13 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/agents/{id}", delete(agent_revoke).put(agent_grants))
         .route("/v1/connectors", get(connectors))
         .route("/v1/plugins", get(plugins))
-        .route("/v1/plugins/{id}", post(plugin_install).delete(plugin_remove))
+        .route(
+            "/v1/plugins/{id}",
+            post(plugin_install)
+                .delete(plugin_remove)
+                .put(plugin_install_files)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::plugins::FILES_MOST)),
+        )
         .route("/v1/sources", get(sources).post(source_add))
         .route("/v1/sources/{id}", get(source).post(source_change).delete(source_remove))
         .route("/v1/sources/{id}/items", get(source_items).post(source_feed))
@@ -413,6 +419,30 @@ async fn plugin_install(State(hub): State<Arc<Hub>>, Path(id): Path<String>, met
         .await
         .map(Json)
         .map_err(|e| ApiErr::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+/// Install a plugin from the person's own two files, base64 in
+/// `PluginFiles`. It is kept marked as theirs, not checked by Sprite, and
+/// they are told once per install what that means. Installing again with
+/// a newer file updates it.
+async fn plugin_install_files(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<ConnectorInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let files: PluginFiles = parse(&body)?;
+    let info = hub.plugin_install_files(&id, &files).await.map_err(|e| ApiErr::bad(format!("{e:#}")))?;
+    let text = format!(
+        "{} {} is yours, not checked by Sprite. It can read what its sources give it and call out as its manifest says. Review the code or trust who made it.",
+        info.name, info.version
+    );
+    let _ = store.notice_add("A plugin of your own is installed", &text, "plugins");
+    Ok(Json(info))
 }
 
 async fn plugin_remove(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {

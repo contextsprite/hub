@@ -23,7 +23,9 @@ pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
 
 /// The plugins this box can run: `<id>.wasm` and `<id>.json`, in the
 /// folder they are installed into or, read-only, the folder that came with
-/// the box. An installed one stands in front of a shipped one.
+/// the box. An installed one stands in front of a shipped one. One installed
+/// from the person's own files carries the box's mark, `<id>.private`,
+/// next to its files: theirs, not checked by Sprite.
 pub struct Connectors {
     pub(crate) dir: PathBuf,
     shipped: PathBuf,
@@ -56,7 +58,23 @@ impl Connectors {
                 found.insert(info.id.clone(), info);
             }
         }
+        // The mark is the box's own file next to an installed plugin's, so
+        // the plugin cannot set it or take it off.
+        for info in found.values_mut() {
+            info.private = self.private(&info.id);
+        }
         found.into_values().collect()
+    }
+
+    /// True for a plugin installed from the person's own files, not checked
+    /// against the index: the box keeps a mark of its own next to its files.
+    pub fn private(&self, id: &str) -> bool {
+        valid_id(id) && self.dir.join(format!("{id}.private")).exists()
+    }
+
+    /// Did this plugin come with the box's image, read-only?
+    pub fn shipped(&self, id: &str) -> bool {
+        valid_id(id) && self.shipped.join(format!("{id}.json")).exists()
     }
 
     /// Was this plugin installed while the box ran, not shipped with it?
