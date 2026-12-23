@@ -60,6 +60,7 @@ fn record(
     model: &str,
     began: Instant,
     sent: usize,
+    request: Value,
     again: bool,
     answer: &std::result::Result<Value, String>,
     unusable: Option<&str>,
@@ -99,7 +100,8 @@ fn record(
     } else {
         body["content"].to_string()
     };
-    let _ = store.model_call_add(&call, &said);
+    let capture = crate::measurement::enabled(store).then(|| crate::measurement::Capture::new(request));
+    let _ = store.model_call_add(&call, &said, capture);
 }
 
 /// Model tokens this box has used in conversations with tools, ever.
@@ -395,16 +397,28 @@ impl Hub {
         let model = name(store);
         body["model"] = json!(model);
         let began = Instant::now();
+        let size = body.to_string().len();
         let mut result = self.turn_once(&key, &model, &body).await;
         // A request the service will not take, with photos in it: the
         // model may be one that takes no pictures. Ask again without them.
         let mut again = false;
         if let (Err((400 | 413 | 422, _)), Some(plain)) = (&result, without_photos(&body)) {
             again = true;
-            result = self.turn_once(&key, &model, &plain).await;
+            body = plain;
+            result = self.turn_once(&key, &model, &body).await;
         }
         let result = result.map_err(|(_, why)| why);
-        record(store, asked, &model, began, body.to_string().len(), again, &result, None);
+        record(
+            store,
+            asked,
+            &model,
+            began,
+            size,
+            if mistral(&model) { to_mistral(&body) } else { body },
+            again,
+            &result,
+            None,
+        );
         let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
         if let Ok(answer) = &result {
             let took = answer["usage"]["input_tokens"].as_u64().unwrap_or(0) + answer["usage"]["output_tokens"].as_u64().unwrap_or(0);
@@ -457,19 +471,23 @@ impl Hub {
         let model = name(store);
         let prompt: String = prompt.chars().take(MOST).collect();
         let sent = format!("{system}\n\n{prompt}");
+        let mut request = Value::Null;
         let began = Instant::now();
         // The service's answer as a Messages answer, whoever made the model.
         let answer: std::result::Result<Value, String> = async {
             let ask = if mistral(&model) {
-                let body = json!({
+                request = json!({
                     "model": model,
                     "max_tokens": 16000,
                     "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
                     "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema, "strict": true } },
                 });
-                self.http.post(format!("{}/v1/chat/completions", mistral_base())).bearer_auth(&key).json(&body)
+                self.http
+                    .post(format!("{}/v1/chat/completions", mistral_base()))
+                    .bearer_auth(&key)
+                    .json(&request)
             } else {
-                let mut body = json!({
+                request = json!({
                     "model": model,
                     "max_tokens": 16000,
                     "system": system,
@@ -484,10 +502,10 @@ impl Hub {
                 // Should the model decline, its service may ask another in the
                 // same call. The smallest model has no such fallback.
                 if model.contains("haiku") {
-                    ask.json(&body)
+                    ask.json(&request)
                 } else {
-                    body["fallbacks"] = json!("default");
-                    ask.header("anthropic-beta", "server-side-fallback-2026-07-01").json(&body)
+                    request["fallbacks"] = json!("default");
+                    ask.header("anthropic-beta", "server-side-fallback-2026-07-01").json(&request)
                 }
             };
             let answer = ask
@@ -525,6 +543,7 @@ impl Hub {
             &model,
             began,
             sent.len(),
+            request,
             false,
             &answer,
             result.as_ref().err().map(String::as_str),

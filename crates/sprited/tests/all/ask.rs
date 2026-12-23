@@ -87,6 +87,7 @@ async fn a_question_is_answered_from_what_the_box_holds() {
     assert_eq!((last.tokens_in, last.tokens_out, last.cached), (130, 7, 100));
     assert!(!first.run.is_empty() && first.run == last.run && last.sent_chars > 0);
     let full: ModelCallFull = phone.get(&format!("/v1/model/calls/{}", last.id)).await;
+    assert!(full.request.is_none());
     assert!(full.answer.contains("You have no notes yet."), "{}", full.answer);
     let used: Vec<ModelUse> = phone.get("/v1/model/use").await;
     assert_eq!(used.len(), 1);
@@ -125,4 +126,53 @@ async fn a_question_is_answered_from_what_the_box_holds() {
 
     // An empty question is refused.
     assert_eq!(phone.send("POST", "/v1/ask", Some(json!({ "question": " " }))).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measured_chat() {
+    let app=Router::new().route("/v1/models/{id}",get(||async{Json(json!({"id":"a-model"}))}))
+ .route("/v1/messages",post(|Json(body):Json<Value>|async move{
+ if body["messages"].as_array().unwrap().len()==1{
+ Json(json!({"stop_reason":"tool_use","content":[{"type":"tool_use","id":"use_1","name":"query","input":{"sql":"SELECT 'apples' AS fruit UNION ALL SELECT 'oranges'"}}]}))
+ }else{
+ Json(json!({"stop_reason":"end_turn","content":[{"type":"text","text":"- apples\n- oranges"}]}))
+ }
+ }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("SPRITE_MODEL_URL", format!("http://{addr}")), ("SPRITE_MEASURE_REQUESTS", "1".into())];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Test").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({"key":"a-key"}))).await.0, 200);
+    assert!(phone.get::<bool>("/v1/model/recording").await);
+    let _: Chat = phone.post("/v1/chat", json!({"text":"List fruit for NL91ABNA0417164300"})).await;
+    for _ in 0..100 {
+        let report: Value = phone.get("/v1/model/measurements?days=7").await;
+        if report[0]["answers"] == 1 {
+            let g = &report[0];
+            assert_eq!(g["task"], "chat");
+            assert_eq!(g["lookups"], 1, "{g}");
+            assert_eq!(g["rows"], 2);
+            assert_eq!(g["requests"], 2);
+            assert_eq!(g["with_hits"], 2);
+            // History sends the same question once per turn.
+            assert_eq!(g["hits"]["iban"]["checksum"], 2);
+            let calls: Vec<ModelCall> = phone.get("/v1/model/calls?task=chat").await;
+            let full: ModelCallFull = phone.get(&format!("/v1/model/calls/{}", calls[1].id)).await;
+            let req = full.request.unwrap();
+            assert_eq!(req["counts"]["iban"]["checksum"], 1);
+            let hit = req["hits"].as_array().unwrap().iter().find(|h| h["kind"] == "iban").unwrap();
+            assert_eq!(
+                &req["text"].as_str().unwrap()[hit["start"].as_u64().unwrap() as usize..hit["end"].as_u64().unwrap() as usize],
+                "NL91ABNA0417164300"
+            );
+            assert_eq!(phone.send("PUT", "/v1/model/recording", Some(json!(false))).await.0, 200);
+            assert!(!phone.get::<bool>("/v1/model/recording").await);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no measured answer");
 }

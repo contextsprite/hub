@@ -330,6 +330,14 @@ impl Store {
                id TEXT PRIMARY KEY, title TEXT NOT NULL, about TEXT NOT NULL, queries TEXT NOT NULL,
                html TEXT NOT NULL, by TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         )?;
+        for column in ["request TEXT", "images INTEGER", "truncated INTEGER", "counts TEXT", "lookup TEXT"] {
+            let name = column.split_whitespace().next().unwrap();
+            if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('model_calls') WHERE name=?)", [name], |r| {
+                r.get::<_, bool>(0)
+            })? {
+                conn.execute(&format!("ALTER TABLE model_calls ADD COLUMN {column}"), [])?;
+            }
+        }
         // An answer the box was working on when it stopped will never come.
         conn.execute(
             "UPDATE chat SET state = 'failed', text = 'I was stopped before I could answer. Say it again?' WHERE state = 'thinking'",
@@ -1630,12 +1638,12 @@ impl Store {
 
     /// Keep one request to a model with its answer, and add it to the
     /// day's use. The latest 5000 requests are kept; the days' use stays.
-    pub fn model_call_add(&self, call: &sprite_proto::ModelCall, answer: &str) -> Result<()> {
+    pub(crate) fn model_call_add(&self, call: &sprite_proto::ModelCall, answer: &str, capture: Option<crate::measurement::Capture>) -> Result<()> {
         let kept: String = answer.chars().take(50_000).collect();
         let db = self.db();
         db.execute(
-            "INSERT INTO model_calls (at, task, step, run, model, maker, tokens_in, tokens_out, cached, took_ms, stop, ok, error, tools, again, sent_chars, answer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO model_calls (at, task, step, run, model, maker, tokens_in, tokens_out, cached, took_ms, stop, ok, error, tools, again, sent_chars, answer, request,images,truncated,counts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,?18,?19,?20,?21)",
             params![
                 call.at as i64,
                 call.task,
@@ -1653,7 +1661,11 @@ impl Store {
                 serde_json::to_string(&call.tools)?,
                 call.again as i64,
                 call.sent_chars as i64,
-                kept
+                kept,
+                capture.as_ref().map(|c|&c.text),
+                capture.as_ref().map(|c|c.images),
+                capture.as_ref().map(|c|c.truncated),
+                capture.as_ref().map(|c|&c.counts)
             ],
         )?;
         db.execute("DELETE FROM model_calls WHERE id <= ?1", [db.last_insert_rowid() - 5000])?;
@@ -1717,12 +1729,20 @@ impl Store {
         use rusqlite::OptionalExtension;
         Ok(self
             .db()
-            .query_row(&format!("SELECT {MODEL_CALL}, answer FROM model_calls WHERE id = ?1"), [id as i64], |r| {
-                Ok(sprite_proto::ModelCallFull {
-                    call: model_call(r)?,
-                    answer: r.get(17)?,
-                })
-            })
+            .query_row(
+                &format!("SELECT {MODEL_CALL}, answer, request,images,truncated,counts,lookup FROM model_calls WHERE id = ?1"),
+                [id as i64],
+                |r| {
+                    Ok(sprite_proto::ModelCallFull {
+                        call: model_call(r)?,
+                        answer: r.get(17)?,
+                        request: match r.get(18)? {
+                            Some(text) => Some(crate::measurement::detail(text, r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?)),
+                            None => None,
+                        },
+                    })
+                },
+            )
             .optional()?)
     }
 

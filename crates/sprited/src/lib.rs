@@ -15,6 +15,7 @@ pub mod keeper;
 pub mod lease;
 pub mod machine;
 pub mod mcp;
+mod measurement;
 pub mod model;
 pub mod money;
 pub mod oauth;

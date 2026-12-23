@@ -1395,6 +1395,9 @@ pub struct ModelCall {
 /// One request to a model with what the model answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCallFull {
+    /// Opt-in request measurements. Hit offsets are UTF-8 byte ranges in text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<serde_json::Value>,
     pub call: ModelCall,
     /// The answer, as the model gave it. Long ones are kept up to 50,000 characters.
     pub answer: String,
