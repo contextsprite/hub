@@ -1692,6 +1692,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 return if text.is_empty() {
                     Err("the model gave no answer".into())
                 } else {
+                    if talk.by == "chat" {
+                        crate::measurement::finish(&store, &run, &steps, &text);
+                    }
                     Ok((text, steps))
                 };
             }
