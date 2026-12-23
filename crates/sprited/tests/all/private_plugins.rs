@@ -2,13 +2,17 @@
 //! the box, marked as theirs and not checked by Sprite; an id the index
 //! offers is refused, the mark cannot be taken off by the plugin, updating
 //! is installing a newer file, and the index's update check leaves them
-//! alone. Also confirmed: files copied into the plugin folder by hand load
-//! today, but carry no mark.
+//! alone. A newer file that asks for something else waits for the person's
+//! approval; the pair and its mark are put in place and taken away as one;
+//! and without a reading of the index, now or kept, nothing of their own is
+//! installed. Also confirmed: files copied into the plugin folder by hand
+//! load today, but carry no mark.
 //!
 //! Fetch the plugins first: scripts/fetch-plugins.sh
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use axum::{Router, extract::Path, http::StatusCode, routing::get};
@@ -26,6 +30,38 @@ fn built(file: &str) -> Vec<u8> {
 
 fn hash(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The weather manifest with some of it changed.
+fn weather_with(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
+    change(&mut manifest);
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// Let nothing be added to or taken from a folder, or let it again.
+fn shut(folder: &std::path::Path, shut: bool) {
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(if shut { 0o555 } else { 0o755 })).unwrap();
+}
+
+/// False when a shut folder does not stop this user, as for root: what
+/// needs a failing disk is skipped then.
+fn shutting_works(dir: &std::path::Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    shut(&probe, true);
+    let stopped = std::fs::write(probe.join("file"), b"").is_err();
+    shut(&probe, false);
+    stopped
+}
+
+fn names_in(folder: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -68,8 +104,12 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
         (200, Some("weather"), Some(true)),
         "{got}"
     );
-    assert!(data.join("plugins/weather.wasm").exists() && data.join("plugins/weather.json").exists());
-    assert!(data.join("plugins/weather.private").exists(), "the mark is the box's own file");
+    // The mark is where the box keeps it: a folder of its own, put in
+    // place whole, with nothing of it among the index's plugins.
+    let own = data.join("plugins/own");
+    assert_eq!(names_in(&own), ["weather"]);
+    assert_eq!(names_in(&own.join("weather")), ["weather.json", "weather.wasm"]);
+    assert!(!data.join("plugins/weather.wasm").exists() && !data.join("plugins/weather.json").exists());
 
     // Listed with the mark everywhere it is listed, and no index version.
     let list: PluginList = phone.get("/v1/plugins").await;
@@ -94,10 +134,8 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     assert_eq!(source.state, "working");
 
     // The plugin cannot take its own mark off: a word in its manifest is
-    // not the mark, the box's file is.
-    let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
-    manifest["private"] = json!(false);
-    std::fs::write(data.join("plugins/weather.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    // not the mark, where the box keeps it is.
+    std::fs::write(own.join("weather/weather.json"), weather_with(|m| m["private"] = json!(false))).unwrap();
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert!(have.iter().find(|c| c.id == "weather").unwrap().private, "the manifest's word is not the mark");
 
@@ -106,7 +144,8 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     let (status, said) = phone.send("PUT", "/v1/plugins/mail", Some(json!(files))).await;
     assert_eq!(status, 400);
     assert!(said["error"].as_str().unwrap().contains("the index offers"), "{said}");
-    assert!(!data.join("plugins/mail.wasm").exists() && !data.join("plugins/mail.json").exists() && !data.join("plugins/mail.private").exists());
+    assert!(!data.join("plugins/mail.wasm").exists() && !data.join("plugins/mail.json").exists());
+    assert_eq!(names_in(&own), ["weather"]);
 
     // A component that does not compile is refused, and the old files stay.
     let files = PluginFiles::new(&built("weather.json"), b"this is not a component");
@@ -122,9 +161,7 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
 
     // Update is installing a newer file: the mark stays, the warning comes
     // once more.
-    let mut newer: Value = serde_json::from_slice(&built("weather.json")).unwrap();
-    newer["version"] = json!("0.2.0");
-    let files = PluginFiles::new(&serde_json::to_vec(&newer).unwrap(), &built("weather.wasm"));
+    let files = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.2.0")), &built("weather.wasm"));
     let (status, got) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
     assert_eq!(
         (status, got["version"].as_str(), got["private"].as_bool()),
@@ -142,47 +179,134 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
         "once per install: {all}"
     );
 
+    // A newer file that asks for something else, here another host to
+    // reach, replaces nothing and does not run until the person has seen
+    // what it asks for and approved it. The one on the box keeps running.
+    let wider = weather_with(|m| {
+        m["version"] = json!("0.3.0");
+        m["hosts"].as_array_mut().unwrap().push(json!("elsewhere.example:443"));
+    });
+    let mut files = PluginFiles::new(&wider, &built("weather.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
+    assert_eq!(status, 409, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("nothing was replaced"), "{said}");
+    assert!(
+        said["asks"]["hosts"].as_array().unwrap().contains(&json!("elsewhere.example:443")),
+        "the person is shown what it asks for: {said}"
+    );
+    let on_box: Value = serde_json::from_slice(&std::fs::read(own.join("weather/weather.json")).unwrap()).unwrap();
+    assert_eq!(on_box["version"], "0.2.0", "the file on the box is the one that was approved");
+    assert_eq!(names_in(&own), ["weather"]);
+    let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
+    assert_eq!(sources[0].state, "working", "the one on the box keeps running");
+    let (_, all) = phone.send("GET", "/v1/notices", None).await;
+    assert_eq!(all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(), 2, "{all}");
+    // An approval of some other file is no approval of this one.
+    files.approve = hash(&built("weather.json"));
+    assert_eq!(phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await.0, 409);
+    files.approve = said["approve"].as_str().unwrap().to_string();
+    let (status, got) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
+    assert_eq!(
+        (status, got["version"].as_str(), got["private"].as_bool()),
+        (200, Some("0.3.0"), Some(true)),
+        "{got}"
+    );
+
+    // Several installs at once: one after the other, each whole. What is
+    // left is one of them, both files and the mark, and no litter.
+    let (a, b) = (
+        PluginFiles::new(&weather_with(|m| m["version"] = json!("0.4.0")), &built("weather.wasm")),
+        PluginFiles::new(&weather_with(|m| m["version"] = json!("0.5.0")), &built("weather.wasm")),
+    );
+    let (a, b) = (
+        json!({ "manifest": a.manifest, "component": a.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.4.0"))) }),
+        json!({ "manifest": b.manifest, "component": b.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.5.0"))) }),
+    );
+    let done = tokio::join!(
+        phone.send("PUT", "/v1/plugins/weather", Some(a.clone())),
+        phone.send("PUT", "/v1/plugins/weather", Some(b.clone())),
+        phone.send("PUT", "/v1/plugins/weather", Some(a.clone())),
+        phone.send("PUT", "/v1/plugins/weather", Some(b.clone())),
+    );
+    assert_eq!((done.0.0, done.1.0, done.2.0, done.3.0), (200, 200, 200, 200), "{done:?}");
+    assert_eq!(names_in(&own), ["weather"]);
+    assert_eq!(names_in(&own.join("weather")), ["weather.json", "weather.wasm"]);
+    let list: PluginList = phone.get("/v1/plugins").await;
+    let weather = list.plugins.iter().find(|p| p.id == "weather").unwrap();
+    assert!(weather.private && ["0.4.0", "0.5.0"].contains(&weather.installed.as_str()), "{weather:?}");
+    let was = weather.installed.clone();
+
+    let failing = shutting_works(dir.path());
+    if failing {
+        // An install that fails on the way leaves what was there, whole
+        // and marked, and nothing half done beside it.
+        shut(&own, true);
+        let files = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.6.0")), &built("weather.wasm"));
+        let (status, said) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
+        shut(&own, false);
+        assert_eq!(status, 400, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("what was there is as it was"), "{said}");
+        assert_eq!(names_in(&own), ["weather"]);
+        assert_eq!(names_in(&own.join("weather")), ["weather.json", "weather.wasm"]);
+        let list: PluginList = phone.get("/v1/plugins").await;
+        let weather = list.plugins.iter().find(|p| p.id == "weather").unwrap();
+        assert!(weather.private && weather.installed == was, "{weather:?}");
+    }
+
     // Remove works as today, mark and all.
     let (status, _) = phone.send("DELETE", "/v1/plugins/weather", None).await;
     assert_eq!(status, 409, "what is set up with it is removed first");
     let (status, _) = phone.send("DELETE", &format!("/v1/sources/{}", source.id), None).await;
     assert_eq!(status, 200);
+    if failing {
+        // Its files cannot be deleted: the person is told, it is not
+        // called removed, and it no longer loads.
+        shut(&own.join("weather"), true);
+        let (status, said) = phone.send("DELETE", "/v1/plugins/weather", None).await;
+        assert_eq!(status, 500, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("remove it again to finish"), "{said}");
+        let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+        assert!(have.is_empty(), "half removed, it does not load");
+        assert_eq!(names_in(&own), [".weather.gone"]);
+        // Removing it again finishes, and says it removed it, not that
+        // there was nothing.
+        shut(&own.join(".weather.gone"), false);
+    }
     let (status, gone) = phone.send("DELETE", "/v1/plugins/weather", None).await;
-    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)));
-    assert!(!data.join("plugins/weather.wasm").exists() && !data.join("plugins/weather.json").exists() && !data.join("plugins/weather.private").exists());
+    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
+    assert!(names_in(&own).is_empty(), "nothing of it is left");
+    assert!(!data.join("plugins/weather.wasm").exists() && !data.join("plugins/weather.json").exists());
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
     assert!(have.is_empty());
+    let (status, gone) = phone.send("DELETE", "/v1/plugins/weather", None).await;
+    assert_eq!((status, gone["removed"].as_bool()), (200, Some(false)), "{gone}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_index_update_check_leaves_a_private_plugin_alone() {
+async fn the_index_and_a_private_plugin_keep_to_their_own_ids() {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    // The index is down at first. When it comes up it offers mail and
-    // weather at v9.0.0, newer than the files say they are.
-    let up = Arc::new(AtomicBool::new(false));
-    let index = json!([
-        { "id": "mail", "name": "Mail", "about": "Mail.", "tag": "v9.0.0", "from": format!("http://{addr}/files"),
-          "wasm_sha256": hash(&built("mail.wasm")), "json_sha256": hash(&built("mail.json")) },
-        { "id": "weather", "name": "Weather", "about": "Forecasts.", "tag": "v9.0.0", "from": format!("http://{addr}/files"),
-          "wasm_sha256": hash(&built("weather.wasm")), "json_sha256": hash(&built("weather.json")) },
-    ])
-    .to_string();
+    // The index is down at first (0). Then it offers mail (1), and later
+    // weather as well (2), both at v9.0.0, newer than the files say.
+    let offers = Arc::new(AtomicU8::new(0));
+    let entry = |id: &str, name: &str| {
+        json!({ "id": id, "name": name, "about": "", "tag": "v9.0.0", "from": format!("http://{addr}/files"),
+          "wasm_sha256": hash(&built(&format!("{id}.wasm"))), "json_sha256": hash(&built(&format!("{id}.json"))) })
+    };
+    let (mail, weather) = (entry("mail", "Mail"), entry("weather", "Weather"));
     let app = Router::new()
         .route(
             "/index.json",
             get({
-                let up = up.clone();
+                let offers = offers.clone();
                 move || {
-                    let (up, index) = (up.clone(), index.clone());
-                    async move {
-                        if up.load(Ordering::SeqCst) {
-                            Ok::<String, StatusCode>(index)
-                        } else {
-                            Err(StatusCode::SERVICE_UNAVAILABLE)
-                        }
-                    }
+                    let answer = match offers.load(Ordering::SeqCst) {
+                        0 => Err(StatusCode::SERVICE_UNAVAILABLE),
+                        1 => Ok(json!([mail]).to_string()),
+                        _ => Ok(json!([mail, weather]).to_string()),
+                    };
+                    async move { answer }
                 }
             }),
         )
@@ -195,16 +319,85 @@ async fn the_index_update_check_leaves_a_private_plugin_alone() {
         ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
         ("SPRITE_UPDATE_EVERY", "1".to_string()),
     ];
-    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let data = dir.path().join("data");
+    let own = data.join("plugins/own");
+    let at = free_addr();
+    let sprite = BoxProc::start_on(SPRITED, &data, at, &env).await;
+    let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    let cert_pem = probe
+        .get(format!("https://{at}/v1/info"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Info>()
+        .await
+        .unwrap()
+        .cert_pem;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
 
-    // With the index down, a plugin of their own can still be installed.
+    // The index cannot be read and the box has never read it: it cannot
+    // tell whose the id is, so nothing is installed, and it says why. Mail
+    // is one the index would offer.
+    for id in ["weather", "mail"] {
+        let files = PluginFiles::new(&built(&format!("{id}.json")), &built(&format!("{id}.wasm")));
+        let (status, said) = phone.send("PUT", &format!("/v1/plugins/{id}"), Some(json!(files))).await;
+        assert_eq!(status, 400, "{said}");
+        let why = said["error"].as_str().unwrap();
+        assert!(
+            why.contains("cannot tell whether the index offers") && why.contains("no earlier reading of the index"),
+            "{why}"
+        );
+    }
+    assert!(!own.exists() && !data.join("plugins/mail.json").exists());
+
+    // The index is read: weather is not one of its ids, and is installed.
+    offers.store(1, Ordering::SeqCst);
     let files = PluginFiles::new(&built("weather.json"), &built("weather.wasm"));
     let (status, got) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
     assert_eq!(status, 200, "{got}");
 
-    // The index comes up; mail is installed from it, weather stays private.
-    up.store(true, Ordering::SeqCst);
+    // The box restarts and the index is down again. It goes by its last
+    // reading, which it kept: mail is the index's, the calendar is not.
+    sprite.stop();
+    offers.store(0, Ordering::SeqCst);
+    let sprite = BoxProc::start_on(SPRITED, &data, at, &env).await;
+    let phone = phone.at(at, &cert_pem);
+    let _: Locked = phone
+        .post(
+            "/v1/unlock",
+            UnlockRequest {
+                data_key: phone.data_key.clone(),
+                household_key: Some(phone.household_key.clone()),
+            },
+        )
+        .await;
+    let files = PluginFiles::new(&built("mail.json"), &built("mail.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/mail", Some(json!(files))).await;
+    assert_eq!(status, 400);
+    assert!(said["error"].as_str().unwrap().contains("the index offers a plugin called mail"), "{said}");
+    let files = PluginFiles::new(&built("calendar.json"), &built("calendar.wasm"));
+    let (status, got) = phone.send("PUT", "/v1/plugins/calendar", Some(json!(files))).await;
+    assert_eq!((status, got["private"].as_bool()), (200, Some(true)), "{got}");
+    assert_eq!(names_in(&own), ["calendar", "weather"]);
+
+    // The index comes up and now offers weather too. Installing the
+    // index's does not write over the person's own or take its mark off:
+    // it is refused until they remove theirs.
+    offers.store(2, Ordering::SeqCst);
+    let theirs = std::fs::read(own.join("weather/weather.json")).unwrap();
+    let (status, said) = phone.send("POST", "/v1/plugins/weather", Some(json!({}))).await;
+    assert_eq!(status, 502, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("remove yours first"), "{said}");
+    assert_eq!(std::fs::read(own.join("weather/weather.json")).unwrap(), theirs);
+    assert_eq!(names_in(&own.join("weather")), ["weather.json", "weather.wasm"]);
+    assert!(!data.join("plugins/weather.json").exists() && !data.join("plugins/weather.wasm").exists());
+    // Nor is theirs updated under an id that is now the index's.
+    let files = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.2.0")), &built("weather.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/weather", Some(json!(files))).await;
+    assert_eq!(status, 400);
+    assert!(said["error"].as_str().unwrap().contains("the index offers a plugin called weather"), "{said}");
+
+    // Mail is installed from the index; weather stays private.
     assert_eq!(phone.send("POST", "/v1/plugins/mail", Some(json!({}))).await.0, 200);
     let list: PluginList = phone.get("/v1/plugins").await;
     let weather = list.plugins.iter().find(|p| p.id == "weather").unwrap();
@@ -233,6 +426,17 @@ async fn the_index_update_check_leaves_a_private_plugin_alone() {
             "the index update check must leave a private plugin alone: {told:?}"
         );
     }
+
+    // Once the person removes theirs, the index's can be installed, and
+    // then one of their own cannot take its place.
+    let (status, gone) = phone.send("DELETE", "/v1/plugins/weather", None).await;
+    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
+    let (status, got) = phone.send("POST", "/v1/plugins/weather", Some(json!({}))).await;
+    assert_eq!((status, got["private"].as_bool()), (200, None), "{got}");
+    assert!(data.join("plugins/weather.json").exists() && names_in(&own) == ["calendar"]);
+    let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert!(!have.iter().find(|c| c.id == "weather").unwrap().private);
+    drop(sprite);
 }
 
 #[tokio::test(flavor = "multi_thread")]

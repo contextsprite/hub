@@ -24,8 +24,10 @@ pub const DEFAULT_CONNECTORS: &str = "/usr/lib/sprite/connectors";
 /// The plugins this box can run: `<id>.wasm` and `<id>.json`, in the
 /// folder they are installed into or, read-only, the folder that came with
 /// the box. An installed one stands in front of a shipped one. One installed
-/// from the person's own files carries the box's mark, `<id>.private`,
-/// next to its files: theirs, not checked by Sprite.
+/// from the person's own files lives in a folder of its own, `own/<id>/`:
+/// being there is the box's mark that it is theirs, not checked by Sprite,
+/// so the mark and the two files come and go as one. It stands behind the
+/// others: theirs never takes the place of an index's or a shipped one.
 pub struct Connectors {
     pub(crate) dir: PathBuf,
     shipped: PathBuf,
@@ -48,6 +50,16 @@ impl Connectors {
 
     pub fn list(&self) -> Vec<ConnectorInfo> {
         let mut found: BTreeMap<String, ConnectorInfo> = BTreeMap::new();
+        // The mark is where the box keeps the files, not a word in the
+        // manifest, so the plugin cannot set it or take it off.
+        if let Ok(folders) = std::fs::read_dir(self.own()) {
+            for id in folders.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|id| valid_id(id)) {
+                let read = std::fs::read(self.own_of(&id).join(format!("{id}.json")));
+                if let Some(info) = read.ok().and_then(|b| serde_json::from_slice::<ConnectorInfo>(&b).ok()).filter(|i| i.id == id) {
+                    found.insert(id, ConnectorInfo { private: true, ..info });
+                }
+            }
+        }
         for dir in [&self.shipped, &self.dir] {
             let Ok(entries) = std::fs::read_dir(dir) else { continue };
             for info in entries
@@ -55,21 +67,31 @@ impl Connectors {
                 .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
                 .filter_map(|e| serde_json::from_slice::<ConnectorInfo>(&std::fs::read(e.path()).ok()?).ok())
             {
-                found.insert(info.id.clone(), info);
+                found.insert(info.id.clone(), ConnectorInfo { private: false, ..info });
             }
-        }
-        // The mark is the box's own file next to an installed plugin's, so
-        // the plugin cannot set it or take it off.
-        for info in found.values_mut() {
-            info.private = self.private(&info.id);
         }
         found.into_values().collect()
     }
 
+    /// Where the person's own plugins are kept, each in a folder by its id.
+    pub(crate) fn own(&self) -> PathBuf {
+        self.dir.join("own")
+    }
+
+    /// The folder of one plugin of the person's own.
+    pub(crate) fn own_of(&self, id: &str) -> PathBuf {
+        self.own().join(id)
+    }
+
     /// True for a plugin installed from the person's own files, not checked
-    /// against the index: the box keeps a mark of its own next to its files.
+    /// against the index: the box keeps it in a folder of its own.
     pub fn private(&self, id: &str) -> bool {
-        valid_id(id) && self.dir.join(format!("{id}.private")).exists()
+        valid_id(id) && self.own_of(id).join(format!("{id}.json")).exists()
+    }
+
+    /// Was this plugin installed from the index while the box ran?
+    pub fn indexed(&self, id: &str) -> bool {
+        valid_id(id) && self.dir.join(format!("{id}.json")).exists()
     }
 
     /// Did this plugin come with the box's image, read-only?
@@ -79,7 +101,7 @@ impl Connectors {
 
     /// Was this plugin installed while the box ran, not shipped with it?
     pub fn installed(&self, id: &str) -> bool {
-        valid_id(id) && self.dir.join(format!("{id}.json")).exists()
+        self.indexed(id) || self.private(id)
     }
 
     /// Drop the compiled copy, after its file changed or went away.
@@ -116,6 +138,7 @@ impl Connectors {
         let file = format!("{id}.wasm");
         let wasm = std::fs::read(self.dir.join(&file))
             .or_else(|_| std::fs::read(self.shipped.join(&file)))
+            .or_else(|_| std::fs::read(self.own_of(id).join(&file)))
             .with_context(|| format!("this box has no connector called {id}"))?;
         let loaded = runtime.load(&wasm)?;
         self.loaded.lock().unwrap().insert(id.to_string(), loaded.clone());

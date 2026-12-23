@@ -428,7 +428,9 @@ async fn plugin_install(State(hub): State<Arc<Hub>>, Path(id): Path<String>, met
 /// Install a plugin from the person's own two files, base64 in
 /// `PluginFiles`. It is kept marked as theirs, not checked by Sprite, and
 /// they are told once per install what that means. Installing again with
-/// a newer file updates it.
+/// a newer file updates it. A newer file that asks for something else
+/// than the one on the box is answered 409 with what it asks for, and
+/// replaces nothing until it is sent again with that answer's `approve`.
 async fn plugin_install_files(
     State(hub): State<Arc<Hub>>,
     Path(id): Path<String>,
@@ -440,7 +442,16 @@ async fn plugin_install_files(
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let files: PluginFiles = parse(&body)?;
-    let info = hub.plugin_install_files(&id, &files).await.map_err(|e| ApiErr::bad(format!("{e:#}")))?;
+    let info = hub
+        .plugin_install_files(&id, &files)
+        .await
+        .map_err(|e| match e.downcast_ref::<crate::plugins::NeedsApproval>() {
+            Some(needs) => ApiErr(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": needs.to_string(), "approve": needs.approve, "asks": needs.asks }),
+            ),
+            None => ApiErr::bad(format!("{e:#}")),
+        })?;
     let text = format!(
         "{} {} is yours, not checked by Sprite. It can read what its sources give it and call out as its manifest says. Review the code or trust who made it.",
         info.name, info.version
@@ -458,7 +469,9 @@ async fn plugin_remove(State(hub): State<Arc<Hub>>, Path(id): Path<String>, meth
     if hub.connectors.info(&id).is_some() && !hub.connectors.installed(&id) {
         return Err(ApiErr::new(StatusCode::CONFLICT, "this plugin came with the box and cannot be removed"));
     }
-    let removed = hub.plugin_remove(&id)?;
+    let removed = hub
+        .plugin_remove(&id)
+        .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
