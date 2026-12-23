@@ -16,7 +16,7 @@ use sha2::Digest;
 use sprite_proto::{ConnectorInfo, PluginEntry, PluginFiles, PluginList, PluginOffer};
 
 use crate::hub::Hub;
-use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, own_was, revision_of, sweep, there, valid_id};
+use crate::sources::{OWN, OWN_COMPONENT, OWN_MANIFEST, own_name, own_was, sweep, there, valid_id};
 
 /// The index of first-party plugins.
 pub const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/contextsprite/hub/main/plugins.json";
@@ -28,15 +28,12 @@ const MAX_FILE: usize = 32 << 20;
 /// with room for the JSON around them.
 pub(crate) const FILES_MOST: usize = (MAX_FILE + (1 << 20)) / 3 * 4 + 65_536;
 
-/// A file of a person's own plugin asks for something else than the one
-/// on the box does, or would take the place of one that was removed.
-/// Nothing was replaced; installing it again with `approve` says the
-/// person saw what it asks for and agrees.
+/// A newer file of a person's own plugin asks for something else than the
+/// one on the box does. Nothing was replaced; installing it again with
+/// `approve` says the person saw what it asks for and agrees.
 #[derive(Debug)]
 pub struct NeedsApproval {
-    /// What to send back as `PluginFiles::approve`: the revision, a hash
-    /// over this manifest and this component. A yes to it is a yes to
-    /// these two files and no others.
+    /// What to send back as `PluginFiles::approve`.
     pub approve: String,
     /// The newer file's manifest: what it asks for.
     pub asks: ConnectorInfo,
@@ -46,7 +43,7 @@ impl std::fmt::Display for NeedsApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} {} asks for something else than the one on the box, or takes the place of one that was removed, and what was set up with that one would start again with it; nothing was replaced. Look at what it asks for and approve it to install it",
+            "{} {} asks for something else than the one on the box; nothing was replaced. Look at what it asks for and approve it to install it",
             self.asks.name, self.asks.version
         )
     }
@@ -187,7 +184,6 @@ impl Hub {
             bail!("that file is the plugin {}, not {id}", info.id);
         }
         self.plugin_try(id, &wasm).await?;
-        let _alone = self.plugin_alone(id).await;
         {
             let _one = self.connectors.publishing();
             let dir = &self.connectors.dir;
@@ -209,9 +205,8 @@ impl Hub {
     /// does, and that is what says it is theirs, not checked by Sprite; any
     /// other id is refused. It is tried as the index's are and kept in a
     /// folder of its own. Installing again with a newer file updates it; a
-    /// newer file that asks for something else, and any file under the id
-    /// of one that was removed, is a `NeedsApproval` error until the
-    /// person approves that very pair of files.
+    /// newer file that asks for something else is a `NeedsApproval` error
+    /// until the person approves it.
     pub async fn plugin_install_files(self: &Arc<Self>, id: &str, files: &PluginFiles) -> Result<ConnectorInfo> {
         let Some(name) = own_name(id) else {
             bail!(
@@ -225,16 +220,13 @@ impl Hub {
             bail!("that file is the plugin {}, not {id}", info.id);
         }
         self.plugin_try(id, &wasm).await?;
-        // Not held while the person is asked: an install that needs their
-        // approval ends here with the question, and comes again.
-        let _alone = self.plugin_alone(id).await;
         {
             // Compiling took a while: what is there is looked at only now,
             // with everyone else held off until the files are in place.
             let _one = self.connectors.publishing();
             (|| {
                 self.connectors.own_settle(name)?;
-                self.plugin_approved(name, &info, &revision_of(&manifest, &wasm), files.approve.trim())?;
+                self.plugin_approved(name, &info, &manifest, files.approve.trim())?;
                 publish_own(&self.connectors.own(), name, &manifest, &wasm)?;
                 // The one in place says what was agreed to from here on.
                 let _ = sweep(&own_was(&self.connectors.own(), name));
@@ -258,78 +250,45 @@ impl Hub {
             .with_context(|| format!("{id} is not a plugin this box can run"))
     }
 
-    /// Take a plugin's gate to change it: nothing of it runs from here
-    /// until the guard is dropped, and what runs after sees only what was
-    /// put there. An action that is under way is waited for, two minutes
-    /// at most. A source's run can last hours and is not waited for: it is
-    /// stopped, again if one got started in between, and starts afresh
-    /// once the change is made. One plugin's gate only, never two.
-    async fn plugin_alone(&self, id: &str) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        let gate = self.connectors.gate(id);
-        loop {
-            self.plugin_stop(id);
-            if let Ok(alone) = tokio::time::timeout(Duration::from_secs(1), gate.clone().write_owned()).await {
-                return alone;
-            }
-        }
-    }
-
-    /// Stop what runs of a plugin for the people whose data is open.
-    fn plugin_stop(&self, id: &str) {
-        for (person, store) in self.open_people() {
-            for source in store.sources().unwrap_or_default().iter().filter(|s| s.connector == id) {
-                self.source_restart(&person, &source.id);
-            }
-        }
-    }
-
-    /// A file of a person's own plugin is put in place without a question
-    /// in two cases only: under an id this box never had a plugin under,
-    /// where nothing is set up with it yet, and over the one on the box
-    /// when it asks for the same, which is an update. Otherwise the person
-    /// approves that very revision first, manifest and component. Over one
-    /// that was removed this has no exception, whatever the new one asks
-    /// for: sources set up with the removed one may still be there, in the
+    /// A newer file of a person's own plugin that asks for something else
+    /// than the one on the box is not put in its place, and so does not
+    /// run, until the person has approved that very manifest. The one on
+    /// the box keeps running meanwhile. One that was removed counts as the
+    /// one on the box: sources set up with it may still be there, in the
     /// data of someone who is locked too, and would start again with
-    /// whatever takes its id.
-    fn plugin_approved(&self, name: &str, info: &ConnectorInfo, revision: &str, approved: &str) -> Result<()> {
-        if approved.eq_ignore_ascii_case(revision) {
-            return Ok(());
-        }
+    /// whatever takes its id. Only an id this box never had a plugin under
+    /// is installed without the question: nothing is set up with it yet.
+    fn plugin_approved(&self, name: &str, info: &ConnectorInfo, manifest: &[u8], approved: &str) -> Result<()> {
         let own = self.connectors.own();
-        let folder = own.join(name);
-        let update = if there(&folder)? {
-            // One that cannot be read is not known to ask for the same.
-            std::fs::read(folder.join(OWN_MANIFEST))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ConnectorInfo>(&bytes).ok())
-                .is_some_and(|now| asks(&now) == asks(info))
-        } else if there(&own_was(&own, name))? {
-            false
+        let (folder, was) = (own.join(name), own_was(&own, name));
+        let agreed = if there(&folder)? {
+            folder.join(OWN_MANIFEST)
+        } else if there(&was)? {
+            was
         } else {
             return Ok(());
         };
-        if update {
+        // One that cannot be read is not known to ask for the same.
+        let now = std::fs::read(agreed)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ConnectorInfo>(&bytes).ok());
+        let approve = hex::encode(sha2::Sha256::digest(manifest));
+        if now.is_some_and(|now| asks(&now) == asks(info)) || approved.eq_ignore_ascii_case(&approve) {
             return Ok(());
         }
-        Err(NeedsApproval {
-            approve: revision.to_string(),
-            asks: info.clone(),
-        }
-        .into())
+        Err(NeedsApproval { approve, asks: info.clone() }.into())
     }
 
     /// Remove a plugin that was installed. People's sources of it stay, and
-    /// rest until it is installed again; of a person's own, a note that
-    /// it was there is kept, so nothing is installed in its place without
-    /// their approval. False when there was nothing of it
+    /// rest until it is installed again; of a person's own, what it asked
+    /// for is kept, so one that asks for something else is not installed
+    /// in its place without their approval. False when there was nothing of it
     /// to remove. When it cannot be looked up or a file cannot be deleted
     /// that is an error, and removing it again finishes what is left.
-    pub async fn plugin_remove(self: &Arc<Self>, id: &str) -> Result<bool> {
+    pub fn plugin_remove(self: &Arc<Self>, id: &str) -> Result<bool> {
         if !valid_id(id) {
             return Ok(false);
         }
-        let _alone = self.plugin_alone(id).await;
         let _one = self.connectors.publishing();
         let done = if id.starts_with(OWN) {
             self.plugin_delete_own(id)
