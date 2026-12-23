@@ -432,8 +432,9 @@ async fn plugin_install(State(hub): State<Arc<Hub>>, Path(id): Path<String>, met
 /// theirs, not checked by Sprite, and
 /// they are told once per install what that means. Installing again with
 /// a newer file updates it. A newer file that asks for something else
-/// than the one on the box is answered 409 with what it asks for, and
-/// replaces nothing until it is sent again with that answer's `approve`.
+/// than the one on the box, and any file under the id of one that was
+/// removed, is answered 409 with what it asks for, and replaces nothing
+/// until those two files are sent again with that answer's `approve`.
 async fn plugin_install_files(
     State(hub): State<Arc<Hub>>,
     Path(id): Path<String>,
@@ -474,6 +475,7 @@ async fn plugin_remove(State(hub): State<Arc<Hub>>, Path(id): Path<String>, meth
     }
     let removed = hub
         .plugin_remove(&id)
+        .await
         .map_err(|e| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }

@@ -61,16 +61,46 @@ pub(crate) fn sweep(path: &Path) -> Result<()> {
     gone.with_context(|| format!("deleting {}", path.file_name().unwrap_or_default().to_string_lossy()))
 }
 
-/// The compiled plugins, each with the manifest that was beside its
-/// component when it was read: the two are one revision, and what a plugin
-/// may do is worked out from that manifest and no other. And how often one
-/// was forgotten: a compile that began before a forget is of a file that
-/// may be gone, and is not kept.
+/// One revision of a plugin: its manifest and its component as they were
+/// read together, and a name for exactly that pair. What the plugin may do
+/// is worked out from this manifest and no other, and what was let through
+/// on one revision is carried out by that revision or not at all.
+#[derive(Clone)]
+pub(crate) struct Rev {
+    /// A hash over the manifest's bytes and the component's: change either
+    /// and it is another revision.
+    pub(crate) revision: String,
+    pub(crate) info: ConnectorInfo,
+    loaded: Loaded,
+}
+
+/// The name of a revision: a hash over the manifest's bytes and the
+/// component's together, with the manifest's length first so that where
+/// one ends and the other begins is part of it.
+pub(crate) fn revision_of(manifest: &[u8], component: &[u8]) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update((manifest.len() as u64).to_le_bytes());
+    hash.update(manifest);
+    hash.update(component);
+    hex::encode(hash.finalize())
+}
+
+/// The compiled plugins, each a revision. And how often one was forgotten:
+/// a compile that began before a forget is of a file that may be gone, and
+/// is not kept.
 #[derive(Default)]
 struct Compiled {
     forgets: u64,
-    by_id: HashMap<String, (ConnectorInfo, Loaded)>,
+    by_id: HashMap<String, Rev>,
 }
+
+/// One plugin's gate. Whatever runs the plugin holds the shared side from
+/// before it reads which revision is there until the plugin's code has
+/// returned; installing, updating and removing hold the other side. So no
+/// change lands inside an action, and what starts after a change sees only
+/// the new revision.
+pub(crate) type Gate = Arc<tokio::sync::RwLock<()>>;
 
 /// The plugins this box can run. The index's and the shipped ones are
 /// `<id>.wasm` and `<id>.json`, in the folder they are installed into or,
@@ -90,6 +120,8 @@ pub struct Connectors {
     /// files are put there or taken away still holds while they are, and a
     /// plugin's two files are read as the pair they were put there as.
     publishing: Mutex<()>,
+    /// A gate for each plugin, by id; never one for several.
+    gates: Mutex<HashMap<String, Gate>>,
 }
 
 impl Connectors {
@@ -101,6 +133,7 @@ impl Connectors {
             runtime: OnceLock::new(),
             loaded: Mutex::new(Compiled::default()),
             publishing: Mutex::new(()),
+            gates: Mutex::new(HashMap::new()),
         };
         // Before anything is listed or loaded: what an install or removal
         // that was cut short left behind is settled.
@@ -193,6 +226,11 @@ impl Connectors {
         self.publishing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// This plugin's gate, and no other's.
+    pub(crate) fn gate(&self, id: &str) -> Gate {
+        self.gates.lock().unwrap().entry(id.to_string()).or_default().clone()
+    }
+
     /// Was this plugin installed while the box ran, not shipped with it?
     pub fn installed(&self, id: &str) -> bool {
         id.starts_with(OWN) || (valid_id(id) && self.dir.join(format!("{id}.json")).exists())
@@ -221,35 +259,39 @@ impl Connectors {
         self.list().into_iter().find(|c| c.id == id)
     }
 
-    /// The compiled connector and the manifest it came with, one revision
-    /// of the plugin. Compiling takes a moment the first time; call this
-    /// off the async workers.
-    fn loaded(&self, id: &str) -> Result<(Runtime, Loaded, ConnectorInfo)> {
+    /// The revision of the plugin that is on the box, compiled. Compiling
+    /// takes a moment the first time; call this off the async workers, and
+    /// with the plugin's gate held if the answer is to stay true.
+    fn loaded(&self, id: &str) -> Result<(Runtime, Rev)> {
         self.loaded_then(id, || ())
     }
 
     /// As `loaded`; `compiled` is called after each compile, before it is
     /// kept, so a test can have something happen just then.
-    fn loaded_then(&self, id: &str, mut compiled: impl FnMut()) -> Result<(Runtime, Loaded, ConnectorInfo)> {
+    fn loaded_then(&self, id: &str, mut compiled: impl FnMut()) -> Result<(Runtime, Rev)> {
         let runtime = self.runtime()?;
         loop {
             let began = {
                 let loaded = self.loaded.lock().unwrap();
-                if let Some((info, loaded)) = loaded.by_id.get(id) {
-                    return Ok((runtime, loaded.clone(), info.clone()));
+                if let Some(rev) = loaded.by_id.get(id) {
+                    return Ok((runtime, rev.clone()));
                 }
                 loaded.forgets
             };
-            let (info, wasm) = self.pair(id)?;
-            let fresh = runtime.load(&wasm)?;
+            let (info, wasm, revision) = self.pair(id)?;
+            let fresh = Rev {
+                revision,
+                info,
+                loaded: runtime.load(&wasm)?,
+            };
             compiled();
             let mut loaded = self.loaded.lock().unwrap();
             // Forgotten meanwhile: the files changed or went away while this
             // compiled, so it is not kept or run. Read what is there now,
             // manifest and all.
             if loaded.forgets == began {
-                loaded.by_id.insert(id.to_string(), (info.clone(), fresh.clone()));
-                return Ok((runtime, fresh, info));
+                loaded.by_id.insert(id.to_string(), fresh.clone());
+                return Ok((runtime, fresh));
             }
         }
     }
@@ -257,20 +299,22 @@ impl Connectors {
     /// A plugin's manifest and component, from the one folder and read
     /// with installing held off, so they are the pair that was put there:
     /// never one plugin's manifest with another's component. A component
-    /// with no manifest beside it is not run.
-    fn pair(&self, id: &str) -> Result<(ConnectorInfo, Vec<u8>)> {
+    /// with no manifest beside it is not run. With them, the name of the
+    /// revision the two bytes for bytes are.
+    fn pair(&self, id: &str) -> Result<(ConnectorInfo, Vec<u8>, String)> {
         if !valid_id(id) {
             bail!("no connector called {id}");
         }
         let _one = self.publishing();
-        let read = |manifest: &Path, component: &Path, private: bool| -> Result<(ConnectorInfo, Vec<u8>)> {
-            let info = std::fs::read(manifest).with_context(|| format!("{id}'s manifest could not be read"))?;
-            let info: ConnectorInfo = serde_json::from_slice(&info).with_context(|| format!("{id}'s manifest is not readable"))?;
+        let read = |manifest: &Path, component: &Path, private: bool| -> Result<(ConnectorInfo, Vec<u8>, String)> {
+            let bytes = std::fs::read(manifest).with_context(|| format!("{id}'s manifest could not be read"))?;
+            let info: ConnectorInfo = serde_json::from_slice(&bytes).with_context(|| format!("{id}'s manifest is not readable"))?;
             if info.id != id {
                 bail!("{id}'s manifest is of the plugin {}", info.id);
             }
             let wasm = std::fs::read(component).with_context(|| format!("{id}'s component could not be read"))?;
-            Ok((ConnectorInfo { private, ..info }, wasm))
+            let revision = revision_of(&bytes, &wasm);
+            Ok((ConnectorInfo { private, ..info }, wasm, revision))
         };
         if id.starts_with(OWN) {
             let folder = self.own().join(own_name(id).ok_or_else(|| anyhow!("no connector called {id}"))?);
@@ -289,18 +333,38 @@ impl Connectors {
     }
 }
 
-/// An action was let through on one manifest: its approval, what it may
-/// reach. It is carried out only by the component that came with that very
-/// manifest. A plugin that was updated or put back meanwhile is another
-/// revision, and the action stops there.
-fn same_revision(asked: &ConnectorInfo, now: &ConnectorInfo) -> std::result::Result<(), String> {
-    if serde_json::to_value(asked).ok() == serde_json::to_value(now).ok() {
+/// A caller that has only read a plugin's manifest, to find the action and
+/// how it is approved, went by that manifest. The revision that is held
+/// must have that very one; if the plugin was changed in between, the
+/// action stops there.
+fn same_manifest(asked: &ConnectorInfo, held: &Rev) -> std::result::Result<(), String> {
+    if serde_json::to_value(asked).ok() == serde_json::to_value(&held.info).ok() {
         return Ok(());
     }
-    Err(format!(
-        "{} was changed on this box while this was asked for; nothing was done. Ask again",
-        asked.name
-    ))
+    Err(changed(&asked.name))
+}
+
+/// The person's yes was to one revision, manifest and code. It is carried
+/// out by that revision only: a plugin whose manifest or component was
+/// replaced since, or one asked for before revisions were noted, is asked
+/// for again.
+fn same_revision(approved: &str, held: &Rev) -> std::result::Result<(), String> {
+    if !approved.is_empty() && approved == held.revision {
+        return Ok(());
+    }
+    Err(changed(&held.info.name))
+}
+
+fn changed(name: &str) -> String {
+    format!("{name} was changed on this box while this was asked for; nothing was done. Ask again")
+}
+
+/// A plugin's revision with its gate held: while this lives the plugin is
+/// not installed over, updated or removed.
+struct Held {
+    runtime: Runtime,
+    rev: Rev,
+    _gate: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -533,7 +597,13 @@ impl Hub {
                 account,
                 settings,
                 keep: room.keep_mb << 20,
-                uses: if used { Vec::new() } else { info.uses.clone() },
+                // Never itself: its gate is held while it runs, and is not
+                // taken a second time under that.
+                uses: if used {
+                    Vec::new()
+                } else {
+                    info.uses.iter().filter(|u| **u != info.id).cloned().collect()
+                },
             }),
             grants,
         )
@@ -888,16 +958,39 @@ impl Hub {
         input: &str,
         used: bool,
     ) -> std::result::Result<String, String> {
-        let (hub, connector) = (self.clone(), source.connector.clone());
-        let (runtime, loaded, now) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
+        let held = self.hold(&source.connector).await?;
+        same_manifest(info, &held.rev)?;
+        self.act_held(store, &held, source, action, input, used).await
+    }
+
+    /// Take a plugin's gate, then read which revision of it is there. The
+    /// gate comes first: the revision read under it is the one on the box
+    /// until the gate is let go. Not to be called with this plugin's gate
+    /// already held, and never kept while the person is asked something.
+    async fn hold(self: &Arc<Self>, id: &str) -> std::result::Result<Held, String> {
+        let gate = self.connectors.gate(id).read_owned().await;
+        let (hub, connector) = (self.clone(), id.to_string());
+        let (runtime, rev) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        // What it may do is worked out only now, from the manifest the
-        // code came with, and only if that is the one the caller went by.
-        same_revision(info, &now)?;
-        let (backend, grants) = self.backend(store, &now, source, used);
-        let act = runtime.act(&loaded, grants, backend, Arc::new(Ledger::default()), action, input);
+        Ok(Held { runtime, rev, _gate: gate })
+    }
+
+    /// Carry one action out with the revision that is held. What it may do
+    /// is worked out here, from that revision's manifest, and the gate is
+    /// held until the plugin's code has returned or was stopped.
+    async fn act_held(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        held: &Held,
+        source: &SourceRow,
+        action: &str,
+        input: &str,
+        used: bool,
+    ) -> std::result::Result<String, String> {
+        let (backend, grants) = self.backend(store, &held.rev.info, source, used);
+        let act = held.runtime.act(&held.rev.loaded, grants, backend, Arc::new(Ledger::default()), action, input);
         match tokio::time::timeout(Duration::from_secs(120), act).await {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => Err(format!("the connector stopped unexpectedly: {e}")),
@@ -919,10 +1012,15 @@ impl Hub {
         by: &str,
     ) -> std::result::Result<Did, String> {
         let text = input.to_string();
+        // One revision for all of it: the plugin that says whether to ask
+        // is the one that then does it, or the one the person is asked about.
+        let held = self.hold(&source.connector).await?;
+        same_manifest(info, &held.rev)?;
         let why = match action.approval.as_str() {
             "never" => None,
             "some" => {
-                let said: Value = match self.source_act(store, info, source, &format!("{}.ask", action.name), &text).await {
+                let ask = format!("{}.ask", action.name);
+                let said: Value = match self.act_held(store, &held, source, &ask, &text, false).await {
                     Ok(said) => serde_json::from_str(&said).unwrap_or_default(),
                     // What it cannot judge, the person does; what it refuses outright is not asked for.
                     Err(refused) => return Err(refused),
@@ -935,21 +1033,34 @@ impl Hub {
             _ => Some(String::new()),
         };
         match why {
-            None => self.source_act(store, info, source, &action.name, &text).await.map(Did::Done),
+            None => self.act_held(store, &held, source, &action.name, &text, false).await.map(Did::Done),
+            // The gate is let go when this returns: it is not held while
+            // the person makes up their mind.
             Some(why) => {
-                let id = self.approval_ask(store, &source.id, &action.name, input, by).map_err(|e| e.to_string())?;
+                let id = self
+                    .approval_put(store, &source.id, &held.rev, &action.name, input, by)
+                    .map_err(|e| e.to_string())?;
                 Ok(Did::Waiting { id, why })
             }
         }
     }
 
-    /// An agent asks for an action. Nothing happens until the person answers.
+    /// An agent asks for an action. Nothing happens until the person
+    /// answers, and their yes is to the revision of the plugin that is on
+    /// the box now.
+    /// Nothing of the plugin runs here, so its gate is not taken: if it is
+    /// changed just now, the revision noted is the one that went, and the
+    /// answer finds that out. Reading the revision can mean compiling;
+    /// call this off the async workers.
     pub fn approval_ask(&self, store: &Store, source_id: &str, action: &str, input: &Value, by: &str) -> Result<String> {
         let source = store.source(source_id)?.ok_or_else(|| anyhow!("no such source"))?;
-        let info = self
-            .connectors
-            .info(&source.connector)
-            .ok_or_else(|| anyhow!("this box no longer has that connector"))?;
+        let (_, rev) = self.connectors.loaded(&source.connector).context("this box no longer has that connector")?;
+        self.approval_put(store, source_id, &rev, action, input, by)
+    }
+
+    /// Note a request for the person, with the revision it is about.
+    fn approval_put(&self, store: &Store, source_id: &str, rev: &Rev, action: &str, input: &Value, by: &str) -> Result<String> {
+        let info = &rev.info;
         // Only what the plugin offers; never its own `.ask` helpers.
         if !info.actions.iter().any(|a| a.name == action) {
             bail!("{} has no action called {action}", info.name);
@@ -958,7 +1069,7 @@ impl Hub {
             bail!("twenty requests are already waiting for the person's answer; wait for some to be answered");
         }
         let id = new_id("ask");
-        store.approval_add(&id, source_id, action, &input.to_string(), by)?;
+        store.approval_add(&id, source_id, action, &input.to_string(), by, &rev.revision)?;
         self.bump();
         Ok(id)
     }
@@ -972,16 +1083,22 @@ impl Hub {
             }
         } else {
             let source = store.source(&row.source_id)?.ok_or_else(|| anyhow!("its source was removed"))?;
-            let info = self
-                .connectors
-                .info(&source.connector)
-                .ok_or_else(|| anyhow!("this box no longer has that connector"))?;
+            if self.connectors.info(&source.connector).is_none() {
+                bail!("this box no longer has that connector");
+            }
             if !store.approval_move(id, "waiting", "approved", "")? {
                 bail!("that request was already answered");
             }
             let (hub, store, id) = (self.clone(), store.clone(), id.to_string());
             tokio::spawn(async move {
-                let outcome = hub.source_act(&store, &info, &source, &row.action, &row.input).await;
+                // Carried out by the revision that was asked about, with
+                // its gate held from reading which one is there to the end.
+                let outcome = async {
+                    let held = hub.hold(&source.connector).await?;
+                    same_revision(&row.revision, &held.rev)?;
+                    hub.act_held(&store, &held, &source, &row.action, &row.input, false).await
+                }
+                .await;
                 let _ = match &outcome {
                     Ok(result) => store.approval_move(&id, "approved", "done", result),
                     Err(text) => store.approval_move(&id, "approved", "failed", text),
@@ -1058,18 +1175,17 @@ impl Hub {
                 if !info.runs {
                     return Ok(());
                 }
-                let (hub, connector) = (self.clone(), row.connector.clone());
-                let (runtime, loaded, info) = tokio::task::spawn_blocking(move || hub.connectors.loaded(&connector))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+                // The gate is held for as long as it runs, which can be
+                // hours. Whoever changes the plugin stops this run first
+                // (`Hub::plugin_alone`), and that lets the gate go.
+                let held = self.hold(&row.connector).await?;
                 // The manifest the code came with says what it may do.
-                if !info.runs {
+                if !held.rev.info.runs {
                     return Ok(());
                 }
-                let (backend, grants) = self.backend(&store, &info, &row, false);
-                runtime
-                    .run(&loaded, grants, backend, Arc::new(Ledger::default()))
+                let (backend, grants) = self.backend(&store, &held.rev.info, &row, false);
+                held.runtime
+                    .run(&held.rev.loaded, grants, backend, Arc::new(Ledger::default()))
                     .await
                     .map_err(|e| format!("the connector stopped unexpectedly: {e}"))?
             }
@@ -1177,27 +1293,32 @@ mod tests {
         assert_eq!(compiles, 0);
     }
 
-    /// An action is let through on one manifest. An update that overtakes
-    /// its compile, here one that no longer asks for a host, does not get
-    /// the new code run with what the old manifest allowed: the code comes
-    /// back with the manifest beside it, and the action stops.
+    /// The same component with a note at its end: other bytes, and still
+    /// a plugin this box can run.
+    fn noted(mut wasm: Vec<u8>) -> Vec<u8> {
+        wasm.extend_from_slice(&[0, 5, 4, b'n', b'o', b't', b'e']);
+        wasm
+    }
+
+    fn own_weather(dir: &Path, change: &dyn Fn(&mut Value)) -> (PathBuf, Vec<u8>) {
+        let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
+        manifest["id"] = "own-weather".into();
+        change(&mut manifest);
+        let (folder, manifest) = (dir.join("own/weather"), serde_json::to_vec(&manifest).unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(OWN_MANIFEST), &manifest).unwrap();
+        std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+        (folder, manifest)
+    }
+
+    /// An update that overtakes a compile, here one that no longer asks
+    /// for a host, does not get the new code run with what the old
+    /// manifest allowed: the code comes back with the manifest beside it,
+    /// as one revision, and a caller that went by the old manifest stops.
     #[test]
     fn an_update_that_overtakes_a_compile_does_not_run_with_the_old_grants() {
-        let own = |change: &dyn Fn(&mut Value)| {
-            let mut manifest: Value = serde_json::from_slice(&built("weather.json")).unwrap();
-            manifest["id"] = "own-weather".into();
-            change(&mut manifest);
-            serde_json::to_vec(&manifest).unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("own/weather");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join(OWN_MANIFEST),
-            own(&|m| m["hosts"].as_array_mut().unwrap().push("old.example:443".into())),
-        )
-        .unwrap();
-        std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
+        let (folder, _) = own_weather(dir.path(), &|m| m["hosts"].as_array_mut().unwrap().push("old.example:443".into()));
         let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
 
         // What the caller went by: the manifest that reaches old.example.
@@ -1212,32 +1333,118 @@ mod tests {
         // The update, as an install does it: the folder replaced in one
         // step, then the compiled copy forgotten.
         let mut compiles = 0;
-        let (_, _, now) = connectors
+        let (_, now) = connectors
             .loaded_then("own-weather", || {
                 compiles += 1;
                 if compiles == 1 {
-                    let _one = connectors.publishing();
-                    let new = dir.path().join("own/.weather.new");
-                    std::fs::create_dir(&new).unwrap();
-                    std::fs::write(new.join(OWN_MANIFEST), own(&|m| m["version"] = "9.9.9".into())).unwrap();
-                    std::fs::write(new.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
                     std::fs::rename(&folder, dir.path().join("own/.weather.old")).unwrap();
-                    std::fs::rename(&new, &folder).unwrap();
-                    drop(_one);
+                    own_weather(dir.path(), &|m| m["version"] = "9.9.9".into());
                     connectors.forget("own-weather");
                 }
             })
             .unwrap();
         assert_eq!(compiles, 2, "the overtaken compile was dropped");
-        assert_eq!(now.version, "9.9.9", "the code comes with the manifest that was beside it");
-        assert!(now.private);
-        assert!(!reaches(&now), "what was taken back is not granted to the new code");
-        let stopped = same_revision(&asked, &now).unwrap_err();
+        assert_eq!(now.info.version, "9.9.9", "the code comes with the manifest that was beside it");
+        assert!(now.info.private);
+        assert!(!reaches(&now.info), "what was taken back is not granted to the new code");
+        let stopped = same_manifest(&asked, &now).unwrap_err();
         assert!(stopped.contains("nothing was done"), "{stopped}");
 
-        // Unchanged, an action goes on, and the kept pair is the new one.
-        assert!(same_revision(&now, &connectors.info("own-weather").unwrap()).is_ok());
-        let (_, _, kept) = connectors.loaded_then("own-weather", || compiles += 1).unwrap();
-        assert_eq!((compiles, kept.version.as_str()), (2, "9.9.9"));
+        // Unchanged, an action goes on, and the kept revision is the new one.
+        assert!(same_manifest(&connectors.info("own-weather").unwrap(), &now).is_ok());
+        let (_, kept) = connectors.loaded_then("own-weather", || compiles += 1).unwrap();
+        assert_eq!((compiles, kept.info.version.as_str()), (2, "9.9.9"));
+        assert_eq!(kept.revision, now.revision);
+    }
+
+    /// The person's yes to an action is to one revision, manifest and
+    /// component. Replace only the component, the manifest word for word
+    /// as it was, and what waits for their answer is not carried out by
+    /// the new code: it is another revision.
+    #[test]
+    fn a_yes_to_one_revision_is_not_carried_out_by_another_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, manifest) = own_weather(dir.path(), &|_| ());
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+
+        // Asked for: the revision on the box is noted with the request.
+        let (_, asked) = connectors.loaded("own-weather").unwrap();
+        assert_eq!(asked.revision, revision_of(&manifest, &built("weather.wasm")));
+        assert!(same_revision(&asked.revision, &asked).is_ok(), "unchanged, it is carried out");
+
+        // Only the component is replaced.
+        std::fs::write(folder.join(OWN_COMPONENT), noted(built("weather.wasm"))).unwrap();
+        connectors.forget("own-weather");
+        let (_, now) = connectors.loaded("own-weather").unwrap();
+        assert!(same_manifest(&asked.info, &now).is_ok(), "the manifest alone does not tell them apart");
+        assert_ne!(asked.revision, now.revision);
+        let stopped = same_revision(&asked.revision, &now).unwrap_err();
+        assert!(stopped.contains("nothing was done") && stopped.contains("Ask again"), "{stopped}");
+        // One asked for before revisions were noted is asked for again.
+        assert!(same_revision("", &now).is_err());
+
+        // Only the manifest is replaced: another revision too, and where
+        // one file ends and the other begins is part of the name.
+        assert_ne!(revision_of(b"ab", b"c"), revision_of(b"a", b"bc"));
+        own_weather(dir.path(), &|m| m["version"] = "9.9.9".into());
+        connectors.forget("own-weather");
+        let (_, newer) = connectors.loaded("own-weather").unwrap();
+        assert!(same_revision(&asked.revision, &newer).is_err());
+    }
+
+    /// No update lands inside an action. An action holds its plugin's gate
+    /// from before it reads the revision until the code has returned; an
+    /// update waits for that, and what starts after the update sees only
+    /// the new revision. One plugin's gate holds up no other plugin.
+    #[tokio::test]
+    async fn an_update_waits_for_an_action_and_what_follows_sees_only_the_new_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _) = own_weather(dir.path(), &|m| m["hosts"].as_array_mut().unwrap().push("old.example:443".into()));
+        let connectors = Arc::new(Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false));
+        let soon = Duration::from_millis(200);
+
+        // An action: the gate first, then the revision, as `Hub::hold`.
+        let acting = connectors.gate("own-weather").read_owned().await;
+        let (_, held) = connectors.loaded("own-weather").unwrap();
+
+        // An update that revokes old.example, as an install does it: it
+        // takes the other side of the gate before it touches the files.
+        let update = tokio::spawn({
+            let (connectors, dir) = (connectors.clone(), dir.path().to_path_buf());
+            async move {
+                let _alone = connectors.gate("own-weather").write_owned().await;
+                own_weather(&dir, &|m| m["version"] = "9.9.9".into());
+                connectors.forget("own-weather");
+            }
+        });
+        tokio::time::sleep(soon).await;
+        assert!(!update.is_finished(), "the update does not land inside the action");
+        // All the while what is on the box is what the action holds: the
+        // grants it builds now are that revision's, nothing revoked.
+        let (_, still) = connectors.loaded("own-weather").unwrap();
+        assert_eq!(still.revision, held.revision);
+        assert!(still.info.hosts.contains(&"old.example:443".to_string()));
+        // Another plugin is not held up by this one's gate.
+        assert!(tokio::time::timeout(soon, connectors.gate("own-mail").write_owned()).await.is_ok());
+        // An action that comes now waits behind the update, so it cannot
+        // read the old revision and run after the new one is in place.
+        let next = tokio::spawn({
+            let connectors = connectors.clone();
+            async move {
+                let _acting = connectors.gate("own-weather").read_owned().await;
+                connectors.loaded("own-weather").unwrap().1
+            }
+        });
+        tokio::time::sleep(soon).await;
+        assert!(!next.is_finished());
+
+        // The action's code returns: the update lands, then the next
+        // action runs, on the new revision and without what was revoked.
+        drop(acting);
+        update.await.unwrap();
+        let next = next.await.unwrap();
+        assert_eq!(next.info.version, "9.9.9");
+        assert_ne!(next.revision, held.revision);
+        assert!(!next.info.hosts.contains(&"old.example:443".to_string()));
     }
 }

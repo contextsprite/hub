@@ -4,8 +4,9 @@
 //! it is theirs, not checked by Sprite, and the plugin cannot change it.
 //! Any other id is refused, so theirs never takes the place of an index's;
 //! updating is installing a newer file, and the index's update check leaves
-//! it alone. A newer file that asks for something else waits for the
-//! person's approval; the pair is put in place and taken away as one, and
+//! it alone. A newer file that asks for something else, and any file
+//! under the id of one that was removed, waits for the person's approval
+//! of that very pair; the pair is put in place and taken away as one, and
 //! what a cut-short install left is settled when the box starts. Also
 //! confirmed: files copied into the plugin folder by hand load today, but
 //! are not marked as theirs.
@@ -32,6 +33,22 @@ fn built(file: &str) -> Vec<u8> {
 
 fn hash(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// What the person approves: one revision, a hash over the manifest's
+/// bytes and the component's, the manifest's length first.
+fn revision(manifest: &[u8], component: &[u8]) -> String {
+    let mut all = (manifest.len() as u64).to_le_bytes().to_vec();
+    all.extend_from_slice(manifest);
+    all.extend_from_slice(component);
+    hash(&all)
+}
+
+/// The same component with a note at its end: other bytes, and still a
+/// plugin the box can run.
+fn noted(mut wasm: Vec<u8>) -> Vec<u8> {
+    wasm.extend_from_slice(&[0, 5, 4, b'n', b'o', b't', b'e']);
+    wasm
 }
 
 /// A built plugin's manifest as a person's own: under an id that starts
@@ -223,9 +240,20 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
     assert_eq!(sources[0].state, "working", "the one on the box keeps running");
     let (_, all) = phone.send("GET", "/v1/notices", None).await;
     assert_eq!(all.as_array().unwrap().iter().filter(|n| n["by"] == "plugins").count(), 2, "{all}");
-    // An approval of some other file is no approval of this one.
-    files.approve = hash(&weather_with(|_| ()));
+    // An approval of some other file is no approval of this one, and
+    // neither is one of its manifest alone: the yes is to the revision,
+    // manifest and component.
+    files.approve = revision(&weather_with(|_| ()), &built("weather.wasm"));
     assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
+    files.approve = hash(&wider);
+    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
+    assert_eq!(said["approve"], revision(&wider, &built("weather.wasm")));
+    // The approved manifest with another component is not what was approved.
+    let mut swapped = PluginFiles::new(&wider, &noted(built("weather.wasm")));
+    swapped.approve = said["approve"].as_str().unwrap().to_string();
+    let (status, other) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(swapped))).await;
+    assert_eq!(status, 409, "{other}");
+    assert_ne!(other["approve"], said["approve"]);
     files.approve = said["approve"].as_str().unwrap().to_string();
     let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
     assert_eq!(
@@ -241,8 +269,8 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
         PluginFiles::new(&weather_with(|m| m["version"] = json!("0.5.0")), &built("weather.wasm")),
     );
     let (a, b) = (
-        json!({ "manifest": a.manifest, "component": a.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.4.0"))) }),
-        json!({ "manifest": b.manifest, "component": b.component, "approve": hash(&weather_with(|m| m["version"] = json!("0.5.0"))) }),
+        json!({ "manifest": a.manifest, "component": a.component, "approve": revision(&weather_with(|m| m["version"] = json!("0.4.0")), &built("weather.wasm")) }),
+        json!({ "manifest": b.manifest, "component": b.component, "approve": revision(&weather_with(|m| m["version"] = json!("0.5.0")), &built("weather.wasm")) }),
     );
     let done = tokio::join!(
         phone.send("PUT", "/v1/plugins/own-weather", Some(a.clone())),
@@ -324,9 +352,38 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
 
     // Removed is not forgotten. Sources set up with it may still be on the
     // box, in the data of someone who is locked too, and start again with
-    // whatever is installed under its id. So one that asks for something
-    // else than the removed one did, here another host to reach, is not
-    // installed until the person has seen what it asks for and approved it.
+    // whatever is installed under its id. So nothing is installed under it
+    // without the person's approval, and there is no exception: not for
+    // one that asks for just what the removed one did, not for the very
+    // files that were removed.
+    let same = weather_with(|m| m["version"] = json!("0.7.0"));
+    let mut files = PluginFiles::new(&same, &built("weather.wasm"));
+    let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    assert_eq!(status, 409, "one that asks for the same still needs the person's yes: {said}");
+    assert!(said["error"].as_str().unwrap().contains("nothing was replaced"), "{said}");
+    assert_eq!(said["asks"]["version"], "0.7.0", "the person is shown what it asks for: {said}");
+    assert_eq!(names_in(&own), [".weather.was"], "nothing was installed");
+    let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
+    assert!(have.is_empty());
+    // A yes to some other file, or to this manifest with another
+    // component, is no yes to this.
+    files.approve = revision(&weather_with(|_| ()), &built("weather.wasm"));
+    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
+    let mut swapped = PluginFiles::new(&same, &noted(built("weather.wasm")));
+    swapped.approve = said["approve"].as_str().unwrap().to_string();
+    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(swapped))).await.0, 409);
+    assert_eq!(names_in(&own), [".weather.was"], "nothing was installed");
+    // Approved, it is installed, and from then on it updates as before.
+    files.approve = said["approve"].as_str().unwrap().to_string();
+    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
+    assert_eq!((status, got["version"].as_str()), (200, Some("0.7.0")), "{got}");
+    assert_eq!(names_in(&own), ["weather"]);
+    let newer = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.8.0")), &built("weather.wasm"));
+    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(newer))).await;
+    assert_eq!((status, got["version"].as_str()), (200, Some("0.8.0")), "{got}");
+    // Removed again, one that asks for more waits for the same yes.
+    let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
+    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
     let wider = weather_with(|m| m["hosts"].as_array_mut().unwrap().push(json!("elsewhere.example:443")));
     let mut files = PluginFiles::new(&wider, &built("weather.wasm"));
     let (status, said) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
@@ -335,20 +392,6 @@ async fn a_private_plugin_is_installed_from_files_marked_updated_and_removed() {
         said["asks"]["hosts"].as_array().unwrap().contains(&json!("elsewhere.example:443")),
         "the person is shown what it asks for: {said}"
     );
-    assert_eq!(names_in(&own), [".weather.was"], "nothing was installed");
-    let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
-    files.approve = hash(&weather_with(|_| ()));
-    assert_eq!(phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await.0, 409);
-    // One that asks for what the removed one did goes back without the
-    // question, as an update would.
-    let same = PluginFiles::new(&weather_with(|m| m["version"] = json!("0.7.0")), &built("weather.wasm"));
-    let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(same))).await;
-    assert_eq!((status, got["version"].as_str()), (200, Some("0.7.0")), "{got}");
-    assert_eq!(names_in(&own), ["weather"]);
-    // Removed again, the wider one is installed once it is approved.
-    let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
-    assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)), "{gone}");
     files.approve = said["approve"].as_str().unwrap().to_string();
     let (status, got) = phone.send("PUT", "/v1/plugins/own-weather", Some(json!(files))).await;
     assert_eq!((status, got["private"].as_bool()), (200, Some(true)), "{got}");

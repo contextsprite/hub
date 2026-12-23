@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS source_log (
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, source_id TEXT NOT NULL, action TEXT NOT NULL, input TEXT NOT NULL,
   asked_by TEXT NOT NULL, asked_at INTEGER NOT NULL, state TEXT NOT NULL,
-  result TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0
+  result TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0,
+  revision TEXT NOT NULL DEFAULT ''
 );
 
 -- Workflows this person set up, and each run of one. A run's steps and
@@ -145,6 +146,10 @@ pub struct ApprovalRow {
     pub state: String,
     pub result: String,
     pub answered_at: u64,
+    /// The revision of the plugin, manifest and component, that was on
+    /// the box when this was asked. Empty for one asked before that was
+    /// noted.
+    pub revision: String,
 }
 
 pub struct Store {
@@ -253,6 +258,10 @@ impl Store {
         // Stores made before a notice could be done with.
         if conn.prepare("SELECT done FROM notices LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE notices ADD COLUMN done INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // Stores made before a request noted the plugin's revision.
+        if conn.prepare("SELECT revision FROM approvals LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN revision TEXT NOT NULL DEFAULT ''")?;
         }
         if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
@@ -939,10 +948,10 @@ impl Store {
 
     // ---- approvals ----
 
-    pub fn approval_add(&self, id: &str, source_id: &str, action: &str, input: &str, asked_by: &str) -> Result<()> {
+    pub fn approval_add(&self, id: &str, source_id: &str, action: &str, input: &str, asked_by: &str, revision: &str) -> Result<()> {
         self.db().execute(
-            "INSERT INTO approvals (id, source_id, action, input, asked_by, asked_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting')",
-            rusqlite::params![id, source_id, action, input, asked_by, crate::now() as i64],
+            "INSERT INTO approvals (id, source_id, action, input, asked_by, asked_at, state, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)",
+            rusqlite::params![id, source_id, action, input, asked_by, crate::now() as i64, revision],
         )?;
         self.approval_changed(id, "create");
         Ok(())
@@ -952,7 +961,7 @@ impl Store {
     pub fn approvals(&self, limit: usize) -> Result<Vec<ApprovalRow>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, source_id, action, input, asked_by, asked_at, state, result, answered_at FROM approvals
+            "SELECT id, source_id, action, input, asked_by, asked_at, state, result, answered_at, revision FROM approvals
              ORDER BY state = 'waiting' DESC, asked_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
@@ -966,6 +975,7 @@ impl Store {
                 state: r.get(6)?,
                 result: r.get(7)?,
                 answered_at: r.get::<_, i64>(8)? as u64,
+                revision: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
