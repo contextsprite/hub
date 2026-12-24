@@ -21,10 +21,10 @@ pub async fn refresh_net(hub: &Hub) {
         return;
     }
     let sent = hub.http.get(format!("{}/v1/net", hub.push_url)).timeout(Duration::from_secs(10)).send().await;
-    if let Ok(resp) = sent {
-        if let Ok(seen) = resp.json::<PushSent>().await {
-            hub.net_seen(&seen.net);
-        }
+    if let Ok(resp) = sent
+        && let Ok(seen) = resp.json::<PushSent>().await
+    {
+        hub.net_seen(&seen.net);
     }
 }
 

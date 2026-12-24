@@ -20,14 +20,9 @@ fn between<'a>(text: &'a str, before: &str, after: &str) -> &'a str {
 #[tokio::test(flavor = "multi_thread")]
 async fn cloud_assistant_signs_in_with_the_phones_approval() {
     let dir = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let public = format!("http://127.0.0.1:{port}");
-    let sprite = BoxProc::start_with(
-        SPRITED,
-        dir.path(),
-        &[("SPRITE_PUBLIC_URL", public.clone()), ("SPRITE_PUBLIC_LISTEN", format!("127.0.0.1:{port}"))],
-    )
-    .await;
+    let http = test_listener();
+    let public = format!("http://{}", http.local_addr().unwrap());
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &test_listener(), Some(&http), &[("SPRITE_PUBLIC_URL", public.clone())]).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Samira").await;
     let web = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let get = |path: String| web.get(format!("{public}{path}")).send();

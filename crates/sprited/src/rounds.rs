@@ -221,10 +221,10 @@ pub fn spawn(hub: Arc<Hub>) {
                         Err(e) => eprintln!("sprited: the goals could not be counted ({e})"),
                     }
                 }
-                if let Some(why) = due(&store) {
-                    if let Err(e) = run(hub.clone(), person_id, store, why).await {
-                        eprintln!("sprited: a round could not be made ({e})");
-                    }
+                if let Some(why) = due(&store)
+                    && let Err(e) = run(hub.clone(), person_id, store, why).await
+                {
+                    eprintln!("sprited: a round could not be made ({e})");
                 }
             }
         }

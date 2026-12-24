@@ -19,14 +19,15 @@ impl Drop for BoxTest {
 async fn setup() -> BoxTest {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let addr = free_addr();
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
     let hub = Hub::open(&sprited::Config::new(dir.path(), addr), None).unwrap();
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await
         .unwrap();
     let app = sprited::api::router(hub.clone());
     let task = tokio::spawn(async move {
-        axum_server::bind_rustls(addr, tls).serve(app.into_make_service()).await.unwrap();
+        axum_server::from_tcp_rustls(socket, tls).unwrap().serve(app.into_make_service()).await.unwrap();
     });
     wait_until_up(addr).await;
     let link = ClaimLink::parse(std::fs::read_to_string(dir.path().join("claim.txt")).unwrap().lines().nth(1).unwrap()).unwrap();

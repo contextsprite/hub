@@ -215,8 +215,9 @@ async fn a_restart_wakes_every_leased_device_whichever_is_in_use() {
     let dir = tempfile::tempdir().unwrap();
     let (relay, pushes) = push_relay().await;
     let env = [("SPRITE_PUSH_URL", relay)];
-    let addr = free_addr();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let mut a = Phone::claim(addr, &sprite.claim_link(), "Noor").await;
     let mut b = second_device(dir.path(), &a);
     give_token(&a, "token-a").await;
@@ -231,7 +232,7 @@ async fn a_restart_wakes_every_leased_device_whichever_is_in_use() {
     // Unlocking does not depend on that: both are asked.
     sprite.stop();
     let from = pushes.lock().unwrap().len();
-    let _sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let _sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let woken = || -> Vec<String> {
         let all = pushes.lock().unwrap();
         let mut tokens: Vec<String> = all[from..].iter().filter(|p| p.kind == "restart").map(|p| p.token.clone()).collect();
@@ -253,8 +254,9 @@ async fn after_a_restart_the_box_goes_by_what_it_wrote_down() {
     let dir = tempfile::tempdir().unwrap();
     let (relay, pushes) = push_relay().await;
     let env = [("SPRITE_PUSH_URL", relay)];
-    let addr = free_addr();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let mut a = Phone::claim(addr, &sprite.claim_link(), "Noor").await;
     let mut b = second_device(dir.path(), &a);
     give_token(&a, "token-a").await;
@@ -272,7 +274,7 @@ async fn after_a_restart_the_box_goes_by_what_it_wrote_down() {
 
     sprite.stop();
     let from = pushes.lock().unwrap().len();
-    let _sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let _sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     // A woken device opens the box again. That is not a person using it.
     assert_eq!(b.lease("/v1/lease/answer").await.0, 200);
 

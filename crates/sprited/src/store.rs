@@ -17,6 +17,21 @@ pub const OWN_TYPES: [&str; 6] = ["note", "task", "list_item", "reminder", "chor
 /// a workflow can start from.
 pub const OWN_EVENTS: [&str; 4] = ["reminder", "chore", "task", "goal"];
 
+/// One stored item: `(type, title, occurred_at, source id, payload)`.
+pub type ItemRow = (String, String, u64, String, String);
+
+/// One kind of item brought in by sources: `(type, count, latest titles)`.
+pub type NewsKind = (String, u64, Vec<String>);
+
+/// Attachments and metadata kept alongside a chat answer.
+#[derive(Default)]
+pub struct ChatExtras<'a> {
+    pub steps: &'a [String],
+    pub waits: &'a [sprite_proto::ChatWait],
+    pub cards: &'a [sprite_proto::ChatCard],
+    pub files: &'a [sprite_proto::ChatFile],
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
@@ -796,7 +811,7 @@ impl Store {
     }
 
     /// One item: (type, title, when, source id, payload).
-    pub fn item(&self, id: &str) -> Result<Option<(String, String, u64, String, String)>> {
+    pub fn item(&self, id: &str) -> Result<Option<ItemRow>> {
         Ok(self
             .db()
             .query_row(
@@ -1319,17 +1334,14 @@ impl Store {
     }
 
     /// The answer, or why there is none.
-    pub fn chat_answer(
-        &self,
-        seq: u64,
-        text: &str,
-        state: &str,
-        steps: &[String],
-        waits: &[sprite_proto::ChatWait],
-        cards: &[sprite_proto::ChatCard],
-        files: &[sprite_proto::ChatFile],
-    ) -> Result<()> {
-        let extra = serde_json::json!({ "steps": steps, "waits": waits, "cards": cards, "files": files }).to_string();
+    pub fn chat_answer(&self, seq: u64, text: &str, state: &str, extras: &ChatExtras<'_>) -> Result<()> {
+        let extra = serde_json::json!({
+            "steps": extras.steps,
+            "waits": extras.waits,
+            "cards": extras.cards,
+            "files": extras.files,
+        })
+        .to_string();
         let db = self.db();
         // One the person stopped meanwhile stays stopped.
         db.execute(
@@ -1337,7 +1349,7 @@ impl Store {
             rusqlite::params![seq as i64, text, state, extra, crate::now() as i64],
         )?;
         // A file the answer brought goes with it, and goes when its conversation does.
-        for file in files {
+        for file in extras.files {
             db.execute("UPDATE files SET seq = ?2 WHERE id = ?1", rusqlite::params![file.id, seq as i64])?;
         }
         drop(db);
@@ -1887,7 +1899,7 @@ impl Store {
     /// What sources brought in after a change number, by kind: how many
     /// and the titles of the latest few. Returns the number to look from
     /// next time.
-    pub fn news_since(&self, seq: u64, titles: usize) -> Result<(Vec<(String, u64, Vec<String>)>, u64)> {
+    pub fn news_since(&self, seq: u64, titles: usize) -> Result<(Vec<NewsKind>, u64)> {
         let db = self.db();
         let last = last_seq(&db)?;
         let mut stmt = db.prepare(

@@ -44,15 +44,37 @@ pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test: a folder or file that `sweep`, on this thread, cannot
+    /// delete while it is there, whoever runs the test.
+    static STUCK: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Delete a folder or file, if it is there.
 pub(crate) fn sweep(path: &Path) -> Result<()> {
     let gone = match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => Err(e),
+        #[cfg(test)]
+        Ok(_) if STUCK.with(|stuck| stuck.borrow().as_deref() == Some(path)) => Err(std::io::Error::other("held by a test")),
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
     };
     gone.with_context(|| format!("deleting {}", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// The two files of one of the index's plugins, the manifest first.
+fn index_files(id: &str) -> [String; 2] {
+    [format!("{id}.json"), format!("{id}.wasm")]
+}
+
+/// Have a folder's entries, as they are now, outlast the box stopping.
+/// Where that cannot be asked for, it is not.
+fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// The compiled plugins, each with the manifest that was beside its
@@ -100,6 +122,9 @@ impl Connectors {
         // that was cut short left behind is settled.
         if let Err(e) = connectors.own_settle_all() {
             eprintln!("sprited: what was left of installing a plugin of your own could not be settled: {e:#}");
+        }
+        if let Err(e) = connectors.index_settle_all() {
+            eprintln!("sprited: what was left of installing a plugin could not be settled: {e:#}");
         }
         connectors
     }
@@ -166,6 +191,210 @@ impl Connectors {
                 let settled = self.own_settle(name);
                 first = first.and(settled);
             }
+        }
+        first
+    }
+
+    /// Put one of the index's plugins in place, new or over the one that
+    /// is there, so that it is the whole old one or the whole new one
+    /// whenever the box stops, and the whole old one when this fails.
+    ///
+    /// Everything is made ready in `.<id>.new` first: the new pair, and
+    /// under `old` the pair that is installed, or for a file that is not
+    /// there a note saying so. A failure there leaves what is installed
+    /// untouched. That folder is then renamed `.<id>.ready` in one step,
+    /// and the new files are moved from it to where they are read from.
+    /// If the box stops there, `index_settle` finishes the move before
+    /// anything reads them. If a move fails, the folder is renamed
+    /// `.<id>.back` in one step and the old pair is put back from it.
+    /// A folder that is done with is renamed `.<id>.done` before it is
+    /// deleted, so one that is half deleted is never read as anything.
+    /// Call with `publishing` held.
+    pub(crate) fn index_publish(&self, id: &str, manifest: &[u8], wasm: &[u8]) -> Result<()> {
+        self.index_publish_then(id, manifest, wasm, &mut |_| Ok(()))
+    }
+
+    /// As `index_publish`; `step` is called between the two writes
+    /// (`written`) and after each file is moved into place (its name),
+    /// so a test can have it fail just there.
+    fn index_publish_then(&self, id: &str, manifest: &[u8], wasm: &[u8], step: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        let (new, ready) = (self.dir.join(format!(".{id}.new")), self.dir.join(format!(".{id}.ready")));
+        std::fs::create_dir_all(&self.dir)?;
+        self.index_settle(id)?;
+        // Litter that cannot be deleted would be in the way at the end:
+        // better to find that out before anything is changed.
+        sweep(&self.dir.join(format!(".{id}.done")))?;
+        let staged = (|| -> Result<()> {
+            let put = |at: PathBuf, bytes: &[u8]| -> Result<()> {
+                let mut file = std::fs::File::create(at)?;
+                std::io::Write::write_all(&mut file, bytes)?;
+                Ok(file.sync_all()?)
+            };
+            std::fs::create_dir(&new)?;
+            put(new.join(format!("{id}.wasm")), wasm)?;
+            step("written")?;
+            put(new.join(format!("{id}.json")), manifest)?;
+            let old = new.join("old");
+            std::fs::create_dir(&old)?;
+            for name in index_files(id) {
+                let (from, to) = (self.dir.join(&name), old.join(&name));
+                if !there(&from)? {
+                    put(old.join(format!("{name}.none")), b"")?;
+                } else if std::fs::hard_link(&from, &to).is_err() {
+                    put(to, &std::fs::read(&from)?)?;
+                }
+            }
+            sync_dir(&old);
+            sync_dir(&new);
+            Ok(std::fs::rename(&new, &ready)?)
+        })();
+        if staged.is_err() {
+            let _ = sweep(&new);
+            return staged;
+        }
+        sync_dir(&self.dir);
+        match self.index_forward(id, step) {
+            Ok(()) => Ok(()),
+            Err(e) => match self.index_back(id) {
+                Ok(()) => Err(e),
+                Err(back) => Err(e.context(format!("and the plugin that was there could not be put back yet: {back:#}"))),
+            },
+        }
+    }
+
+    /// Move what is left in `.<id>.ready` into place. A file that is not
+    /// in it has moved already: the folder is whole when it gets that
+    /// name, and is renamed before anything in it is deleted.
+    fn index_forward(&self, id: &str, step: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        let ready = self.dir.join(format!(".{id}.ready"));
+        for name in [format!("{id}.wasm"), format!("{id}.json")] {
+            match std::fs::rename(ready.join(&name), self.dir.join(&name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("putting {name} in place")),
+            }
+            step(&name)?;
+        }
+        sync_dir(&self.dir);
+        self.index_done(&ready)
+    }
+
+    /// Take back an update that could not be put in place: `.<id>.ready`
+    /// becomes `.<id>.back` in one step, and from it the pair that was
+    /// installed is put back, or what was put where there was nothing is
+    /// deleted, the manifest first. Finishes one that was cut short.
+    fn index_back(&self, id: &str) -> Result<()> {
+        let (ready, back) = (self.dir.join(format!(".{id}.ready")), self.dir.join(format!(".{id}.back")));
+        match std::fs::rename(&ready, &back) {
+            Ok(()) => sync_dir(&self.dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("taking the update back"),
+        }
+        if !there(&back)? {
+            return Ok(());
+        }
+        for name in index_files(id) {
+            let (old, place) = (back.join("old").join(&name), self.dir.join(&name));
+            let put = if there(&back.join("old").join(format!("{name}.none")))? {
+                std::fs::remove_file(&place)
+            } else {
+                // Not there: it was put back before this was cut short.
+                std::fs::rename(&old, &place)
+            };
+            match put {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("putting back {name}")),
+            }
+        }
+        sync_dir(&self.dir);
+        self.index_done(&back)
+    }
+
+    /// Delete a folder an update is finished with. It is renamed first,
+    /// in one step, so that if deleting it is cut short what is left has
+    /// a name that says it is litter, and is not taken for an update.
+    /// That rename is where the update, or the taking back of it, is
+    /// over: nothing will finish or undo it after that, so from there
+    /// this does not fail. Litter that cannot be deleted now is said so,
+    /// and is deleted the next time the plugin is settled.
+    fn index_done(&self, folder: &Path) -> Result<()> {
+        let done = folder.with_extension("done");
+        sweep(&done)?;
+        std::fs::rename(folder, &done).with_context(|| format!("clearing {}", folder.file_name().unwrap_or_default().to_string_lossy()))?;
+        if let Err(e) = sweep(&done) {
+            eprintln!("sprited: what a plugin's update left behind could not be deleted yet: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// Finish or throw away what putting one of the index's plugins in
+    /// place left when it was cut short. `.<id>.new` never became whole
+    /// and `.<id>.done` was finished with: both are litter. `.<id>.back`
+    /// is an update being taken back: the rest of the old pair is put
+    /// back. `.<id>.ready` is the whole new pair, less the files that
+    /// already moved: the rest move now, and if they cannot, the update
+    /// is taken back. Until one of those is done the plugin is not read.
+    pub(crate) fn index_settle(&self, id: &str) -> Result<()> {
+        sweep(&self.dir.join(format!(".{id}.new")))?;
+        // Litter that cannot be deleted yet does not keep the plugin from
+        // being read: it is nothing to finish, and is tried again later.
+        let _ = sweep(&self.dir.join(format!(".{id}.done")));
+        if there(&self.dir.join(format!(".{id}.back")))? {
+            self.index_back(id)?;
+        }
+        if !there(&self.dir.join(format!(".{id}.ready")))? {
+            return Ok(());
+        }
+        let Err(e) = self.index_forward(id, &mut |_| Ok(())) else {
+            return Ok(());
+        };
+        // Without what it was to replace there is no going back, only on.
+        if !there(&self.dir.join(format!(".{id}.ready/old")))? {
+            return Err(e);
+        }
+        self.index_back(id)
+            .with_context(|| format!("after the update could not be put in place: {e:#}"))?;
+        eprintln!("sprited: an update of plugin {id} could not be put in place and was taken back: {e:#}");
+        Ok(())
+    }
+
+    /// Remove one of the index's plugins. An update of it that was cut
+    /// short is finished or taken back first, so what is deleted is one
+    /// whole plugin; then the manifest goes first, so what is left of it
+    /// is not listed or run, and removing again deletes the rest. Call
+    /// with `publishing` held.
+    pub(crate) fn index_remove(&self, id: &str) -> Result<bool> {
+        self.index_settle(id)?;
+        let mut removed = false;
+        for name in index_files(id) {
+            match std::fs::remove_file(self.dir.join(&name)) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("deleting {name}")),
+            }
+        }
+        Ok(removed)
+    }
+
+    fn index_settle_all(&self) -> Result<()> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut first = Ok(());
+        for left in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            let Some((id, kind)) = left.strip_prefix('.').and_then(|l| l.rsplit_once('.')) else {
+                continue;
+            };
+            let settled = match kind {
+                "new" | "ready" | "back" | "done" if valid_id(id) => self.index_settle(id),
+                // What installing left before it worked this way.
+                "part" if id.rsplit_once('.').is_some_and(|(id, kind)| valid_id(id) && matches!(kind, "wasm" | "json")) => sweep(&self.dir.join(&left)),
+                _ => Ok(()),
+            };
+            first = first.and(settled);
         }
         first
     }
@@ -263,6 +492,8 @@ impl Connectors {
                 Err(e) => Err(e).with_context(|| format!("{id} could not be looked up")),
             };
         }
+        // An update that was cut short is finished first, or nothing of it is read.
+        self.index_settle(id).with_context(|| format!("{id}'s update could not be finished"))?;
         for dir in [&self.dir, &self.shipped] {
             if there(&dir.join(format!("{id}.json"))).with_context(|| format!("{id} could not be looked up"))? {
                 return read(&dir.join(format!("{id}.json")), &dir.join(format!("{id}.wasm")), false);
@@ -1015,10 +1246,10 @@ impl Hub {
             }
         }
         for (key, (store, row)) in wanted {
-            if !runners.running.contains_key(&key) {
+            runners.running.entry(key).or_insert_with(|| {
                 let task = tokio::spawn(self.clone().keep_running(store, row));
-                runners.running.insert(key, task.abort_handle());
-            }
+                task.abort_handle()
+            });
         }
     }
 
@@ -1223,5 +1454,286 @@ mod tests {
         assert!(same_revision(&now, &connectors.info("own-weather").unwrap()).is_ok());
         let (_, _, kept) = connectors.loaded_then("own-weather", || compiles += 1).unwrap();
         assert_eq!((compiles, kept.version.as_str()), (2, "9.9.9"));
+    }
+
+    /// A manifest of the index's plugin `clock`, at one version, reaching one host.
+    fn clock(version: &str, host: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "id": "clock", "name": "Clock", "version": version, "hosts": [host] })).unwrap()
+    }
+
+    /// The pair a cold load of `clock` would run: its version, hosts and component.
+    fn cold(connectors: &Connectors) -> (String, Vec<String>, Vec<u8>) {
+        let (info, wasm) = connectors.pair("clock").unwrap();
+        (info.version, info.hosts, wasm)
+    }
+
+    fn whole(version: &str, host: &str, wasm: &[u8]) -> (String, Vec<String>, Vec<u8>) {
+        (version.to_string(), vec![host.to_string()], wasm.to_vec())
+    }
+
+    /// The box stopped while an update of an index plugin was being put in
+    /// place, the new component there and the old manifest still beside
+    /// it: when it starts again the update is finished before anything
+    /// loads, and the new component never runs with what the old manifest
+    /// allowed.
+    #[test]
+    fn an_update_the_box_stopped_in_is_finished_when_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"new code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        std::fs::create_dir(at.join(".clock.ready")).unwrap();
+        std::fs::write(at.join(".clock.ready/clock.json"), clock("2.0.0", "new.example:443")).unwrap();
+
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert_eq!(connectors.info("clock").unwrap().version, "2.0.0");
+        assert!(!at.join(".clock.ready").exists(), "nothing of the update is left over");
+
+        // Stopped one step earlier, with neither file moved yet: the same.
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        std::fs::create_dir(at.join(".clock.ready")).unwrap();
+        std::fs::write(at.join(".clock.ready/clock.wasm"), b"new code").unwrap();
+        std::fs::write(at.join(".clock.ready/clock.json"), clock("2.0.0", "new.example:443")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert!(!at.join(".clock.ready").exists());
+    }
+
+    /// The box stopped while an update was still being written, before it
+    /// was whole: what was written is thrown away when it starts, and the
+    /// old plugin is all there is.
+    #[test]
+    fn an_update_that_was_never_whole_is_thrown_away_when_the_box_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        std::fs::create_dir(at.join(".clock.new")).unwrap();
+        std::fs::write(at.join(".clock.new/clock.wasm"), b"new co").unwrap();
+
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert!(!at.join(".clock.new").exists(), "nothing of the update is left over");
+    }
+
+    /// An update fails between its two files: the plugin on the box is
+    /// the old one, both files, and the failure is reported.
+    #[test]
+    fn an_update_that_fails_between_its_two_files_leaves_the_old_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        let new = clock("2.0.0", "new.example:443");
+
+        let failed = connectors.index_publish_then("clock", &new, b"new code", &mut |at| match at {
+            "written" => bail!("the disk is full"),
+            _ => Ok(()),
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert_eq!(hidden(at), Vec::<String>::new(), "nothing of the update is left over");
+
+        // The manifest cannot be put in place after the component was:
+        // the old component is put back beside the old manifest, here
+        // and after a restart, and the failure is reported.
+        let failed = connectors.index_publish_then("clock", &new, b"new code", &mut |at| match at {
+            "clock.wasm" => bail!("the manifest could not be moved"),
+            _ => Ok(()),
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the manifest could not be moved");
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert_eq!(hidden(at), Vec::<String>::new(), "nothing of the update is left over");
+        let again = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&again), whole("1.0.0", "old.example:443", b"old code"));
+
+        // The same after both were: it is not installed until it is whole.
+        let failed = connectors.index_publish_then("clock", &new, b"new code", &mut |at| match at {
+            "clock.json" => bail!("it could not be made to last"),
+            _ => Ok(()),
+        });
+        assert!(failed.is_err());
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+
+        // And one that goes through replaces both.
+        connectors.index_publish("clock", &clock("3.0.0", "newer.example:443"), b"newer code").unwrap();
+        assert_eq!(cold(&connectors), whole("3.0.0", "newer.example:443", b"newer code"));
+    }
+
+    /// A first install that fails between its two files leaves no plugin,
+    /// not a component without its manifest.
+    #[test]
+    fn a_first_install_that_fails_between_its_two_files_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = Connectors::new(dir.path().join("plugins"), dir.path().join("none"), false);
+        let failed = connectors.index_publish_then("clock", &clock("1.0.0", "a.example:443"), b"code", &mut |at| match at {
+            "written" => bail!("the disk is full"),
+            _ => Ok(()),
+        });
+        assert!(failed.is_err());
+        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path().join("plugins")).unwrap().count(), 0);
+
+        // Nor does one whose manifest cannot be put in place after its component.
+        let failed = connectors.index_publish_then("clock", &clock("1.0.0", "a.example:443"), b"code", &mut |at| match at {
+            "clock.wasm" => bail!("the manifest could not be moved"),
+            _ => Ok(()),
+        });
+        assert!(failed.is_err());
+        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path().join("plugins")).unwrap().count(), 0);
+        connectors.index_publish("clock", &clock("1.0.0", "a.example:443"), b"code").unwrap();
+        assert_eq!(cold(&connectors), whole("1.0.0", "a.example:443", b"code"));
+    }
+
+    /// What an update keeps beside the plugin while it is put in place,
+    /// as it is on the disk when the box stops at one point of it. The
+    /// old pair is installed; `folder` is the name the update's folder
+    /// has, with the new pair in it and the old one under `old`.
+    fn stopped(at: &Path, folder: &str) -> PathBuf {
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        let folder = at.join(folder);
+        std::fs::create_dir_all(folder.join("old")).unwrap();
+        std::fs::write(folder.join("clock.wasm"), b"new code").unwrap();
+        std::fs::write(folder.join("clock.json"), clock("2.0.0", "new.example:443")).unwrap();
+        std::fs::hard_link(at.join("clock.wasm"), folder.join("old/clock.wasm")).unwrap();
+        std::fs::hard_link(at.join("clock.json"), folder.join("old/clock.json")).unwrap();
+        folder
+    }
+
+    /// The names in the plugins' folder that are not plugins.
+    fn hidden(at: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(at).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with('.')).collect()
+    }
+
+    /// The box stopped while the folder of an update that was finished
+    /// with was being deleted, one of its files gone and one left: what
+    /// is left is litter, whichever file it is, and is not put beside
+    /// the other file of the plugin that is installed.
+    #[test]
+    fn a_half_deleted_update_is_not_taken_for_one_to_finish() {
+        for left in ["clock.json", "clock.wasm"] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path();
+            let done = stopped(at, ".clock.done");
+            for name in ["clock.json", "clock.wasm"].into_iter().filter(|name| *name != left) {
+                std::fs::remove_file(done.join(name)).unwrap();
+            }
+            let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+            assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"), "{left} was left");
+            assert_eq!(hidden(at), Vec::<String>::new());
+        }
+
+        // An update never deletes inside the folder it is finished from:
+        // when it is through, that folder is gone in one step.
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        stopped(at, ".clock.ready");
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+    }
+
+    /// The folder an update is finished with cannot be deleted once both
+    /// files are in place: the update is installed, and is said to be,
+    /// since nothing would take it back; here and after a restart the
+    /// plugin is the whole new one, and the litter goes when it can.
+    #[test]
+    fn an_update_whose_leftovers_cannot_be_deleted_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+
+        // Once both files have moved, the folder the update is finished
+        // with is made impossible to delete, whoever runs this.
+        let stuck = at.join(".clock.done");
+        let published = connectors.index_publish_then("clock", &clock("2.0.0", "new.example:443"), b"new code", &mut |step| {
+            if step == "clock.json" {
+                STUCK.with(|held| *held.borrow_mut() = Some(stuck.clone()));
+            }
+            Ok(())
+        });
+        published.expect("an update that is in place is installed");
+        assert_eq!(hidden(at), [".clock.done"], "the litter is still there");
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        let again = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&again), whole("2.0.0", "new.example:443", b"new code"));
+
+        // While it is in the way the next update changes nothing, and says so.
+        let next = clock("3.0.0", "newer.example:443");
+        assert!(connectors.index_publish("clock", &next, b"newer code").is_err());
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert_eq!(hidden(at), [".clock.done"]);
+
+        // When it can be deleted it is, and updates go through again.
+        STUCK.with(|held| *held.borrow_mut() = None);
+        connectors.index_publish("clock", &next, b"newer code").unwrap();
+        assert_eq!(cold(&connectors), whole("3.0.0", "newer.example:443", b"newer code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+    }
+
+    /// The box stopped while an update that failed was being taken back,
+    /// the new component in place and the old one not yet put back: when
+    /// it starts the old pair is whole again before anything loads.
+    #[test]
+    fn an_update_being_taken_back_is_taken_back_when_the_box_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        let back = stopped(at, ".clock.back");
+        std::fs::rename(back.join("clock.wasm"), at.join("clock.wasm")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+
+        // Stopped later, the old component back and the manifest not yet.
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        let back = stopped(at, ".clock.back");
+        std::fs::rename(back.join("clock.json"), at.join("clock.json")).unwrap();
+        std::fs::remove_file(back.join("old/clock.wasm")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&connectors), whole("1.0.0", "old.example:443", b"old code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+
+        // A first install being taken back: there was nothing, and nothing is left.
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::create_dir_all(at.join(".clock.back/old")).unwrap();
+        std::fs::write(at.join(".clock.back/old/clock.wasm.none"), b"").unwrap();
+        std::fs::write(at.join(".clock.back/old/clock.json.none"), b"").unwrap();
+        std::fs::write(at.join(".clock.back/clock.json"), clock("2.0.0", "new.example:443")).unwrap();
+        std::fs::write(at.join("clock.wasm"), b"new code").unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert_eq!(std::fs::read_dir(at).unwrap().count(), 0);
+    }
+
+    /// A plugin is removed while an update of it was cut short after its
+    /// component moved: the update is settled first, so nothing of the
+    /// plugin is left, old or new, now or after a restart.
+    #[test]
+    fn removing_a_plugin_whose_update_was_cut_short_leaves_nothing() {
+        for folder in [".clock.ready", ".clock.back"] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path();
+            let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+            let update = stopped(at, folder);
+            std::fs::rename(update.join("clock.wasm"), at.join("clock.wasm")).unwrap();
+            assert!(connectors.index_remove("clock").unwrap());
+            assert_eq!(std::fs::read_dir(at).unwrap().count(), 0, "{folder}");
+            assert!(!connectors.index_remove("clock").unwrap());
+            let again = Connectors::new(at.to_path_buf(), at.join("none"), false);
+            assert!(again.pair("clock").is_err() && again.list().is_empty());
+        }
     }
 }

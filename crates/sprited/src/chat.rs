@@ -134,9 +134,19 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                 if crate::now() >= began + SLOW_SECS {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
                 }
-                store.chat_answer(place.seq, &text, "", &names(&steps), &waits(&steps), &cards(&steps), &fetched(&store, &steps))
+                store.chat_answer(
+                    place.seq,
+                    &text,
+                    "",
+                    &crate::store::ChatExtras {
+                        steps: &names(&steps),
+                        waits: &waits(&steps),
+                        cards: &cards(&steps),
+                        files: &fetched(&store, &steps),
+                    },
+                )
             }
-            Some(Err(why)) => store.chat_answer(place.seq, &sentence(&why), "failed", &[], &[], &[], &[]),
+            Some(Err(why)) => store.chat_answer(place.seq, &sentence(&why), "failed", &crate::store::ChatExtras::default()),
         };
         if let Err(e) = kept {
             eprintln!("sprited: an answer could not be kept ({e})");
@@ -184,13 +194,13 @@ fn waits(steps: &[Step]) -> Vec<ChatWait> {
         } else {
             None
         };
-        if let Some((kind, id)) = wait {
-            if !out.iter().any(|w| w.id == id) {
-                out.push(ChatWait {
-                    kind: kind.into(),
-                    id: id.into(),
-                });
-            }
+        if let Some((kind, id)) = wait
+            && !out.iter().any(|w| w.id == id)
+        {
+            out.push(ChatWait {
+                kind: kind.into(),
+                id: id.into(),
+            });
         }
     }
     out

@@ -30,7 +30,7 @@ pub mod update;
 pub mod views;
 pub mod workflows;
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -190,6 +190,32 @@ fn print_claim(hub: &Hub) {
 }
 
 pub async fn run(config: Config) -> Result<()> {
+    let socket = inherited("SPRITE_LISTEN_FD", config.listen)?;
+    serve(config, socket).await
+}
+
+// Duplicate rather than taking ownership of an arbitrary descriptor from
+// the environment. Keep both descriptors out of any further execs.
+fn inherited(name: &str, addr: SocketAddr) -> Result<Option<TcpListener>> {
+    use std::os::fd::FromRawFd;
+    let Ok(value) = std::env::var(name) else { return Ok(None) };
+    let fd: i32 = value.parse().context("listener descriptor")?;
+    // SAFETY: fcntl checks the source fd and returns a fresh owned fd on success.
+    let socket = unsafe {
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        TcpListener::from_raw_fd(copy)
+    };
+    anyhow::ensure!(socket.local_addr()? == addr, "{name} does not match {addr}");
+    Ok(Some(socket))
+}
+
+pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Everything in the data folder is for this process alone.
     unsafe { libc::umask(0o077) };
@@ -231,8 +257,12 @@ pub async fn run(config: Config) -> Result<()> {
         (Some(addr), false) => {
             println!("sprited: assistants sign in at {} (served from http://{addr})", hub.public_url);
             let (app, handle) = (public_app(hub.clone()), handle.clone());
+            let server = match inherited("SPRITE_PUBLIC_LISTEN_FD", addr)? {
+                Some(socket) => axum_server::from_tcp(socket)?,
+                None => axum_server::bind(addr),
+            };
             tokio::spawn(async move {
-                if let Err(e) = axum_server::bind(addr).handle(handle).serve(app.into_make_service()).await {
+                if let Err(e) = server.handle(handle).serve(app.into_make_service()).await {
                     eprintln!("sprited: the public listener stopped: {e}");
                 }
             });
@@ -246,20 +276,30 @@ pub async fn run(config: Config) -> Result<()> {
         async move {
             // Tell sprite-init this version works: it is serving, and every
             // key kept across the swap still opens its data.
-            if handle.listening().await.is_some() && kept_ok {
-                if let Some(keeper) = &hub.keeper {
-                    keeper.ready();
-                }
+            if handle.listening().await.is_some()
+                && kept_ok
+                && let Some(keeper) = &hub.keeper
+            {
+                keeper.ready();
             }
         }
     });
-    axum_server::bind_rustls(config.listen, tls)
-        .handle(handle)
-        .serve(app(hub).into_make_service())
-        .await
-        .context("serve")?;
+    match socket {
+        Some(socket) => axum_server::from_tcp_rustls(socket, tls)?,
+        None => axum_server::bind_rustls(config.listen, tls),
+    }
+    .handle(handle)
+    .serve(app(hub).into_make_service())
+    .await
+    .context("serve")?;
     Ok(())
 }
+
+/// Said to the model wherever it writes something a person will read:
+/// what the box shows is in English, whatever language it came in.
+pub const IN_ENGLISH: &str = "Write everything you write in English, whatever language the mail, page or other thing you read is in: \
+    say in English what it says, also in titles, summaries and values you read out of it. \
+    Names of people, companies, products and places, and codes and numbers, stay exactly as written.";
 
 #[cfg(test)]
 mod tests {
@@ -273,9 +313,3 @@ mod tests {
         assert_eq!(super::iso(951_782_400), "2000-02-29T00:00:00Z");
     }
 }
-
-/// Said to the model wherever it writes something a person will read:
-/// what the box shows is in English, whatever language it came in.
-pub const IN_ENGLISH: &str = "Write everything you write in English, whatever language the mail, page or other thing you read is in: \
-    say in English what it says, also in titles, summaries and values you read out of it. \
-    Names of people, companies, products and places, and codes and numbers, stay exactly as written.";

@@ -39,6 +39,30 @@ const MAX_CALLS: u32 = 20;
 /// stops a connector at two minutes, or was restarted meanwhile.
 const CALL_SECS: u64 = 180;
 
+struct ToolCall<'a> {
+    tool: &'a str,
+    args: Option<&'a Fields>,
+    save: &'a str,
+    rest: &'a [Action],
+    then: Then,
+}
+
+struct ModelAsk<'a> {
+    question: &'a str,
+    given: &'a str,
+    shape: Value,
+    rest: &'a [Action],
+    then: Then,
+    item: Fields,
+}
+
+struct IncomingItem<'a> {
+    id: &'a str,
+    kind: &'a str,
+    title: &'a str,
+    fields: &'a Fields,
+}
+
 /// What the engine keeps for a run beside what the person sees of it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -396,18 +420,18 @@ impl<'a> Engine<'a> {
 
     /// Stop the run to ask a tool of a plugin. The answer comes back
     /// through [`Engine::called`], which carries on from `then`.
-    fn call(&mut self, run: &mut WfRun, data: &mut Data, tool: &str, args: Option<&Fields>, save: &str, rest: &[Action], then: Then) {
+    fn call(&mut self, run: &mut WfRun, data: &mut Data, call: ToolCall<'_>) {
         let filled = |v: &Value| match v {
             Value::String(s) => Value::String(fill(s, &run.vars, "")),
             other => other.clone(),
         };
-        let input: Fields = args.map(|a| a.iter().map(|(k, v)| (k.clone(), filled(v))).collect()).unwrap_or_default();
+        let input: Fields = call.args.map(|a| a.iter().map(|(k, v)| (k.clone(), filled(v))).collect()).unwrap_or_default();
         data.calling = Some(Calling {
-            tool: tool.to_string(),
+            tool: call.tool.to_string(),
             input: Value::Object(input).to_string(),
-            save: save.to_string(),
-            rest: rest.to_vec(),
-            then,
+            save: call.save.to_string(),
+            rest: call.rest.to_vec(),
+            then: call.then,
             started: 0,
             item: Fields::new(),
         });
@@ -473,26 +497,26 @@ impl<'a> Engine<'a> {
     /// Stop the run to ask the model. `given` is what it is shown, word
     /// for word; `shape` is the answer wanted. The answer comes back
     /// through [`Engine::thought`].
-    fn ask_model(&self, run: &mut WfRun, data: &mut Data, question: &str, given: &str, shape: Value, rest: &[Action], then: Then, item: Fields) {
+    fn ask_model(&self, run: &mut WfRun, data: &mut Data, ask: ModelAsk<'_>) {
         let system = format!(
             "You answer one question for an automation a person set up on their own home box. Answer only from what you are given; where it does not say, answer null. Now is {}.",
             iso(&self.moment())
         );
-        let step = match then {
+        let step = match ask.then {
             Then::Start { .. } => "start",
             Then::Think => "think",
             Then::Judge { .. } => "judge",
             _ => "",
         };
-        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "step": step, "run": run.id, "system": format!("{system} {}", crate::IN_ENGLISH), "prompt": format!("{question}\n\n{given}"), "schema": shape });
+        let input = json!({ "by": format!("workflow:{}", run.workflow_id), "step": step, "run": run.id, "system": format!("{system} {}", crate::IN_ENGLISH), "prompt": format!("{}\n\n{}", ask.question, ask.given), "schema": ask.shape });
         data.calling = Some(Calling {
             tool: MODEL.to_string(),
             input: input.to_string(),
             save: String::new(),
-            rest: rest.to_vec(),
-            then,
+            rest: ask.rest.to_vec(),
+            then: ask.then,
             started: 0,
-            item,
+            item: ask.item,
         });
         run.wake_at = 0;
     }
@@ -567,10 +591,10 @@ impl<'a> Engine<'a> {
     /// workflow asks for no more than its beginning.
     fn cut(item: &Fields, most: Option<u32>) -> Fields {
         let mut item = item.clone();
-        if let (Some(most), Some(Value::String(text))) = (most, item.get_mut("text")) {
-            if text.chars().count() > most as usize {
-                *text = text.chars().take(most as usize).collect::<String>() + "…";
-            }
+        if let (Some(most), Some(Value::String(text))) = (most, item.get_mut("text"))
+            && text.chars().count() > most as usize
+        {
+            *text = text.chars().take(most as usize).collect::<String>() + "…";
         }
         item
     }
@@ -670,7 +694,17 @@ impl<'a> Engine<'a> {
     fn act(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, actions: &[Action], then: Then) -> bool {
         for (i, a) in actions.iter().enumerate() {
             if let Some(tool) = &a.call {
-                self.call(run, data, tool, a.args.as_ref(), a.save.as_deref().unwrap_or(""), &actions[i + 1..], then);
+                self.call(
+                    run,
+                    data,
+                    ToolCall {
+                        tool,
+                        args: a.args.as_ref(),
+                        save: a.save.as_deref().unwrap_or(""),
+                        rest: &actions[i + 1..],
+                        then,
+                    },
+                );
                 return false;
             }
             if let Some(names) = &a.read {
@@ -686,7 +720,17 @@ impl<'a> Engine<'a> {
                             });
                         }
                         rest.extend_from_slice(&actions[i + 1..]);
-                        self.call(run, data, tool, c.args.as_ref(), name, &rest, then);
+                        self.call(
+                            run,
+                            data,
+                            ToolCall {
+                                tool,
+                                args: c.args.as_ref(),
+                                save: name,
+                                rest: &rest,
+                                then,
+                            },
+                        );
                         return false;
                     }
                     match self.read_items(run, name, c) {
@@ -1018,7 +1062,18 @@ impl<'a> Engine<'a> {
                 "additionalProperties": false,
             });
             let question = fill(&think.question, &run.vars, "?");
-            self.ask_model(run, data, &question, &given, shape, &[], Then::Think, Fields::new());
+            self.ask_model(
+                run,
+                data,
+                ModelAsk {
+                    question: &question,
+                    given: &given,
+                    shape,
+                    rest: &[],
+                    then: Then::Think,
+                    item: Fields::new(),
+                },
+            );
             step(run, &format!("Asked the model: {question}"));
             return None;
         }
@@ -1041,7 +1096,17 @@ impl<'a> Engine<'a> {
         self.arm(w, run, data, true);
         if let Some(poll) = &state.poll {
             // The first look is at once; its checks follow the answer.
-            self.call(run, data, &poll.tool, poll.args.as_ref(), &poll.save, &[], Then::Poll);
+            self.call(
+                run,
+                data,
+                ToolCall {
+                    tool: &poll.tool,
+                    args: poll.args.as_ref(),
+                    save: &poll.save,
+                    rest: &[],
+                    then: Then::Poll,
+                },
+            );
             return None;
         }
         if let Some(check) = state.checks.iter().find(|c| c.if_.holds(&self.seen(run), &run.vars, &self.moment())) {
@@ -1184,7 +1249,7 @@ impl<'a> Engine<'a> {
         let word = |k: &str| fields.get(k).map(show).unwrap_or_default();
         let at = iso(&self.moment());
         let row = json!({ "key": format!("{id} {at}"), "title": word("title"), "at": at, "what": word("kind"), "thing": id });
-        let _ = crate::mcp::put_rows(&self.store, &table, &[row]);
+        let _ = crate::mcp::put_rows(self.store, &table, &[row]);
     }
 
     /// Whether an item is one an event looks ahead for.
@@ -1192,7 +1257,8 @@ impl<'a> Engine<'a> {
         event.item.as_deref() == Some(kind) && event.where_.as_ref().is_none_or(|c| c.holds(fields, &Fields::new(), &self.moment()))
     }
 
-    fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, id: &str, kind: &str, title: &str, fields: &Fields) -> bool {
+    fn on_item(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, item: &IncomingItem<'_>) -> bool {
+        let IncomingItem { id, kind, title, fields } = *item;
         // What started a run is not news to it, unless it is something of
         // the person's own that has changed since.
         if (data.item_id == id && !crate::store::OWN_EVENTS.contains(&kind)) || data.calling.is_some() {
@@ -1219,7 +1285,18 @@ impl<'a> Engine<'a> {
                 title: title.to_string(),
             };
             let question = format!("Does this item fit: {}", fill(question, &run.vars, "?"));
-            self.ask_model(run, data, &question, &Self::shown(kind, fields), fits_shape(&[]), &t.do_, then, Fields::new());
+            self.ask_model(
+                run,
+                data,
+                ModelAsk {
+                    question: &question,
+                    given: &Self::shown(kind, fields),
+                    shape: fits_shape(&[]),
+                    rest: &t.do_,
+                    then,
+                    item: Fields::new(),
+                },
+            );
             return true;
         }
         run.vars.extend(keep);
@@ -1313,7 +1390,17 @@ impl<'a> Engine<'a> {
         }
         if let (Some(poll), true) = (&state.poll, data.poll_at > 0 && data.poll_at <= self.now) {
             data.poll_at = 0;
-            self.call(run, data, &poll.tool, poll.args.as_ref(), &poll.save, &[], Then::Poll);
+            self.call(
+                run,
+                data,
+                ToolCall {
+                    tool: &poll.tool,
+                    args: poll.args.as_ref(),
+                    save: &poll.save,
+                    rest: &[],
+                    then: Then::Poll,
+                },
+            );
             return true;
         }
         if happened {
@@ -1453,12 +1540,14 @@ impl<'a> Engine<'a> {
             self.ask_model(
                 &mut run,
                 &mut data,
-                question.trim_end(),
-                &Self::shown(&kind, &Self::cut(item, w.start.text_most)),
-                fits_shape(&reads),
-                &[],
-                then,
-                item.clone(),
+                ModelAsk {
+                    question: question.trim_end(),
+                    given: &Self::shown(&kind, &Self::cut(item, w.start.text_most)),
+                    shape: fits_shape(&reads),
+                    rest: &[],
+                    then,
+                    item: item.clone(),
+                },
             );
             step(&mut run, "Asked the model to read it.");
             self.save(&run, &data)?;
@@ -1513,7 +1602,17 @@ impl<'a> Engine<'a> {
                         continue;
                     };
                     let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
-                    if self.on_item(&w, &mut run, &mut data, &change.id, &kind, &title, &fields) {
+                    if self.on_item(
+                        &w,
+                        &mut run,
+                        &mut data,
+                        &IncomingItem {
+                            id: &change.id,
+                            kind: &kind,
+                            title: &title,
+                            fields: &fields,
+                        },
+                    ) {
                         self.save(&run, &data)?;
                     }
                 }
@@ -1564,7 +1663,17 @@ impl<'a> Engine<'a> {
                         continue;
                     };
                     let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
-                    if self.on_item(&w, &mut run, &mut data, &change.id, &kind, &title, &fields) {
+                    if self.on_item(
+                        &w,
+                        &mut run,
+                        &mut data,
+                        &IncomingItem {
+                            id: &change.id,
+                            kind: &kind,
+                            title: &title,
+                            fields: &fields,
+                        },
+                    ) {
                         self.save(&run, &data)?;
                     }
                 }

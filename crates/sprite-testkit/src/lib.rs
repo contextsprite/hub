@@ -2,7 +2,9 @@
 //! phone that speaks `/v1/` with a pinned certificate and signed requests,
 //! and an MCP client for an agent.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -31,23 +33,30 @@ impl BoxProc {
 
     /// Start with extra environment variables, such as a public address.
     pub async fn start_with(sprited: &str, dir: &Path, env: &[(&str, String)]) -> Self {
-        Self::start_on(sprited, dir, free_addr(), env).await
+        Self::start_on(sprited, dir, &test_listener(), None, env).await
     }
 
     /// Start the way the container does: `sprite-init` first, which runs
     /// `sprited`, keeps its keys and installs releases. Both binaries sit
     /// side by side in the build folder.
-    pub async fn start_init(sprited: &str, dir: &Path, addr: SocketAddr, env: &[(&str, String)]) -> Self {
+    pub async fn start_init(sprited: &str, dir: &Path, socket: &TcpListener, env: &[(&str, String)]) -> Self {
         let init = sibling(sprited, "sprite-init");
         let mut env = env.to_vec();
         env.push(("SPRITE_SPRITED", sprited.to_string()));
-        Self::start_on(init.to_str().unwrap(), dir, addr, &env).await
+        Self::start_on(init.to_str().unwrap(), dir, socket, None, &env).await
     }
 
     /// Start on a chosen address, so a restart comes back where it was.
-    pub async fn start_on(program: &str, dir: &Path, addr: SocketAddr, env: &[(&str, String)]) -> Self {
+    pub async fn start_on(program: &str, dir: &Path, socket: &TcpListener, public: Option<&TcpListener>, env: &[(&str, String)]) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let child = Command::new(program)
+        let addr = socket.local_addr().unwrap();
+        let mut command = Command::new(program);
+        inherit(&mut command, "SPRITE_LISTEN_FD", socket);
+        if let Some(http) = public {
+            command.env("SPRITE_PUBLIC_LISTEN", http.local_addr().unwrap().to_string());
+            inherit(&mut command, "SPRITE_PUBLIC_LISTEN_FD", http);
+        }
+        let child = command
             .env("SPRITE_DATA", dir)
             .env("SPRITE_LISTEN", addr.to_string())
             .env("SPRITE_ADDR", addr.to_string())
@@ -93,10 +102,32 @@ impl Drop for BoxProc {
     }
 }
 
-/// An address on this machine that nothing listens on right now.
-pub fn free_addr() -> SocketAddr {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    format!("127.0.0.1:{port}").parse().unwrap()
+/// Keep this socket across restarts so no other test can take its port.
+pub fn test_listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+/// Reserve a loopback port without listening, for connection-refused tests.
+pub fn non_listening_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
+/// Clear close-on-exec only in this child. Concurrent spawns must never
+/// inherit another test's socket. sprite-init passes it on to each daemon.
+fn inherit(command: &mut Command, name: &str, socket: &TcpListener) {
+    let fd = socket.as_raw_fd();
+    command.env(name, fd.to_string());
+    // SAFETY: fcntl is async-signal-safe and the socket outlives spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Another binary of this workspace, next to `sprited` in the build folder.
@@ -109,8 +140,16 @@ pub fn sibling(sprited: &str, name: &str) -> PathBuf {
 pub async fn wait_until_up(addr: SocketAddr) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
-    for _ in 0..200 {
-        if probe.get(format!("https://{addr}/v1/info")).send().await.is_ok() {
+    // A bound socket can queue the probe even if the child fails before accept.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if probe
+            .get(format!("https://{addr}/v1/info"))
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+            .is_ok()
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

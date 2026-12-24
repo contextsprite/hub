@@ -84,10 +84,10 @@ impl Hub {
         if self.plugin_index.is_empty() {
             bail!("this box has no index of plugins set");
         }
-        if let Some((at, entries)) = self.plugin_index_seen.lock().unwrap().as_ref() {
-            if at.elapsed() < Duration::from_secs(60) {
-                return Ok(entries.clone());
-            }
+        if let Some((at, entries)) = self.plugin_index_seen.lock().unwrap().as_ref()
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(entries.clone());
         }
         let body = self
             .plugin_fetch(&self.plugin_index, 1 << 20)
@@ -144,7 +144,7 @@ impl Hub {
                 }
             }
         }
-        plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        plugins.sort_by_key(|a| a.name.to_lowercase());
         PluginList { plugins, problem }
     }
 
@@ -189,13 +189,11 @@ impl Hub {
         self.plugin_try(id, &wasm).await?;
         {
             let _one = self.connectors.publishing();
-            let dir = &self.connectors.dir;
-            std::fs::create_dir_all(dir)?;
-            for (name, bytes) in [(format!("{id}.wasm"), &wasm), (format!("{id}.json"), &manifest)] {
-                let part = dir.join(format!(".{name}.part"));
-                std::fs::write(&part, bytes)?;
-                std::fs::rename(&part, dir.join(name))?;
-            }
+            // The two together or neither: when this fails, what was
+            // installed is still what runs.
+            self.connectors
+                .index_publish(id, &manifest, &wasm)
+                .with_context(|| format!("{id} could not be installed"))?;
         }
         self.plugin_kept(id);
         println!("sprited: installed plugin {id} {}", info.version);
@@ -308,18 +306,10 @@ impl Hub {
         sweep(&gone).map(|_| true)
     }
 
-    /// The index's: the manifest first, so what is left of it is not
-    /// listed or run, and removing again deletes the rest.
+    /// The index's: one whole plugin is deleted, after an update of it
+    /// that was cut short is settled.
     fn plugin_delete(&self, id: &str) -> Result<bool> {
-        let mut removed = false;
-        for name in [format!("{id}.json"), format!("{id}.wasm")] {
-            match std::fs::remove_file(self.connectors.dir.join(&name)) {
-                Ok(()) => removed = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting {name}")),
-            }
-        }
-        Ok(removed)
+        self.connectors.index_remove(id)
     }
 
     /// Its files changed or went: drop the compiled copy and stop what
