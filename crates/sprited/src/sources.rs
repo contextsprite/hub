@@ -1755,4 +1755,57 @@ mod tests {
             assert!(again.pair("clock").is_err() && again.list().is_empty());
         }
     }
+
+    /// Reusing plugins from the local cache copies via staging + rename
+    /// rather than hardlinking, so later writes or updates in one worktree
+    /// never mutate files in the cache or in another tree.
+    #[cfg(unix)]
+    #[test]
+    fn fetch_plugins_stages_independent_copies_without_hardlinking() {
+        use std::os::unix::fs::MetadataExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let seed = root.join("target/connectors");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let out = dir.path().join("out");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for entry in std::fs::read_dir(&seed).expect("fetch the plugins first: scripts/fetch-plugins.sh") {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, cache.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        // Pre-seed a stale hardlink in `out` shared with `other` to verify
+        // fetch-plugins.sh replaces it via rename rather than writing through.
+        let other_wasm = other.join("weather.wasm");
+        std::fs::write(&other_wasm, b"old version in another tree").unwrap();
+        std::fs::hard_link(&other_wasm, out.join("weather.wasm")).unwrap();
+
+        let status = std::process::Command::new("bash")
+            .arg(root.join("scripts/fetch-plugins.sh"))
+            .arg(&out)
+            .env("SPRITE_PLUGIN_CACHE", &cache)
+            .status()
+            .unwrap();
+        assert!(status.success(), "scripts/fetch-plugins.sh failed");
+
+        // The other tree's file must remain untouched.
+        assert_eq!(std::fs::read(&other_wasm).unwrap(), b"old version in another tree");
+
+        // Every reused file in `out` must be an independent inode, not hardlinked to `cache`.
+        let out_wasm = out.join("weather.wasm");
+        let cache_wasm = cache.join("weather.wasm");
+        let out_meta = std::fs::symlink_metadata(&out_wasm).unwrap();
+        let cache_meta = std::fs::symlink_metadata(&cache_wasm).unwrap();
+        assert_eq!(out_meta.nlink(), 1);
+        assert_ne!(out_meta.ino(), cache_meta.ino());
+
+        // Overwriting the output file must not affect the cache copy.
+        let orig = std::fs::read(&cache_wasm).unwrap();
+        std::fs::write(&out_wasm, b"mutated").unwrap();
+        assert_eq!(std::fs::read(&cache_wasm).unwrap(), orig);
+    }
 }

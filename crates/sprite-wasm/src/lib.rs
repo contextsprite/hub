@@ -144,6 +144,117 @@ impl HasData for SpriteHost {
     type Data<'a> = &'a mut Ctx;
 }
 
+const CACHE_MAGIC: &[u8; 4] = b"SCW1";
+const CACHE_HEADER_LEN: usize = CACHE_MAGIC.len() + 32;
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() is a standard POSIX call with no preconditions.
+    unsafe { geteuid() }
+}
+
+fn ensure_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            anyhow::bail!("wasm cache path {} is not a real directory", dir.display());
+        }
+        if meta.uid() != current_euid() {
+            anyhow::bail!("wasm cache directory {} is not owned by the current user", dir.display());
+        }
+        if (meta.mode() & 0o077) != 0 {
+            anyhow::bail!(
+                "wasm cache directory {} must be owner-only (0700), found {:o}",
+                dir.display(),
+                meta.mode() & 0o777
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            anyhow::bail!("wasm cache path {} is not a real directory", dir.display());
+        }
+    }
+    Ok(())
+}
+
+fn cache_entry_digest(key: &str, payload: &[u8]) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(CACHE_MAGIC);
+    hasher.update(key.as_bytes());
+    hasher.update([0]);
+    hasher.update(payload);
+    hasher.finalize().into()
+}
+
+fn read_verified_cache(path: &std::path::Path, key: &str) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_euid() || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < CACHE_HEADER_LEN || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
+        return None;
+    }
+    let stored = &bytes[CACHE_MAGIC.len()..CACHE_HEADER_LEN];
+    let payload = &bytes[CACHE_HEADER_LEN..];
+    if stored != cache_entry_digest(key, payload) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_cache_entry(dir: &std::path::Path, path: &std::path::Path, key: &str, payload: &[u8]) {
+    use std::io::Write;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+    let digest = cache_entry_digest(key, payload);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&tmp).and_then(|mut file| {
+        file.write_all(CACHE_MAGIC)?;
+        file.write_all(&digest)?;
+        file.write_all(payload)?;
+        file.flush()
+    });
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 impl Runtime {
     pub fn new() -> anyhow::Result<Self> {
         Self::with_cache(None)
@@ -151,10 +262,14 @@ impl Runtime {
 
     /// Create a runtime that optionally caches compiled components on disk.
     ///
-    /// `cache_dir`, when set, must be a directory owned by the host or test
-    /// runner that neither plugins nor API callers can write to: cached files
-    /// are loaded with [`Component::deserialize_file`].
+    /// `cache_dir`, when set, must be a private owner-only directory (`0700`
+    /// on Unix) owned by the host or test runner that neither plugins nor API
+    /// callers can write to: cached bytes are verified against a key-bound
+    /// digest and loaded with [`Component::deserialize`].
     pub fn with_cache(cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
+        if let Some(dir) = &cache_dir {
+            ensure_private_dir(dir)?;
+        }
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         // Connectors mostly wait. Keep what each one reserves small.
@@ -188,33 +303,23 @@ impl Runtime {
     /// Compile a component. This is the slow part; do it once.
     pub fn load(&self, wasm: &[u8]) -> anyhow::Result<Loaded> {
         if let Some(dir) = &self.cache_dir {
-            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            ensure_private_dir(dir)?;
             let wasm_hash = hex::encode(sha2::Sha256::digest(wasm));
             let key = format!("{}-{wasm_hash}", self.engine_key);
             let path = dir.join(format!("{key}.cwasm"));
-            if path.is_file() {
-                // SAFETY: `cache_dir` is a trusted directory owned by the host
-                // or test runner (never writable by plugins or through the API).
-                // The filename binds both wasmtime's engine compatibility hash
-                // and the SHA-256 of the source wasm bytes, and wasmtime checks
-                // its own artifact header on load.
-                if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &path) } {
+            if let Some(bytes) = read_verified_cache(&path, &key) {
+                // SAFETY: `dir` is verified owner-only (`0700` on Unix) and owned
+                // by the current user, `bytes` was read once into memory and its
+                // payload matched the SHA-256 digest bound to `key` (engine
+                // compatibility hash + source wasm SHA-256), and we deserialize
+                // those exact in-memory bytes.
+                if let Ok(component) = unsafe { Component::deserialize(&self.engine, &bytes[CACHE_HEADER_LEN..]) } {
                     return Ok(Loaded { component });
                 }
             }
             let component = Component::new(&self.engine, wasm).map_err(trap)?;
-            if let Ok(bytes) = component.serialize()
-                && std::fs::create_dir_all(dir).is_ok()
-            {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    if std::fs::rename(&tmp, &path).is_err() {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            if let Ok(payload) = component.serialize() {
+                write_cache_entry(dir, &path, &key, &payload);
             }
             return Ok(Loaded { component });
         }
@@ -819,6 +924,8 @@ impl Backend for MemoryBackend {
 
 #[cfg(test)]
 mod home_tests {
+    use sha2::Digest;
+
     use super::{is_home, is_vpn, names_vpn};
 
     #[test]
@@ -849,8 +956,13 @@ mod home_tests {
         let dir = std::env::temp_dir().join(format!("sprite-wasm-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let rt = super::Runtime::with_cache(Some(dir.clone())).unwrap();
-        // First load compiles and writes one .cwasm entry.
+        // First load compiles and writes one owner-only .cwasm entry.
         rt.load(EMPTY_COMPONENT).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        }
         let entries: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -858,12 +970,68 @@ mod home_tests {
             .collect();
         assert_eq!(entries.len(), 1);
         let cached = entries[0].path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::symlink_metadata(&cached).unwrap().mode() & 0o777, 0o600);
+        }
+        let valid_bytes = std::fs::read(&cached).unwrap();
         // Second load hits the cache.
         rt.load(EMPTY_COMPONENT).unwrap();
-        // A corrupt cache entry falls back to compiling and overwrites it.
-        std::fs::write(&cached, b"not a cwasm").unwrap();
+        // A damaged payload (single flipped bit) fails digest verification and is rebuilt.
+        let mut damaged = valid_bytes.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        std::fs::write(&cached, &damaged).unwrap();
         rt.load(EMPTY_COMPONENT).unwrap();
-        assert!(std::fs::metadata(&cached).unwrap().len() > 11);
+        assert_eq!(std::fs::read(&cached).unwrap(), valid_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiled_component_cache_rejects_swapped_entry() {
+        const COMP_A: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        // Second distinct valid component (empty component + 1-byte custom section "a").
+        const COMP_B: &[u8] = b"\0asm\x0d\x00\x01\x00\x00\x02\x01a";
+        let dir = std::env::temp_dir().join(format!("sprite-wasm-cache-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = super::Runtime::with_cache(Some(dir.clone())).unwrap();
+        rt.load(COMP_A).unwrap();
+        rt.load(COMP_B).unwrap();
+
+        let key_a = format!("{}-{}", rt.engine_key, hex::encode(sha2::Sha256::digest(COMP_A)));
+        let key_b = format!("{}-{}", rt.engine_key, hex::encode(sha2::Sha256::digest(COMP_B)));
+        let path_a = dir.join(format!("{key_a}.cwasm"));
+        let path_b = dir.join(format!("{key_b}.cwasm"));
+        let bytes_a = std::fs::read(&path_a).unwrap();
+        let bytes_b = std::fs::read(&path_b).unwrap();
+        assert_ne!(bytes_a, bytes_b);
+
+        // Swap A's valid cached entry into B's filename: digest is bound to A's key, so B must rebuild.
+        std::fs::write(&path_b, &bytes_a).unwrap();
+        rt.load(COMP_B).unwrap();
+        assert_eq!(std::fs::read(&path_b).unwrap(), bytes_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiled_component_cache_refuses_non_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sprite-wasm-cache-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Refused at runtime creation when directory is group/other accessible.
+        assert!(super::Runtime::with_cache(Some(dir.clone())).is_err());
+
+        // Also refused on load if permissions are widened after creation.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rt = super::Runtime::with_cache(Some(dir.clone())).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(rt.load(b"\0asm\x0d\x00\x01\x00").is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

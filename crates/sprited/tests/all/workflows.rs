@@ -288,7 +288,18 @@ async fn a_run_remembers_waits_and_takes_answers() {
     let off: WorkflowInfo = phone.post(&one, json!({ "enabled": false })).await;
     assert_eq!((off.enabled, off.active, off.recent[0].outcome.as_str()), (false, 0, "stopped"));
     feed("fix-13", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for a later item to be processed by the same sequential pass,
+    // proving fix-13 was already seen and ignored by the disabled workflow.
+    feed("fix-14", now(), "Arrived at Office", json!({ "arrived": "Office" })).await;
+    let checkpoint: WorkflowInfo = until(
+        "checkpoint run after disabled fix",
+        async || phone.get::<WorkflowInfo>(&two).await,
+        |w| w.active == 1,
+    )
+    .await;
+    let _: WfRun = phone
+        .post(&format!("/v1/runs/{}/reply", checkpoint.recent[0].id), json!({ "word": "no" }))
+        .await;
     assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 4);
 
     // ---- removed ----

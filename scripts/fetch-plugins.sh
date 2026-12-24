@@ -13,15 +13,16 @@ cd "$(dirname "$0")/.."
 out="${1:-target/connectors}"
 cache="${SPRITE_PLUGIN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/sprite/connectors}"
 mkdir -p "$out"
+out_abs="$(cd "$out" && pwd)"
 
 # Candidate local directories to reuse already-fetched plugins from.
 sources=()
-if [ -d "$cache" ] && [ "$cache" != "$out" ]; then
+if [ -d "$cache" ] && [ "$(cd "$cache" && pwd)" != "$out_abs" ]; then
   sources+=("$cache")
 fi
 if common_git="$(git rev-parse --git-common-dir 2>/dev/null)"; then
   seed="$(cd "$common_git/.." 2>/dev/null && pwd)/target/connectors"
-  if [ -d "$seed" ] && [ "$seed" != "$(cd "$out" && pwd)" ]; then
+  if [ -d "$seed" ] && [ "$seed" != "$out_abs" ]; then
     sources+=("$seed")
   fi
 fi
@@ -32,9 +33,29 @@ verify_pair() {
     echo "$json  $dir/$id.json" | sha256sum -c --status 2>/dev/null
 }
 
-link_or_copy() {
+# Copy without hardlinking so later writes/updates in one worktree never
+# mutate files in another worktree or in the shared cache.
+copy_file() {
   local src="$1" dst="$2"
-  ln -f "$src" "$dst" 2>/dev/null || cp -f --reflink=auto "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst"
+  cp -f --reflink=auto "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst"
+}
+
+# Copy into a staging directory in the destination folder, verify checksums on
+# the staged copies, then atomically rename into place.
+stage_pair() {
+  local dir="$1" id="$2" src_wasm="$3" src_json="$4" wasm="$5" json="$6"
+  local tmp
+  tmp="$(mktemp -d "$dir/.stage.XXXXXX")"
+  if copy_file "$src_wasm" "$tmp/$id.wasm" &&
+     copy_file "$src_json" "$tmp/$id.json" &&
+     verify_pair "$tmp" "$id" "$wasm" "$json"; then
+    mv -f "$tmp/$id.wasm" "$dir/$id.wasm"
+    mv -f "$tmp/$id.json" "$dir/$id.json"
+    rm -rf "$tmp"
+    return 0
+  fi
+  rm -rf "$tmp"
+  return 1
 }
 
 jq -r '.[] | [.id, .repo, .tag, .wasm_sha256, .json_sha256] | @tsv' plugins.json |
@@ -45,9 +66,7 @@ while IFS=$'\t' read -r id repo tag wasm json; do
   reused=0
   for src in "${sources[@]}"; do
     if verify_pair "$src" "$id" "$wasm" "$json"; then
-      link_or_copy "$src/$id.wasm" "$out/$id.wasm"
-      link_or_copy "$src/$id.json" "$out/$id.json"
-      if verify_pair "$out" "$id" "$wasm" "$json"; then
+      if stage_pair "$out" "$id" "$src/$id.wasm" "$src/$id.json" "$wasm" "$json"; then
         reused=1
         break
       fi
@@ -56,14 +75,23 @@ while IFS=$'\t' read -r id repo tag wasm json; do
   if [ "$reused" -eq 1 ]; then
     continue
   fi
+  tmp="$(mktemp -d "$out/.stage.XXXXXX")"
   for file in "$id.wasm" "$id.json"; do
-    curl -fsSL --retry 3 -o "$out/$file" "https://github.com/$repo/releases/download/$tag/$file"
+    if ! curl -fsSL --retry 3 -o "$tmp/$file" "https://github.com/$repo/releases/download/$tag/$file"; then
+      rm -rf "$tmp"
+      exit 1
+    fi
   done
-  echo "$wasm  $out/$id.wasm" | sha256sum -c --quiet
-  echo "$json  $out/$id.json" | sha256sum -c --quiet
+  if ! echo "$wasm  $tmp/$id.wasm" | sha256sum -c --quiet ||
+     ! echo "$json  $tmp/$id.json" | sha256sum -c --quiet; then
+    rm -rf "$tmp"
+    exit 1
+  fi
+  mv -f "$tmp/$id.wasm" "$out/$id.wasm"
+  mv -f "$tmp/$id.json" "$out/$id.json"
+  rm -rf "$tmp"
   if mkdir -p "$cache" 2>/dev/null; then
-    link_or_copy "$out/$id.wasm" "$cache/$id.wasm" 2>/dev/null || true
-    link_or_copy "$out/$id.json" "$cache/$id.json" 2>/dev/null || true
+    stage_pair "$cache" "$id" "$out/$id.wasm" "$out/$id.json" "$wasm" "$json" 2>/dev/null || true
   fi
   echo "fetched $id $tag"
 done
