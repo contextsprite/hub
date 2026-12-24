@@ -3,8 +3,8 @@
 Status: agreed on 2026-12-24, with every recommendation below taken as written. The
 box's side (cards 1 to 3 and 6) is built: join code, enrolment by code and by the
 person key, keys handed over once, list, rename and remove, and "Ask me on another
-device first" (question 2; see "Joining through the person key"). The console join
-code (question 8) is not built yet.
+device first" (question 2; see "Joining through the person key"). The box's console
+(question 8, card 11) is built too: see "The box's console".
 
 Changed after review of the built code (2026-12-24):
 - Wrong join-code proofs are not counted. A proof does not say which code it
@@ -272,6 +272,64 @@ stolen". The second also switches iCloud enrolment off and tells the person
 to remove the device from their Apple account; they turn it back on, with a
 new person key, once that is done.
 
+### The box's console
+
+Built 2026-12-24, on the owner's decision of that day: question 8's join
+code, and with it a way to take a lost device off when no device is left
+to do it from.
+
+Three commands, run on the box's own machine as the box's account while
+the box runs (`crates/sprited/src/console.rs`):
+
+- `sprited devices [PERSON]` lists a person's devices: id, name, how and
+  when each came in, when it was last used, whether it holds a lease, and
+  whether it still waits to be allowed.
+- `sprited remove-device ID` takes one off as lost. The effect is that of
+  `DELETE /v1/devices/{id}?lost=1`: its requests, lease, push target and
+  join codes stop, and joining through iCloud is switched off. A waiting
+  device can be removed the same way.
+- `sprited join-code [PERSON]` prints a join code and its `sprite://join`
+  link. The rules are those of any join code: one device, ten minutes, and
+  it replaces the person's live code. The person's remaining devices get
+  the usual "was added with a join code" notice.
+
+PERSON is a person's id, or their name while their data is open (the name
+is in their data). It may be left out when the box has one person.
+
+How it is reached. The running box listens on a Unix socket,
+`console.sock` in the data folder, mode 0600. The commands are the same
+`sprited` binary, which sends one line to that socket and prints the
+answer. The box does not listen when the data folder belongs to another
+account or can be written to by group or others, and it answers only a
+caller that runs as its own account or as root (asked of the kernel, not
+of the caller). Nothing of it is on the HTTPS API or the public listener.
+
+What works when:
+
+- The list and removal read and write `box.db` only, so they work while
+  the data is locked. Names are in the person's data: locked, the list
+  shows ids without names and says so.
+- A join code is made only while that person's data is open, because the
+  keys a new device needs are then in memory and nowhere else on the box.
+  Locked, the command says so and prints nothing. Locking ends a code the
+  console made, and so does a restart, as for every join code.
+- Only a console code lets a device in for a person with no device left.
+  A code made by a device still needs that device to be in, as before.
+- Removing a person's last device is allowed, and the answer says what it
+  means: the data can then only be opened by a device that joins with a
+  console code while the box stays open. If the data is locked at that
+  moment, the answer says nothing on the box can open it any more.
+
+What it adds for an attacker: nothing. Whoever can run these already has
+the box's account on its machine, so the data folder (they could mark a
+device revoked in `box.db` by hand) and, while data is open, the process
+that holds its keys.
+
+Not done here: the console does not open locked data, add a person, or
+change the data key. A person who lost every device while the data was
+locked, or whose box restarted without a lease to answer, has still lost
+that data (question 7 and "What is lost or risked").
+
 ## Unlock with several devices
 
 - **Each device has its own lease**, its own rotating key and its own
@@ -404,7 +462,7 @@ this matters from the invitation card on.
 against other users, not against software running as the person. Hence the
 lease is opt in there.
 
-**Losing everything.** See question 8.
+**Losing everything.** See question 8 and "The box's console".
 
 ## Cards, in order
 
@@ -440,7 +498,8 @@ Hub is this repo; apps is `sprite-apps`. Each is one worker.
    switch, answer the lease on start. Depends on the desktop shell card.
 10. **hub and apps: drafts and dashboard pins on the box.** One draft per
     thread, pins per person, both through `/v1/changes`.
-11. **hub: join code from the box's console.** Question 8, if agreed.
+11. **hub: the box's console.** Question 8: list, remove as lost, join
+    code, over a socket in the data folder. Built; see "The box's console".
 12. **apps Android: join by code.** When the Compose shell exists.
 
 Not here: inviting a second person (question 10), changing the data key on

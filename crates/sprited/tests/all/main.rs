@@ -12,6 +12,7 @@ mod cards;
 mod chat;
 mod chores;
 mod cloud_assistant;
+mod console;
 mod container;
 mod devices;
 mod files;

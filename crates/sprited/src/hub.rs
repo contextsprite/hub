@@ -378,6 +378,16 @@ impl Hub {
         }
     }
 
+    /// Everyone on the box, oldest first.
+    pub fn people(&self) -> Vec<String> {
+        let db = self.db();
+        let Ok(mut stmt) = db.prepare("SELECT id FROM people ORDER BY created_at, rowid") else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| r.get(0));
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Everyone whose data is open now.
     pub(crate) fn open_people(&self) -> Vec<(String, Arc<Store>)> {
         self.open.lock().unwrap().iter().map(|(p, s)| (p.clone(), s.clone())).collect()
@@ -449,6 +459,11 @@ impl Hub {
     /// and delete their leases, so no phone brings it back unasked.
     pub fn lock(&self, person_id: &str) {
         self.sources_stop(person_id);
+        self.lock_keys(person_id);
+        self.console_codes_drop(person_id);
+    }
+
+    fn lock_keys(&self, person_id: &str) {
         let mut open = self.open.lock().unwrap();
         open.remove(person_id);
         self.keys.lock().unwrap().remove(person_id);

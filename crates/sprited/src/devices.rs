@@ -42,6 +42,7 @@ pub const MAX_DEVICES: i64 = 12;
 
 struct Code {
     plain: String,
+    /// The device that made it; empty for one made at the box's console.
     by_device: String,
     expires_at: u64,
 }
@@ -112,25 +113,57 @@ impl Hub {
     /// A code for one more device of this device's person. It replaces the
     /// one made before. None for a device that was taken off meanwhile.
     pub fn join_code(&self, device: &Device) -> Option<JoinCode> {
+        self.code_make(&device.person_id, &device.device_id)
+    }
+
+    /// A code made at the box's console (see `console`), for a person who
+    /// may have no device left. Only while their data is open: the keys the
+    /// new device needs are then in memory, and nowhere else on the box.
+    /// The same rules as any join code. None while the data is locked.
+    pub fn console_join_code(&self, person_id: &str) -> Option<JoinCode> {
+        self.code_make(person_id, "")
+    }
+
+    fn has_keys(&self, person_id: &str) -> bool {
+        self.keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(person_id)
+    }
+
+    /// Locking a person's data ends a code made at the console for them.
+    pub(crate) fn console_codes_drop(&self, person_id: &str) {
+        let mut joins = self.joins();
+        if joins.codes.get(person_id).is_some_and(|c| c.by_device.is_empty()) {
+            joins.codes.remove(person_id);
+        }
+    }
+
+    /// `by_device` is the device that asks, or empty for the console.
+    fn code_make(&self, person_id: &str, by_device: &str) -> Option<JoinCode> {
         let (plain, shown) = new_join_code();
         let expires_at = now() + JOIN_CODE_SECS;
         {
             // Removal marks the device in the database first and clears its
             // codes under this lock after: looked at under the lock, a
             // removed device either is refused here or has its code cleared.
+            // Locking forgets the key first and clears a console code under
+            // this lock after, in the same way.
             let mut joins = self.joins();
-            let live: i64 = self
-                .db()
-                .query_row("SELECT count(*) FROM devices WHERE id = ?1 AND revoked = 0", [&device.device_id], |r| r.get(0))
-                .unwrap_or(0);
-            if live == 0 {
+            let may = if by_device.is_empty() {
+                self.has_keys(person_id)
+            } else {
+                let live: i64 = self
+                    .db()
+                    .query_row("SELECT count(*) FROM devices WHERE id = ?1 AND revoked = 0", [by_device], |r| r.get(0))
+                    .unwrap_or(0);
+                live != 0
+            };
+            if !may {
                 return None;
             }
             joins.codes.insert(
-                device.person_id.clone(),
+                person_id.to_string(),
                 Code {
                     plain,
-                    by_device: device.device_id.clone(),
+                    by_device: by_device.to_string(),
                     expires_at,
                 },
             );
@@ -147,9 +180,9 @@ impl Hub {
         })
     }
 
-    /// Whom a join code's proof lets in, and the box's proof in answer. The
-    /// code is used up.
-    fn enrol_by_code(&self, req: &EnrolRequest) -> std::result::Result<(String, String), EnrolError> {
+    /// Whom a join code's proof lets in, the box's proof in answer, and
+    /// whether the code was made at the console. The code is used up.
+    fn enrol_by_code(&self, req: &EnrolRequest) -> std::result::Result<(String, String, bool), EnrolError> {
         let mut joins = self.joins();
         let at = now();
         joins.codes.retain(|_, c| c.expires_at > at);
@@ -162,7 +195,12 @@ impl Hub {
             return Err(EnrolError::Refused);
         };
         let code = joins.codes.remove(&person_id).expect("found above");
-        Ok((person_id, join_proof(&code.plain, "box", &self.fingerprint, &req.device_key)))
+        let console = code.by_device.is_empty();
+        // A console code is for a device that gets the keys in its answer.
+        if console && !self.has_keys(&person_id) {
+            return Err(EnrolError::Refused);
+        }
+        Ok((person_id, join_proof(&code.plain, "box", &self.fingerprint, &req.device_key), console))
     }
 
     /// Whom the person key's signature lets in. Bad signatures are refused
@@ -186,12 +224,12 @@ impl Hub {
         if name.is_empty() {
             return Err(EnrolError::Bad("device_name is empty".into()));
         }
-        let (person_id, proof, how) = match (req.proof.is_empty(), req.signature.is_empty()) {
+        let (person_id, proof, how, console) = match (req.proof.is_empty(), req.signature.is_empty()) {
             (false, true) => {
-                let (person, proof) = self.enrol_by_code(req)?;
-                (person, proof, "code")
+                let (person, proof, console) = self.enrol_by_code(req)?;
+                (person, proof, "code", console)
             }
-            (true, false) => (self.enrol_by_person_key(req)?, String::new(), "icloud"),
+            (true, false) => (self.enrol_by_person_key(req)?, String::new(), "icloud", false),
             _ => return Err(EnrolError::Bad("send either the proof of a join code or the person key's signature".into())),
         };
         let other = EnrolError::Other;
@@ -220,7 +258,9 @@ impl Hub {
                     let live: i64 = db
                         .query_row("SELECT count(*) FROM devices WHERE person_id = ?1 AND revoked = 0", [&person_id], |r| r.get(0))
                         .map_err(|e| other(e.into()))?;
-                    if live == 0 {
+                    // Only a code from the box's console lets a device in
+                    // where no other is left.
+                    if live == 0 && !console {
                         return Err(EnrolError::Refused);
                     }
                     if live >= MAX_DEVICES {
@@ -530,11 +570,34 @@ impl Hub {
     /// switches joining through the synced keychain off, since a lost device
     /// may still carry the person key.
     pub fn device_remove(&self, by: &Device, device_id: &str, lost: bool) -> Result<()> {
+        self.device_remove_of(&by.person_id, device_id, lost)
+    }
+
+    /// The same from the box's console, where a device is taken off as
+    /// lost. Gives the person it was of and how many devices they have left
+    /// that are in (waiting ones do not count: they hold no keys).
+    pub fn console_remove(&self, device_id: &str) -> Result<(String, i64)> {
+        self.waiting_sweep();
+        let person_id: String = self
+            .db()
+            .query_row("SELECT person_id FROM devices WHERE id = ?1 AND revoked = 0", [device_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("no such device"))?;
+        self.device_remove_of(&person_id, device_id, true)?;
+        let left: i64 = self.db().query_row(
+            "SELECT count(*) FROM devices WHERE person_id = ?1 AND revoked = 0 AND waiting = 0",
+            [&person_id],
+            |r| r.get(0),
+        )?;
+        Ok((person_id, left))
+    }
+
+    fn device_remove_of(&self, person_id: &str, device_id: &str, lost: bool) -> Result<()> {
         {
             let db = self.db();
             let changed = db.execute(
                 "UPDATE devices SET revoked = 1, waiting = 0 WHERE id = ?1 AND person_id = ?2 AND revoked = 0",
-                params![device_id, by.person_id],
+                params![device_id, person_id],
             )?;
             if changed == 0 {
                 bail!("no such device");
@@ -542,14 +605,14 @@ impl Hub {
             db.execute("DELETE FROM leases WHERE device_id = ?1", [device_id])?;
             db.execute("DELETE FROM push_targets WHERE device_id = ?1", [device_id])?;
             if lost {
-                db.execute("UPDATE people SET person_key = '' WHERE id = ?1", [&by.person_id])?;
+                db.execute("UPDATE people SET person_key = '' WHERE id = ?1", [person_id])?;
             }
         }
         {
             let mut joins = self.joins();
             joins.codes.retain(|_, c| c.by_device != device_id);
         }
-        self.ask_close(&by.person_id, device_id);
+        self.ask_close(person_id, device_id);
         self.used.lock().unwrap_or_else(|e| e.into_inner()).remove(device_id);
         self.bump();
         Ok(())

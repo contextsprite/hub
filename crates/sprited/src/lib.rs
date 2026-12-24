@@ -6,6 +6,7 @@ pub mod browse;
 pub mod browser;
 pub mod calendar;
 pub mod chat;
+pub mod console;
 pub mod day;
 pub mod devices;
 pub mod files;
@@ -248,6 +249,10 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
             0 => println!("sprited: locked until a paired phone unlocks it."),
             n => println!("sprited: {n} person's data stayed open across the restart of sprited."),
         }
+    }
+    match console::listen(hub.clone(), &config.data_dir) {
+        Ok(()) => println!("sprited: console commands are taken at {}", console::socket_path(&config.data_dir).display()),
+        Err(e) => eprintln!("sprited: no console commands (`sprited devices` and the like) on this box: {e:#}"),
     }
     push::spawn(hub.clone());
     sources::spawn(hub.clone());
