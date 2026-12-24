@@ -478,7 +478,11 @@ async fn an_existing_person_without_the_setting_gets_ask_first_on_by_default() {
     // Simulate a box upgraded from before the ask_first column existed.
     {
         let db = rusqlite::Connection::open(dir.path().join("box.db")).unwrap();
-        db.execute_batch("ALTER TABLE people DROP COLUMN ask_first").unwrap();
+        db.execute_batch(
+            "ALTER TABLE people DROP COLUMN ask_first_set;
+             ALTER TABLE people DROP COLUMN ask_first;",
+        )
+        .unwrap();
     }
 
     let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
@@ -494,6 +498,92 @@ async fn an_existing_person_without_the_setting_gets_ask_first_on_by_default() {
     assert!(mac.data_key.is_empty() && mac.household_key.is_empty());
     assert!(waits(&mac.send("GET", "/v1/status", None).await));
     assert!(question(&phone, &mac.device_id).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_upgraded_from_default_off_turns_ask_first_on_until_explicitly_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    sprite.stop();
+
+    // Simulate a box already migrated by the earlier DEFAULT 0 build:
+    // ask_first exists with DEFAULT 0 (row has 0) and ask_first_set is absent.
+    {
+        let db = rusqlite::Connection::open(dir.path().join("box.db")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE people DROP COLUMN ask_first_set;
+             ALTER TABLE people DROP COLUMN ask_first;
+             ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
+    }
+
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock.clone())).await.0, 200);
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+
+    // An untouched person's iCloud joiner waits and gets no keys.
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .expect("taken as waiting");
+    assert!(mac.data_key.is_empty() && mac.household_key.is_empty());
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    assert!(question(&phone, &mac.device_id).await.is_some());
+
+    // Explicitly turning it off persists across a restart.
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": false }))).await.0, 200);
+    assert!(!phone.get::<Status>("/v1/status").await.ask_first);
+    sprite.stop();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock)).await.0, 200);
+    assert!(!phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(!phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+    let pad = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Pad")
+        .await
+        .unwrap();
+    assert_eq!((&pad.data_key, &pad.household_key), (&phone.data_key, &phone.household_key));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_claim_on_a_default_off_schema_gets_ask_first_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    sprite.stop();
+
+    // Unclaimed box whose schema was created by the earlier DEFAULT 0 build.
+    {
+        let db = rusqlite::Connection::open(dir.path().join("box.db")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE people DROP COLUMN ask_first_set;
+             ALTER TABLE people DROP COLUMN ask_first;
+             ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
+    }
+
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .expect("taken as waiting");
+    assert!(mac.data_key.is_empty() && mac.household_key.is_empty());
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
 }
 
 #[tokio::test(flavor = "multi_thread")]

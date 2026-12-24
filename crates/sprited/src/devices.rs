@@ -317,13 +317,19 @@ impl Hub {
     // ---- "Ask me on another device first" ----
 
     pub fn ask_first(&self, person_id: &str) -> Result<bool> {
-        let on: i64 = self.db().query_row("SELECT ask_first FROM people WHERE id = ?1", [person_id], |r| r.get(0))?;
-        Ok(on != 0)
+        let (on, set): (i64, i64) = self
+            .db()
+            .query_row("SELECT ask_first, ask_first_set FROM people WHERE id = ?1", [person_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(set == 0 || on != 0)
     }
 
     pub fn ask_first_set(&self, person_id: &str, on: bool) -> Result<()> {
-        self.db()
-            .execute("UPDATE people SET ask_first = ?2 WHERE id = ?1", params![person_id, on as i64])?;
+        self.db().execute(
+            "UPDATE people SET ask_first = ?2, ask_first_set = 1 WHERE id = ?1",
+            params![person_id, on as i64],
+        )?;
         Ok(())
     }
 

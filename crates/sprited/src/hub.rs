@@ -142,6 +142,12 @@ impl Hub {
         if db.prepare("SELECT ask_first FROM people LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 1")?;
         }
+        // Tracks whether a person explicitly chose ask_first, so an untouched
+        // person (including one from the earlier DEFAULT 0 build) reads the
+        // current default (on) while an explicit off stays off.
+        if db.prepare("SELECT ask_first_set FROM people LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first_set INTEGER NOT NULL DEFAULT 0")?;
+        }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
             None => {
@@ -313,7 +319,7 @@ impl Hub {
 
         (|| -> Result<()> {
             db.execute(
-                "INSERT INTO people (id, role, created_at, person_key) VALUES (?1, 'admin', ?2, ?3)",
+                "INSERT INTO people (id, role, created_at, person_key, ask_first, ask_first_set) VALUES (?1, 'admin', ?2, ?3, 1, 0)",
                 params![person_id, now() as i64, person_key],
             )?;
             db.execute(
