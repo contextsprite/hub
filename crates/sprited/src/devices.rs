@@ -55,6 +55,15 @@ struct Unwritten {
     how: &'static str,
 }
 
+/// For tests: a pause between reading the questions and settling them, so
+/// that a device can be made to come in right there.
+fn settle_pause() {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SPRITE_TEST_SETTLE_MS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 /// How long a waiting device is kept without an answer.
 fn ask_secs() -> u64 {
     #[cfg(feature = "test-hooks")]
@@ -230,7 +239,7 @@ impl Hub {
 
         if !again {
             match self.store(&person_id) {
-                Some(store) if ask => self.device_ask(&person_id, &store, &device_id, &name),
+                Some(store) if ask => self.device_ask(&person_id, &store, &device_id, &name, true),
                 Some(store) => self.device_announce(&person_id, &store, &device_id, &name, how),
                 None => self.joins().unwritten.push(Unwritten {
                     person_id: person_id.clone(),
@@ -250,7 +259,11 @@ impl Hub {
         // hold the device's key. A waiting device gets none, and one reading
         // of "waits" decides both: a yes that lands after it leaves the keys
         // untaken, for the device to fetch once it is told.
-        let keys = if waiting || again { None } else { self.keys_take(&person_id, &device_id, 1).ok() };
+        let keys = if waiting || again {
+            None
+        } else {
+            self.keys_take(&person_id, &device_id, 1).ok()
+        };
         Ok(EnrolResponse {
             box_id: self.box_id.clone(),
             person_id,
@@ -336,11 +349,24 @@ impl Hub {
         }
     }
 
-    fn device_ask(&self, person_id: &str, store: &crate::store::Store, device_id: &str, name: &str) {
+    /// Ask the person's devices about a waiting one. `named` says the name
+    /// is the device's own, from its enrolment; without it the name is what
+    /// was kept, or none, and a question that already stands is left alone.
+    fn device_ask(&self, person_id: &str, store: &crate::store::Store, device_id: &str, name: &str, named: bool) {
+        let run = format!("{DEVICE_ASK_RUN}{device_id}");
+        // One question about a device: enrolment and the settling on opening
+        // can both come here for the same one, and take turns on this lock.
+        // Whichever is first, the question that stays has the device's name.
+        let _one = self.joins();
+        if store.notices_asking(&run).is_ok_and(|asked| asked.contains(&run)) {
+            if !named {
+                return;
+            }
+            let _ = store.notices_close(&run);
+        }
         let _ = store.set_device_name(device_id, name);
         let text = format!("{name} asks to join through iCloud. Allow it only if that is you. Unanswered, it is turned away after ten minutes.");
         let choices = ["allow".to_string(), "refuse".to_string()];
-        let run = format!("{DEVICE_ASK_RUN}{device_id}");
         let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &run, &choices, None) else {
             return;
         };
@@ -445,7 +471,7 @@ impl Hub {
         };
         for w in unwritten {
             match self.device_waits(&w.device_id) {
-                Some(true) => self.device_ask(person_id, &store, &w.device_id, &w.name),
+                Some(true) => self.device_ask(person_id, &store, &w.device_id, &w.name, true),
                 Some(false) => self.device_announce(person_id, &store, &w.device_id, &w.name, w.how),
                 None => {}
             }
@@ -457,25 +483,19 @@ impl Hub {
     /// They drift apart while the data is locked or the box is stopped: a
     /// device is answered or dropped and its question stays, or a device
     /// still waits and the question about it was never written.
+    ///
+    /// Devices come in while this runs. A question is written after its
+    /// device's row, so the questions are read first and each device is
+    /// looked up after: a question read here whose device is not found has
+    /// lost it, and one that came in meanwhile is never taken for stale.
     fn asks_settle(&self, person_id: &str, store: &crate::store::Store) {
-        // device id -> whether it waits, for every device not taken off.
-        let live: HashMap<String, bool> = {
-            let db = self.db();
-            let Ok(mut stmt) = db.prepare("SELECT id, waiting FROM devices WHERE person_id = ?1 AND revoked = 0") else {
-                return;
-            };
-            let Ok(rows) = stmt.query_map([person_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) else {
-                return;
-            };
-            let Ok(live) = rows.collect::<rusqlite::Result<_>>() else { return };
-            live
-        };
         let Ok(asked) = store.notices_asking(DEVICE_ASK_RUN) else { return };
+        settle_pause();
         let mut names = store.device_names().unwrap_or_default();
         let mut name_of = |id: &str| names.remove(id).filter(|n| !n.is_empty()).unwrap_or_else(|| "A new device".to_string());
         for run in &asked {
             let device_id = &run[DEVICE_ASK_RUN.len()..];
-            match live.get(device_id) {
+            match self.device_waits(device_id) {
                 Some(true) => {}
                 // Allowed meanwhile: the usual notice stands in its place.
                 Some(false) => {
@@ -487,8 +507,21 @@ impl Hub {
                 }
             }
         }
-        for (device_id, _) in live.iter().filter(|(id, waits)| **waits && !asked.contains(&format!("{DEVICE_ASK_RUN}{id}"))) {
-            self.device_ask(person_id, store, device_id, &name_of(device_id));
+        // Those that wait with no question. `device_ask` writes none where
+        // one stands, so a device that is asked about meanwhile is asked once.
+        let waiting: Vec<String> = {
+            let db = self.db();
+            let Ok(mut stmt) = db.prepare("SELECT id FROM devices WHERE person_id = ?1 AND revoked = 0 AND waiting = 1") else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([person_id], |r| r.get::<_, String>(0)) else {
+                return;
+            };
+            let Ok(waiting) = rows.collect::<rusqlite::Result<_>>() else { return };
+            waiting
+        };
+        for device_id in &waiting {
+            self.device_ask(person_id, store, device_id, &name_of(device_id), false);
         }
     }
 

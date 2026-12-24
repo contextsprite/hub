@@ -515,3 +515,56 @@ async fn a_waiting_device_and_its_question_outlive_a_restart() {
         404
     );
 }
+
+/// Opening the data settles the questions against the devices that wait.
+/// A device that comes in while that runs keeps its question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_joins_while_the_data_is_opened_keeps_its_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
+    let addr = sprite.addr;
+    let join = async |name: &str| {
+        Phone::join_with_person_key(addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name)
+            .await
+            .unwrap()
+    };
+    // One waits from before, so that there is something to settle.
+    let early = join("Early").await;
+    sprite.stop();
+    let _sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[("SPRITE_TEST_SETTLE_MS", "1500".into())]).await;
+    assert_eq!(phone.get::<Status>("/v1/status").await.state, BoxState::Locked);
+
+    // The opening stops in the middle of settling; the Mac comes in there.
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+    let (opened, mut mac) = tokio::join!(phone.send("POST", "/v1/unlock", Some(unlock)), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        join("Mac").await
+    });
+    assert_eq!(opened.0, 200);
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+
+    // Both are asked about, each once, and the Mac by its name.
+    let notices: Vec<Notice> = phone.get("/v1/notices").await;
+    let about = |id: &str| notices.iter().filter(|n| n.run == format!("{DEVICE_ASK_RUN}{id}")).collect::<Vec<_>>();
+    assert_eq!(about(&early.device_id).len(), 1, "{notices:?}");
+    let asked = about(&mac.device_id);
+    assert_eq!(asked.len(), 1, "{notices:?}");
+    assert_eq!(asked[0].choices, ["allow", "refuse"]);
+    assert!(asked[0].text.contains("Mac asks to join"), "{:?}", asked[0]);
+
+    // And it can be answered.
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await.0,
+        200
+    );
+    mac.fetch_keys().await.expect("the keys");
+    assert_eq!(mac.data_key, phone.data_key);
+    assert!(question(&phone, &mac.device_id).await.is_none());
+}
