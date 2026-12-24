@@ -140,7 +140,7 @@ impl Hub {
         }
         // Looked at by itself: a box stopped between the two has only the first.
         if db.prepare("SELECT ask_first FROM people LIMIT 0").is_err() {
-            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0")?;
+            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 1")?;
         }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,

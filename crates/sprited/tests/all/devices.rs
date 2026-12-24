@@ -132,6 +132,10 @@ async fn the_person_key_lets_a_device_in_and_a_locked_box_hands_keys_later() {
         200
     );
     assert!(phone.get::<Status>("/v1/status").await.person_key);
+    // "Ask me on another device first" is on by default; switch it off here
+    // to exercise direct person-key enrolment without waiting.
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": false }))).await.0, 200);
 
     let mac = join("Mac", &person).await.expect("the person key lets it in");
     assert_eq!(mac.data_key, phone.data_key);
@@ -254,8 +258,8 @@ async fn either_leased_device_opens_a_restarted_box() {
     );
 }
 
-/// A claimed box whose person has a person key and has switched "Ask me on
-/// another device first" on.
+/// A claimed box whose person has a person key and has never touched
+/// "Ask me on another device first" (on by default).
 async fn asking(dir: &std::path::Path, env: &[(&str, String)]) -> (BoxProc, Phone, Info, DeviceKey) {
     let sprite = BoxProc::start_with(SPRITED, dir, env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
@@ -263,7 +267,6 @@ async fn asking(dir: &std::path::Path, env: &[(&str, String)]) -> (BoxProc, Phon
     let person = DeviceKey::generate();
     let key = json!({ "public_key": person.public_b64() });
     assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
-    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
     (sprite, phone, info, person)
 }
 
@@ -424,9 +427,24 @@ async fn a_waiting_device_is_dropped_when_nobody_answers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_switch_off_a_device_comes_in_as_before() {
     let dir = tempfile::tempdir().unwrap();
-    let (sprite, phone, info, person) = asking(dir.path(), &[]).await;
-    // Off by default, and off again when switched off.
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    // On by default; switching it off stays off across a restart.
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
     assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": false }))).await.0, 200);
+    assert!(!phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(!phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+
+    sprite.stop();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock)).await.0, 200);
     assert!(!phone.get::<Status>("/v1/status").await.ask_first);
     assert!(!phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
 
@@ -446,6 +464,39 @@ async fn with_the_switch_off_a_device_comes_in_as_before() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_existing_person_without_the_setting_gets_ask_first_on_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    sprite.stop();
+
+    // Simulate a box upgraded from before the ask_first column existed.
+    {
+        let db = rusqlite::Connection::open(dir.path().join("box.db")).unwrap();
+        db.execute_batch("ALTER TABLE people DROP COLUMN ask_first").unwrap();
+    }
+
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock)).await.0, 200);
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+
+    // An iCloud joiner for this untouched person waits and gets no keys.
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .expect("taken as waiting");
+    assert!(mac.data_key.is_empty() && mac.household_key.is_empty());
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    assert!(question(&phone, &mac.device_id).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_device_and_its_question_outlive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let socket = test_listener();
@@ -455,7 +506,6 @@ async fn a_waiting_device_and_its_question_outlive_a_restart() {
     let person = DeviceKey::generate();
     let key = json!({ "public_key": person.public_b64() });
     assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
-    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
     let addr = sprite.addr;
     let join = async |name: &str| {
         Phone::join_with_person_key(addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name)
@@ -528,7 +578,6 @@ async fn a_device_that_joins_while_the_data_is_opened_keeps_its_question() {
     let person = DeviceKey::generate();
     let key = json!({ "public_key": person.public_b64() });
     assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
-    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
     let addr = sprite.addr;
     let join = async |name: &str| {
         Phone::join_with_person_key(addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name)
