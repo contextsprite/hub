@@ -130,8 +130,18 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .with_state(hub)
 }
 
-/// Check the device's signature over this exact request.
-fn authed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Device, ApiErr> {
+/// Check the device's signature over this exact request, and count it as
+/// the person using that device.
+fn authed(hub: &Arc<Hub>, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Device, ApiErr> {
+    let device = signed(hub, method, uri, headers, body)?;
+    hub.device_used(&device.device_id);
+    Ok(device)
+}
+
+/// Check the device's signature over this exact request. For the requests
+/// a device makes on its own after a push, which say nothing about whether
+/// a person is using it.
+fn signed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Device, ApiErr> {
     let denied = || ApiErr::new(StatusCode::UNAUTHORIZED, "this request is not signed by a paired device");
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).ok_or_else(denied);
     let device_id = header(H_DEVICE)?;
@@ -143,7 +153,6 @@ fn authed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8
     let device = hub.device(device_id)?.ok_or_else(denied)?;
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
     verify_request(&device.public_key, method.as_str(), path, time, body, sig).map_err(|_| denied())?;
-    hub.device_used(&device.device_id);
     Ok(device)
 }
 
@@ -240,13 +249,13 @@ impl From<LeaseError> for ApiErr {
 }
 
 async fn lease_state(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<LeaseState> {
-    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let device = signed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(hub.lease_state(&device)))
 }
 
 /// Make or renew this device's lease, while its person's data is open.
 async fn lease_make(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<LeaseMade> {
-    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let device = signed(&hub, &method, &uri, &headers, &body)?;
     let req: LeaseRequest = parse(&body)?;
     // The phone remembers where the box was when the lease was made.
     crate::push::refresh_net(&hub).await;
@@ -255,7 +264,7 @@ async fn lease_make(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, heade
 
 /// Unlock with a lease. This is the call a phone makes in the background.
 async fn lease_answer(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<LeaseMade> {
-    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let device = signed(&hub, &method, &uri, &headers, &body)?;
     let req: LeaseRequest = parse(&body)?;
     let made = hub.lease_answer(&device, &req)?;
     println!("sprited: unlocked by a leased device.");
@@ -1105,7 +1114,7 @@ async fn notices(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method:
 
 /// One notice by number: what a phone asks for when a push names it.
 async fn notice(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Notice> {
-    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let device = signed(&hub, &method, &uri, &headers, b"")?;
     let all = store_for(&hub, &device)?.notices_all(500)?;
     all.into_iter()
         .find(|(n, _)| n.seq == seq)

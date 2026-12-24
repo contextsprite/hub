@@ -132,6 +132,13 @@ impl Hub {
                 id
             }
         };
+        // The last use of each device that the box wrote down before this
+        // start: it does not write one again within the same minute.
+        let used: HashMap<String, crate::presence::Used> = {
+            let mut stmt = db.prepare("SELECT id, last_used FROM devices WHERE last_used > 0")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, crate::presence::Used::stored(r.get::<_, i64>(1)? as u64))))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
         let (boot_secret, boot_public) = sprite_proto::seal::sealing_keypair();
         let hub = Hub {
             browser: Default::default(),
@@ -170,7 +177,7 @@ impl Hub {
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
             news: Mutex::new(Vec::new()),
-            used: Mutex::new(HashMap::new()),
+            used: Mutex::new(used),
             in_use_secs: config.in_use_secs,
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),

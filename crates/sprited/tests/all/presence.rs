@@ -65,6 +65,18 @@ fn written(data: &Path, device_id: &str) -> i64 {
     db.query_row("SELECT last_used FROM devices WHERE id = ?1", [device_id], |r| r.get(0)).unwrap()
 }
 
+/// The last use the box wrote down for a device, once it has written one:
+/// no request waits for that.
+async fn written_soon(data: &Path, device_id: &str) -> i64 {
+    for _ in 0..50 {
+        if written(data, device_id) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    written(data, device_id)
+}
+
 async fn give_token(phone: &Phone, token: &str) {
     let target = json!({ "platform": "apns", "token": token, "environment": "sandbox" });
     assert_eq!(phone.send("PUT", "/v1/push", Some(target)).await.0, 200);
@@ -124,6 +136,23 @@ async fn a_notice_goes_to_the_device_in_use_or_to_all() {
     tell(&a, "Everywhere", json!({ "at": later })).await;
     assert_eq!(news(&pushes, from, 2).await, ["token-a", "token-b"]);
 
+    // ---- a device that asks for the words of a notice is not thereby in use ----
+    let from = pushes.lock().unwrap().len();
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(7)).to_rfc3339();
+    tell(&a, "Everywhere again", json!({ "at": later })).await;
+    let notices: Vec<Notice> = a.get("/v1/notices").await;
+    let seq = notices.first().expect("a notice").seq;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Each woken device does that on its own; so it does to keep its lease.
+    for phone in [&a, &b] {
+        assert_eq!(phone.send("GET", &format!("/v1/notices/{seq}"), None).await.0, 200);
+        assert_eq!(phone.send("GET", "/v1/lease", None).await.0, 200);
+    }
+    let listed: Vec<DeviceInfo> = serde_json::from_value(a.send("GET", "/v1/devices", None).await.1).unwrap();
+    // Asking for that list is use of the first device, for two seconds.
+    assert!(listed.iter().all(|d| d.in_use == d.this), "{listed:?}");
+    assert_eq!(news(&pushes, from, 2).await, ["token-a", "token-b"]);
+
     // The relay still hears a token and a kind, and nothing about presence.
     let sent = serde_json::to_string(&*pushes.lock().unwrap()).unwrap();
     assert!(
@@ -168,12 +197,13 @@ async fn of_two_devices_in_use_the_most_recent_gets_the_notice() {
     assert!(listed[0].last_used >= listed[1].last_used);
 
     // ---- many requests, one write: the box writes a device's last use at most once a minute ----
-    let first = written(dir.path(), &a.device_id);
+    let first = written_soon(dir.path(), &a.device_id).await;
     assert!(first > 0);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     for _ in 0..5 {
         let _: Vec<DeviceInfo> = a.get("/v1/devices").await;
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(written(dir.path(), &a.device_id), first);
     // What the list shows is still up to date.
     let listed: Vec<DeviceInfo> = a.get("/v1/devices").await;
@@ -216,4 +246,50 @@ async fn a_restart_wakes_every_leased_device_whichever_is_in_use() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(woken(), ["token-a", "token-b"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_box_goes_by_what_it_wrote_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, pushes) = push_relay().await;
+    let env = [("SPRITE_PUSH_URL", relay)];
+    let addr = free_addr();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let mut a = Phone::claim(addr, &sprite.claim_link(), "Noor").await;
+    let mut b = second_device(dir.path(), &a);
+    give_token(&a, "token-a").await;
+    give_token(&b, "token-b").await;
+    assert_eq!(a.lease("/v1/lease").await.0, 200);
+    assert_eq!(b.lease("/v1/lease").await.0, 200);
+
+    // Used within the same minute, the first one last: the box wrote down
+    // one time for each, and those do not say which was last.
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
+    tell(&a, "After the restart", json!({ "at": later })).await;
+    let wrote_a = written_soon(dir.path(), &a.device_id).await;
+    let wrote_b = written_soon(dir.path(), &b.device_id).await;
+    assert!(wrote_a > 0 && wrote_b > 0 && (wrote_a - wrote_b).abs() < 60);
+
+    sprite.stop();
+    let from = pushes.lock().unwrap().len();
+    let _sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    // A woken device opens the box again. That is not a person using it.
+    assert_eq!(b.lease("/v1/lease/answer").await.0, 200);
+
+    // ---- two times too close to tell apart: the notice goes to all ----
+    assert_eq!(news(&pushes, from, 2).await, ["token-a", "token-b"]);
+
+    // ---- a restart does not make the box write a device's last use sooner ----
+    for _ in 0..3 {
+        let listed: Vec<DeviceInfo> = a.get("/v1/devices").await;
+        assert!(listed[0].this && listed[0].in_use && listed[0].last_used >= wrote_a as u64, "{listed:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(sprited::now() < wrote_a as u64 + 60, "this test took over a minute");
+    assert_eq!(written(dir.path(), &a.device_id), wrote_a);
+
+    // ---- a device seen since the restart is the one in use ----
+    let from = pushes.lock().unwrap().len();
+    tell(&a, "Where you are", json!({ "now": true })).await;
+    assert_eq!(news(&pushes, from, 1).await, ["token-a"]);
 }
