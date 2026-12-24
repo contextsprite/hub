@@ -294,7 +294,9 @@ async fn devices(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers:
 /// A code for one more device of this person, made by a device already in.
 async fn device_join(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<JoinCode> {
     let device = authed(&hub, &method, &uri, &headers, &body)?;
-    Ok(Json(hub.join_code(&device)))
+    hub.join_code(&device)
+        .map(Json)
+        .ok_or_else(|| ApiErr::new(StatusCode::UNAUTHORIZED, "this request is not signed by a paired device"))
 }
 
 /// Let a new device in. Not signed by a device: the proof of a join code,

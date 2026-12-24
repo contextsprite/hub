@@ -4,6 +4,15 @@ Status: agreed on 2026-12-24, with every recommendation below taken as written. 
 box's side (cards 1 to 3 and 6) is built: join code, enrolment by code and by the
 person key, keys handed over once, list, rename and remove. "Ask me on another device
 first" (question 2) and the console join code (question 8) are not built yet.
+
+Changed after review of the built code (2026-12-24):
+- Wrong join-code proofs are not counted. A proof does not say which code it
+  was for, so "five wrong tries end it" could only be charged to every live
+  code, and anyone on the network could then end them all. 60 bits and ten
+  minutes make guessing hopeless without a count.
+- Bad person-key signatures pause that way in per person, not for the box.
+- A repeated enrolment request gets the same device but no keys; a device
+  that never made a signed request may fetch them once, signed with its key.
 Written 2026-12-24 against hub `5e9d731` and apps `fade241`.
 
 The ask: iCloud carries a person's Sprite to every device they own, so a new

@@ -93,13 +93,11 @@ async fn a_wrong_code_or_another_certificate_lets_nobody_in() {
     assert_eq!(resp.status(), 403);
     assert!(!resp.text().await.unwrap().contains("key"), "a refusal carries no keys and no proof");
 
-    // Five wrong tries end the code, also for the one who has it right.
-    for _ in 0..4 {
+    // Wrong tries by anyone do not end the code for the one who has it.
+    for _ in 0..8 {
         assert_eq!(Phone::join(sprite.addr, "ABCD-EFGH-JKMN", "Desk").await.err().unwrap().0, 403);
     }
-    assert_eq!(Phone::join(sprite.addr, &made.code, "Desk").await.err().unwrap().0, 403);
     // A new code replaces the old one and works.
-    let made: JoinCode = phone.post("/v1/devices/join", json!({})).await;
     let newer: JoinCode = phone.post("/v1/devices/join", json!({})).await;
     assert_eq!(
         Phone::join(sprite.addr, &made.code, "Desk").await.err().unwrap().0,
@@ -154,6 +152,25 @@ async fn the_person_key_lets_a_device_in_and_a_locked_box_hands_keys_later() {
     let url = format!("{}/v1/enrol", phone.base);
     assert_eq!(http.post(&url).json(&stale).send().await.unwrap().status(), 403);
 
+    // The same request sent twice gives the same device, but the keys were
+    // in the first answer only: a repeat need not come from the device.
+    let (key, at) = (DeviceKey::generate(), sprited::now());
+    let twice = EnrolRequest {
+        device_key: key.public_b64(),
+        device_name: "Twice".into(),
+        person_id: phone.person_id.clone(),
+        time: at,
+        signature: person.sign_message(&enrol_message(&info.box_id, &phone.person_id, &key.public_b64(), "Twice", at)),
+        ..Default::default()
+    };
+    let first: Value = http.post(&url).json(&twice).send().await.unwrap().json().await.unwrap();
+    let second: Value = http.post(&url).json(&twice).send().await.unwrap().json().await.unwrap();
+    assert!(first["keys"]["data_key"].is_string());
+    assert_eq!(first["device_id"], second["device_id"]);
+    assert!(second["keys"].is_null(), "{second}");
+    let path = format!("/v1/devices/{}", first["device_id"].as_str().unwrap());
+    assert_eq!(phone.send("DELETE", &path, None).await.0, 200);
+
     // While the data is locked a device is let in without keys, and gets
     // them once after another device has opened the box.
     assert_eq!(phone.send("POST", "/v1/lock", Some(json!({}))).await.0, 200);
@@ -186,7 +203,7 @@ async fn the_person_key_lets_a_device_in_and_a_locked_box_hands_keys_later() {
         last = join("Thief", &DeviceKey::generate()).await.err().unwrap().0;
     }
     assert_eq!(last, 429);
-    assert_eq!(join("Phone 2", &person).await.err().unwrap().0, 429, "paused for everyone");
+    assert_eq!(join("Phone 2", &person).await.err().unwrap().0, 429, "paused for this person");
     assert_eq!(phone.send("DELETE", "/v1/person/key", None).await.0, 200);
     assert!(!phone.get::<Status>("/v1/status").await.person_key);
 }
