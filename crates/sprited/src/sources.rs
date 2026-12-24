@@ -212,6 +212,9 @@ impl Connectors {
         let (new, ready) = (self.dir.join(format!(".{id}.new")), self.dir.join(format!(".{id}.ready")));
         std::fs::create_dir_all(&self.dir)?;
         self.index_settle(id)?;
+        // Litter that cannot be deleted would be in the way at the end:
+        // better to find that out before anything is changed.
+        sweep(&self.dir.join(format!(".{id}.done")))?;
         let staged = (|| -> Result<()> {
             let put = |at: PathBuf, bytes: &[u8]| -> Result<()> {
                 let mut file = std::fs::File::create(at)?;
@@ -302,11 +305,18 @@ impl Connectors {
     /// Delete a folder an update is finished with. It is renamed first,
     /// in one step, so that if deleting it is cut short what is left has
     /// a name that says it is litter, and is not taken for an update.
+    /// That rename is where the update, or the taking back of it, is
+    /// over: nothing will finish or undo it after that, so from there
+    /// this does not fail. Litter that cannot be deleted now is said so,
+    /// and is deleted the next time the plugin is settled.
     fn index_done(&self, folder: &Path) -> Result<()> {
         let done = folder.with_extension("done");
         sweep(&done)?;
         std::fs::rename(folder, &done).with_context(|| format!("clearing {}", folder.file_name().unwrap_or_default().to_string_lossy()))?;
-        sweep(&done)
+        if let Err(e) = sweep(&done) {
+            eprintln!("sprited: what a plugin's update left behind could not be deleted yet: {e:#}");
+        }
+        Ok(())
     }
 
     /// Finish or throw away what putting one of the index's plugins in
@@ -318,7 +328,9 @@ impl Connectors {
     /// is taken back. Until one of those is done the plugin is not read.
     pub(crate) fn index_settle(&self, id: &str) -> Result<()> {
         sweep(&self.dir.join(format!(".{id}.new")))?;
-        sweep(&self.dir.join(format!(".{id}.done")))?;
+        // Litter that cannot be deleted yet does not keep the plugin from
+        // being read: it is nothing to finish, and is tried again later.
+        let _ = sweep(&self.dir.join(format!(".{id}.done")));
         if there(&self.dir.join(format!(".{id}.back")))? {
             self.index_back(id)?;
         }
@@ -1618,6 +1630,54 @@ mod tests {
         stopped(at, ".clock.ready");
         let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
         assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert_eq!(hidden(at), Vec::<String>::new());
+    }
+
+    /// The folder an update is finished with cannot be deleted once both
+    /// files are in place: the update is installed, and is said to be,
+    /// since nothing would take it back; here and after a restart the
+    /// plugin is the whole new one, and the litter goes when it can.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_whose_leftovers_cannot_be_deleted_is_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |folder: &Path, mode: u32| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
+        std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
+        let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
+
+        // Once both files have moved, what is kept of the old pair is
+        // made impossible to delete.
+        let old = at.join(".clock.ready/old");
+        let published = connectors.index_publish_then("clock", &clock("2.0.0", "new.example:443"), b"new code", &mut |step| {
+            if step == "clock.json" {
+                lock(&old, 0o555)?;
+            }
+            Ok(())
+        });
+        let stuck = at.join(".clock.done/old");
+        if std::fs::remove_file(stuck.join("clock.wasm")).is_ok() {
+            // Whoever runs this may delete anything: there is no failure to see.
+            return;
+        }
+        published.expect("an update that is in place is installed");
+        assert_eq!(hidden(at), [".clock.done"], "the litter is still there");
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        let again = Connectors::new(at.to_path_buf(), at.join("none"), false);
+        assert_eq!(cold(&again), whole("2.0.0", "new.example:443", b"new code"));
+
+        // While it is in the way the next update changes nothing, and says so.
+        let next = clock("3.0.0", "newer.example:443");
+        assert!(connectors.index_publish("clock", &next, b"newer code").is_err());
+        assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
+        assert_eq!(hidden(at), [".clock.done"]);
+
+        // When it can be deleted it is, and updates go through again.
+        lock(&stuck, 0o755).unwrap();
+        connectors.index_publish("clock", &next, b"newer code").unwrap();
+        assert_eq!(cold(&connectors), whole("3.0.0", "newer.example:443", b"newer code"));
         assert_eq!(hidden(at), Vec::<String>::new());
     }
 
