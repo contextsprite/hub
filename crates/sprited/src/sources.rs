@@ -44,11 +44,20 @@ pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test: a folder or file that `sweep`, on this thread, cannot
+    /// delete while it is there, whoever runs the test.
+    static STUCK: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Delete a folder or file, if it is there.
 pub(crate) fn sweep(path: &Path) -> Result<()> {
     let gone = match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => Err(e),
+        #[cfg(test)]
+        Ok(_) if STUCK.with(|stuck| stuck.borrow().as_deref() == Some(path)) => Err(std::io::Error::other("held by a test")),
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
     };
@@ -1637,31 +1646,23 @@ mod tests {
     /// files are in place: the update is installed, and is said to be,
     /// since nothing would take it back; here and after a restart the
     /// plugin is the whole new one, and the litter goes when it can.
-    #[cfg(unix)]
     #[test]
     fn an_update_whose_leftovers_cannot_be_deleted_is_installed() {
-        use std::os::unix::fs::PermissionsExt;
-        let lock = |folder: &Path, mode: u32| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path();
         std::fs::write(at.join("clock.wasm"), b"old code").unwrap();
         std::fs::write(at.join("clock.json"), clock("1.0.0", "old.example:443")).unwrap();
         let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
 
-        // Once both files have moved, what is kept of the old pair is
-        // made impossible to delete.
-        let old = at.join(".clock.ready/old");
+        // Once both files have moved, the folder the update is finished
+        // with is made impossible to delete, whoever runs this.
+        let stuck = at.join(".clock.done");
         let published = connectors.index_publish_then("clock", &clock("2.0.0", "new.example:443"), b"new code", &mut |step| {
             if step == "clock.json" {
-                lock(&old, 0o555)?;
+                STUCK.with(|held| *held.borrow_mut() = Some(stuck.clone()));
             }
             Ok(())
         });
-        let stuck = at.join(".clock.done/old");
-        if std::fs::remove_file(stuck.join("clock.wasm")).is_ok() {
-            // Whoever runs this may delete anything: there is no failure to see.
-            return;
-        }
         published.expect("an update that is in place is installed");
         assert_eq!(hidden(at), [".clock.done"], "the litter is still there");
         assert_eq!(cold(&connectors), whole("2.0.0", "new.example:443", b"new code"));
@@ -1675,7 +1676,7 @@ mod tests {
         assert_eq!(hidden(at), [".clock.done"]);
 
         // When it can be deleted it is, and updates go through again.
-        lock(&stuck, 0o755).unwrap();
+        STUCK.with(|held| *held.borrow_mut() = None);
         connectors.index_publish("clock", &next, b"newer code").unwrap();
         assert_eq!(cold(&connectors), whole("3.0.0", "newer.example:443", b"newer code"));
         assert_eq!(hidden(at), Vec::<String>::new());
