@@ -56,8 +56,9 @@ async fn a_leased_phone_unlocks_a_restarted_box() {
     let dir = tempfile::tempdir().unwrap();
     let (relay, pushes) = push_relay().await;
     let env = [("SPRITE_PUSH_URL", relay)];
-    let addr = free_addr();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let cert_pem = cert(addr).await;
     let mut phone = Phone::claim(addr, &sprite.claim_link(), "Samira").await;
 
@@ -88,7 +89,7 @@ async fn a_leased_phone_unlocks_a_restarted_box() {
 
     // ---- restart: the box asks the relay to wake the phone, and the phone answers ----
     sprite.stop();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let mut phone = phone.at(addr, &cert_pem);
     assert_eq!(state_of(&phone).await, (BoxState::Locked, String::new()));
     let woke = Instant::now();
@@ -132,7 +133,7 @@ async fn a_leased_phone_unlocks_a_restarted_box() {
 
     // ---- an old lease key, as from a phone backup, opens nothing ----
     sprite.stop();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     let current = phone.lease_keys.clone();
     phone.lease_keys = first_key;
     assert_eq!(phone.lease("/v1/lease/answer").await.0, 403);
@@ -151,7 +152,7 @@ async fn a_leased_phone_unlocks_a_restarted_box() {
         .unwrap();
     assert_eq!(phone.send("POST", "/v1/lease/answer", Some(serde_json::to_value(req).unwrap())).await.0, 200);
     sprite.stop();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     phone.lease_keys = vec![proposed, current[0].clone()];
     assert_eq!(phone.lease("/v1/lease/answer").await.0, 200);
     assert_eq!(state_of(&phone).await.0, BoxState::Ready);
@@ -177,7 +178,7 @@ async fn a_leased_phone_unlocks_a_restarted_box() {
     db.execute("UPDATE leases SET expires_at = 1", []).unwrap();
     drop(db);
     let before_pushes = pushes.lock().unwrap().len();
-    let sprite = BoxProc::start_on(SPRITED, dir.path(), addr, &env).await;
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &env).await;
     assert_eq!(phone.lease("/v1/lease/answer").await.0, 410);
     assert_eq!(state_of(&phone).await.0, BoxState::Locked);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -273,7 +274,8 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
         ("SPRITE_UPDATE_URL", releases.serve().await),
         ("SPRITE_RELEASE_KEYS", keys_file.to_str().unwrap().to_string()),
     ];
-    let addr = free_addr();
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
     let broken = sibling(SPRITED, "sprite-broken");
     // A test build of sprited carries hundreds of megabytes of debug
     // information, more than a release may weigh; publish it stripped.
@@ -281,7 +283,7 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
     let stripped = std::process::Command::new("strip").arg("-o").arg(&good).arg(SPRITED).status();
     assert!(stripped.is_ok_and(|s| s.success()), "this test needs `strip` (binutils)");
 
-    let sprite = BoxProc::start_init(SPRITED, &data, addr, &env).await;
+    let sprite = BoxProc::start_init(SPRITED, &data, &socket, &env).await;
     let cert_pem = cert(addr).await;
     let phone = Phone::claim(addr, &sprite.claim_link(), "Samira").await;
     let state = update_state(&phone).await.unwrap();
@@ -326,7 +328,7 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
 
     // ---- restarting the container forgets the keys and keeps the release ----
     sprite.stop();
-    let sprite = BoxProc::start_init(SPRITED, &data, addr, &env).await;
+    let sprite = BoxProc::start_init(SPRITED, &data, &socket, &env).await;
     let phone = phone.at(addr, &cert_pem);
     assert_eq!(state_of(&phone).await.0, BoxState::Locked, "sprite-init held the keys in memory only");
     assert_eq!(update_state(&phone).await.unwrap().running, "0.1.1-test");
@@ -349,8 +351,9 @@ async fn the_box_looks_for_updates_itself_and_tells_its_admin_once() {
         ("SPRITE_RELEASE_KEYS", keys_file.to_str().unwrap().to_string()),
         ("SPRITE_UPDATE_EVERY", "1".to_string()),
     ];
-    let addr = free_addr();
-    let sprite = BoxProc::start_init(SPRITED, &data, addr, &env).await;
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
+    let sprite = BoxProc::start_init(SPRITED, &data, &socket, &env).await;
     let phone = Phone::claim(addr, &sprite.claim_link(), "Samira").await;
 
     // Nobody asks the box to look.

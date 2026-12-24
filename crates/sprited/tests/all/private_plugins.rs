@@ -394,8 +394,9 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
     ];
     let data = dir.path().join("data");
     let (plugins, own) = (data.join("plugins"), data.join("plugins/own"));
-    let at = free_addr();
-    let sprite = BoxProc::start_on(SPRITED, &data, at, &env).await;
+    let socket = test_listener();
+    let at = socket.local_addr().unwrap();
+    let sprite = BoxProc::start_on(SPRITED, &data, &socket, None, &env).await;
     let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
     let cert_pem = probe
         .get(format!("https://{at}/v1/info"))
@@ -523,7 +524,7 @@ async fn the_index_and_a_private_plugin_never_share_an_id_or_a_folder() {
     // When it starts, before anything is listed or run, the litter is
     // deleted and the two that were installed are as they were.
     up.store(false, Ordering::SeqCst);
-    let sprite = BoxProc::start_on(SPRITED, &data, at, &env).await;
+    let sprite = BoxProc::start_on(SPRITED, &data, &socket, None, &env).await;
     let phone = phone.at(at, &cert_pem);
     let _: Locked = phone
         .post(
@@ -570,9 +571,11 @@ async fn files_copied_by_hand_load_but_carry_no_mark() {
     // plugin folder by hand, confirmed before building on it: they load and
     // run, but carry no mark and no warning, and have no update path.
     let dir = tempfile::tempdir().unwrap();
+    let offline = non_listening_socket();
+    let unavailable = offline.local_addr().unwrap();
     let env = [
         ("SPRITE_CONNECTORS", dir.path().join("none").to_str().unwrap().to_string()),
-        ("SPRITE_PLUGIN_INDEX", "http://127.0.0.1:1/index.json".to_string()),
+        ("SPRITE_PLUGIN_INDEX", format!("http://{unavailable}/index.json")),
         ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
     ];
     let data = dir.path().join("data");
@@ -603,7 +606,8 @@ async fn files_copied_by_hand_load_but_carry_no_mark() {
 async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approval() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    let addr = free_addr();
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
     let mut config = sprited::Config::new(dir.path(), addr);
     config.connectors = dir.path().join("none");
     config.plain_connections = true;
@@ -613,7 +617,7 @@ async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approv
         .unwrap();
     let app = sprited::api::router(hub.clone());
     let serving = tokio::spawn(async move {
-        axum_server::bind_rustls(addr, tls).serve(app.into_make_service()).await.unwrap();
+        axum_server::from_tcp_rustls(socket, tls).unwrap().serve(app.into_make_service()).await.unwrap();
     });
     sprited::sources::spawn(hub.clone());
     wait_until_up(addr).await;
@@ -627,11 +631,13 @@ async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approv
     let (manifest, component) = (own_with("calendar", |_| ()), built("calendar.wasm"));
     let (status, got) = install(&phone, "own-calendar", &manifest, &component).await;
     assert_eq!(status, 200, "{got}");
+    let offline = non_listening_socket();
+    let unavailable = offline.local_addr().unwrap();
     let (status, source) = phone
         .send(
             "POST",
             "/v1/sources",
-            Some(json!({ "connector": "own-calendar", "name": "", "settings": { "url": "http://127.0.0.1:1/home.ics" } })),
+            Some(json!({ "connector": "own-calendar", "name": "", "settings": { "url": format!("http://{unavailable}/home.ics") } })),
         )
         .await;
     assert_eq!(status, 200, "{source}");

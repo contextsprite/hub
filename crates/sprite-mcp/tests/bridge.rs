@@ -11,13 +11,13 @@ use sprite_testkit::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reaches_the_box_through_the_bridge() {
     let dir = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let socket = test_listener();
+    let addr = socket.local_addr().unwrap();
     let config = sprited::Config {
         advertised: addr.to_string(),
         ..sprited::Config::new(dir.path().join("data"), addr)
     };
-    tokio::spawn(async move { sprited::run(config).await.unwrap() });
+    tokio::spawn(async move { sprited::serve(config, Some(socket)).await.unwrap() });
     wait_until_up(addr).await;
 
     let link = ClaimLink::parse(std::fs::read_to_string(dir.path().join("data/claim.txt")).unwrap().lines().nth(1).unwrap()).unwrap();
