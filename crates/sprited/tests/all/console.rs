@@ -292,3 +292,69 @@ async fn a_name_with_line_breaks_or_terminal_controls_stays_on_its_own_line() {
     assert!(line.contains("Mac\\u{1b}[2K\\u{d}\\u{a}"), "{line:?}");
     assert!(line.ends_with("waiting to be allowed"), "{line:?}");
 }
+
+/// "Ask me on another device first" is on for a person who never touched
+/// it, so with one device only, and that one lost, a device that joins
+/// through iCloud waits for an answer nobody can give. The rule is not
+/// bent for it: the way back in is the console.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_device_lost_with_ask_first_on_comes_back_in_through_the_console() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sprite, phone) = claimed(dir.path()).await;
+    let person = DeviceKey::generate();
+    assert_eq!(
+        phone.send("PUT", "/v1/person/key", Some(json!({ "public_key": person.public_b64() }))).await.0,
+        200
+    );
+    // The setting was never set: it reads as on.
+    let status: Status = phone.get("/v1/status").await;
+    assert!(status.ask_first, "on by default");
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+
+    // The phone is lost: from here on nothing is sent as the phone. A new
+    // Mac joins through iCloud and is kept waiting, with no keys.
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .expect("kept as waiting");
+    assert!(mac.data_key.is_empty() && mac.household_key.is_empty(), "a waiting device has no keys");
+    let answer = mac.send("GET", "/v1/status", None).await;
+    assert_eq!((answer.0, answer.1["state"].as_str()), (403, Some("waiting")), "{answer:?}");
+
+    // At the console: the list shows the lost phone and the Mac that
+    // waits; the phone is taken off as lost, and so is the Mac, which
+    // nobody can allow any more.
+    let (code, out, err) = console(dir.path(), &["devices"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains(&phone.device_id), "{out}");
+    let line = out.lines().find(|l| l.contains(&mac.device_id)).unwrap_or_else(|| panic!("no Mac in {out}"));
+    assert!(line.contains("waiting to be allowed"), "{line}");
+    assert_eq!(console(dir.path(), &["remove-device", &mac.device_id]).0, 0);
+    let (code, out, _) = console(dir.path(), &["remove-device", &phone.device_id]);
+    assert_eq!(code, 0);
+    assert!(out.contains("last device") && out.contains("sprited join-code"), "{out}");
+    assert_eq!(phone.send("GET", "/v1/status", None).await.0, 401, "the lost phone is out");
+    assert_eq!(mac.send("GET", "/v1/status", None).await.0, 401, "and the Mac that waited");
+
+    // Joining through iCloud is off after a loss, so the person key lets
+    // nobody in; a code from the console does, with the keys.
+    assert!(
+        Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+            .await
+            .is_err(),
+        "the person key is switched off"
+    );
+    let (code, out, err) = console(dir.path(), &["join-code"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let new = Phone::join(sprite.addr, &printed_code(&out).0, "New Mac")
+        .await
+        .expect("in through the console");
+    assert_eq!((&new.data_key, &new.household_key), (&phone.data_key, &phone.household_key), "it has the keys");
+    let status: Status = new.get("/v1/status").await;
+    assert_eq!((status.state, status.person_name.as_str()), (BoxState::Ready, "Noor"));
+    assert!(status.ask_first, "the setting is still on: nothing was weakened to get back in");
+    let seen: Vec<DeviceInfo> = new.get("/v1/devices").await;
+    assert_eq!(
+        seen.iter().map(|d| (d.name.as_str(), d.how.as_str())).collect::<Vec<_>>(),
+        [("New Mac", "code")]
+    );
+}

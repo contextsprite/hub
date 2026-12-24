@@ -13,9 +13,13 @@ Changed after review of the built code (2026-12-24):
   question 2's recommendation of "off by default". An explicit off stays off.
   The rule is not weakened for a person with only one device: if that device
   is lost, joining through iCloud waits for it rather than silently letting
-  the new device in. The planned way out is the console join code (question 8,
-  card 11), which is not built yet; until it is, a person who loses their only
-  device has no way in unless they had already turned the setting off.
+  the new device in. The way out is the box's console (question 8, card 11):
+  take the lost device off there and join the new one with a console join
+  code, while the data is still open. See "The box's console".
+- The branch that first had the setting stored it as off and was never
+  released or installed, so no box holds a real explicit off from it: every
+  stored value from before `ask_first_set` existed is read as never set, and
+  so as on (coordinator's decision, 2026-12-24).
 - Wrong join-code proofs are not counted. A proof does not say which code it
   was for, so "five wrong tries end it" could only be charged to every live
   code, and anyone on the network could then end them all. 60 bits and ten
@@ -233,9 +237,11 @@ the notice carries Allow and Refuse. As built:
   says `ask_first`.
 - The rule is not weakened for a person with only one device: if that device
   is lost, a new device joining through iCloud waits and is dropped after ten
-  minutes. The planned way out is the console join code (question 8, card 11),
-  which is not built yet; until it is, a person who loses their only device
-  has no way in unless they had already turned the setting off.
+  minutes. The way out is the box's console: `sprited remove-device` takes
+  the lost device off (and the waiting one, if wanted), `sprited join-code`
+  prints a code that lets the new device in with the keys. The setting stays
+  on. It works only while that person's data is open on the box; locked, with
+  the only device lost, the data is lost as in question 7.
 - The answer to `POST /v1/enrol` then says `waiting: true` and carries no
   keys. Every signed request from the device is answered 403 with
   `{"state": "waiting"}`, which is not the 401 a removed device gets; the
