@@ -105,8 +105,13 @@ enum Holds {
 
 /// A day, or a day and a time, as SQLite and the sources write them, in
 /// UTC: a time written with its own offset (`+02:00`, `-0500`) is moved
-/// by it. A day without a time is kept at noon.
-fn moment(text: &str) -> Option<chrono::NaiveDateTime> {
+/// by it. A day without a time is kept at noon. With it, whether it is a
+/// time to show: a day alone is not, and neither is midnight or noon
+/// written without an offset or with `Z`, which is how sources write a
+/// day. A time written with its own offset always is, whatever it comes
+/// to in UTC.
+fn moment(text: &str) -> Option<(chrono::NaiveDateTime, bool)> {
+    use chrono::Timelike;
     let text = text.trim().trim_end_matches('Z');
     if text.len() < 10 || !text.is_char_boundary(10) {
         return None;
@@ -114,9 +119,9 @@ fn moment(text: &str) -> Option<chrono::NaiveDateTime> {
     let day = chrono::NaiveDate::parse_from_str(&text[..10], "%Y-%m-%d").ok()?;
     let rest = text[10..].trim_start_matches(['T', ' ']);
     if rest.is_empty() {
-        return day.and_hms_opt(12, 0, 0);
+        return Some((day.and_hms_opt(12, 0, 0)?, false));
     }
-    let (rest, ahead) = match rest.find(['+', '-']) {
+    let (rest, ahead, placed) = match rest.find(['+', '-']) {
         Some(at) => {
             let (sign, by) = (if rest[at..].starts_with('-') { -1 } else { 1 }, &rest[at + 1..]);
             let (hours, minutes) = match (by.len(), by.split_once(':')) {
@@ -128,15 +133,16 @@ fn moment(text: &str) -> Option<chrono::NaiveDateTime> {
             if hours > 14 || minutes > 59 {
                 return None;
             }
-            (&rest[..at], sign * (i64::from(hours) * 60 + i64::from(minutes)))
+            (&rest[..at], sign * (i64::from(hours) * 60 + i64::from(minutes)), true)
         }
-        None => (rest, 0),
+        None => (rest, 0, false),
     };
     let rest = rest.split('.').next().unwrap_or("");
     let time = chrono::NaiveTime::parse_from_str(rest, "%H:%M:%S")
         .or_else(|_| chrono::NaiveTime::parse_from_str(rest, "%H:%M"))
         .ok()?;
-    Some(day.and_time(time) - chrono::Duration::minutes(ahead))
+    let timed = placed || !(time.minute() == 0 && time.second() == 0 && (time.hour() == 0 || time.hour() == 12));
+    Some((day.and_time(time) - chrono::Duration::minutes(ahead), timed))
 }
 
 fn holds(answer: &SqlAnswer, column: usize) -> Holds {
@@ -158,9 +164,10 @@ fn holds(answer: &SqlAnswer, column: usize) -> Holds {
 /// A value as the person reads it. The box keeps no locale: a number is
 /// written whole or with two decimals, a day as `4 Nov`, with its year
 /// when that is not this one and its time when it has one. A day without
-/// a time is kept at noon, so noon and midnight are left out.
+/// a time is kept at noon, so noon and midnight are left out unless they
+/// were written with an offset of their own.
 fn written(value: &Value, offset_min: i64, year: i32) -> String {
-    use chrono::{Datelike, Timelike};
+    use chrono::Datelike;
     match value {
         Value::Null => "\u{2014}".into(),
         Value::Number(n) => match n.as_f64() {
@@ -169,8 +176,7 @@ fn written(value: &Value, offset_min: i64, year: i32) -> String {
             None => n.to_string(),
         },
         Value::String(s) => match moment(s) {
-            Some(at) => {
-                let timed = !(at.minute() == 0 && at.second() == 0 && (at.hour() == 0 || at.hour() == 12));
+            Some((at, timed)) => {
                 let at = if timed { at + chrono::Duration::minutes(offset_min) } else { at };
                 let mut out = at.format("%-d %b").to_string();
                 if at.year() != year {
@@ -381,6 +387,18 @@ mod tests {
         assert_eq!(shown("2026-11-04T23:30:00-05"), "5 Nov 05:30");
         assert_eq!(shown("2026-11-04T09:30:00Z"), "4 Nov 10:30");
         assert_eq!(shown("2026-11-04"), "4 Nov");
+        // A time that comes to midnight or noon in UTC is still a time.
+        assert_eq!(shown("2026-11-04T01:00:00+01:00"), "4 Nov 01:00");
+        assert_eq!(shown("2026-11-04T14:00:00+02:00"), "4 Nov 13:00");
+        assert_eq!(shown("2026-11-04T00:00:00+00:00"), "4 Nov 01:00");
+        // The person is at UTC-5: the day rolls back.
+        let west = |text: &str| written(&json!(text), -300, 2026);
+        assert_eq!(west("2026-11-04T01:00:00+01:00"), "3 Nov 19:00");
+        assert_eq!(west("2026-01-01T03:00:00+03:00"), "31 Dec 2025 19:00");
+        // A day written as midnight or noon stays that day wherever the person is.
+        assert_eq!(west("2026-11-04T00:00:00Z"), "4 Nov");
+        assert_eq!(west("2026-11-04 00:00:00"), "4 Nov");
+        assert_eq!(west("2026-11-04T12:00:00.000Z"), "4 Nov");
         // Not a time: left as it is written.
         assert_eq!(shown("2026-11-04T09:30+99:00"), "2026-11-04T09:30+99:00");
         assert_eq!(shown("2026-11-04 to 2026-11-09"), "2026-11-04 to 2026-11-09");
