@@ -615,9 +615,16 @@ impl SpriteMcp {
         caller.store.ask_sql(sql, &kinds, &caller.readable())
     }
 
-    fn query(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+    fn query(&self, caller: &Caller, args: &Map<String, Value>, sources: &mut Vec<String>) -> ToolResult {
         let sql = arg_str(args, "sql")?;
-        let answer = self.asked(caller, sql).map_err(|e| e.to_string())?;
+        let answer = self.asked(caller, sql).map_err(|e| {
+            if e.is::<crate::store::WhileRunning>() {
+                crate::show::FAILED.into()
+            } else {
+                e.to_string()
+            }
+        })?;
+        *sources = answer.sources;
         let mut out = json!({ "columns": answer.columns, "rows": answer.rows });
         if answer.more {
             out["note"] = json!(format!(
@@ -676,7 +683,7 @@ impl SpriteMcp {
         Ok(json!({ "table": name, "added": added, "changed": changed, "rows": caller.store.table(name).ok().flatten().map_or(0, |t| t.rows) }))
     }
 
-    fn search(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+    fn search(&self, caller: &Caller, args: &Map<String, Value>, sources: &mut Vec<String>) -> ToolResult {
         let query = args.get("query").and_then(Value::as_str).unwrap_or("");
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
         let item_kinds = caller.readable_items(&self.hub);
@@ -716,6 +723,7 @@ impl SpriteMcp {
             hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
         }
         hits.truncate(limit);
+        sources.extend(hits.iter().map(|h| h.source.clone()));
         let results: Vec<Value> = hits
             .iter()
             .map(|h| {
@@ -1297,12 +1305,12 @@ impl SpriteMcp {
     fn built_in(&self, caller: &Caller, tool: &str, args: &Map<String, Value>) -> ToolResult {
         match tool {
             "schema" => self.schema(caller),
-            "search" => self.search(caller, args),
+            "search" => self.search(caller, args, &mut Vec::new()),
             "get" => self.get(caller, args),
             "save" => self.save(caller, args),
             "update" => self.update(caller, args),
             "sources" => self.sources(caller),
-            "query" => self.query(caller, args),
+            "query" => self.query(caller, args, &mut Vec::new()),
             "table_define" => self.table_define(caller, args),
             "table_put" => self.table_put(caller, args),
             "refresh" => self.refresh(caller, args),
@@ -1446,6 +1454,7 @@ struct Talk<'a> {
     effort: &'a str,
     /// Told before the tools of a turn are used and after each of them:
     /// all it used so far, and what the model says it is doing now.
+    seq: Option<u64>,
     seen: Option<SeenFn<'a>>,
     /// When the box works by itself: how it tells the person something,
     /// given a title and the words. Offered as the tool `tell`.
@@ -1772,6 +1781,8 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                         said
                     })
                 }
+            } else if graph && name == "about" && crate::privacy::restricted(&store) {
+                Err("The graph can include private sources.".into())
             } else if graph && name == "about" {
                 crate::graph::about(&store, &word("who")).map_err(|e| e.to_string())
             } else if talk.writes && name == "fact_save" {
@@ -1814,6 +1825,35 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 }
             } else if let Some((_, plugin, action, source)) = plugin_tools.iter().find(|(tool, ..)| *tool == name) {
                 act(&hub, &caller, plugin, source, action, &args).await.map(Value::String)
+            } else if own.contains(&name) && matches!(name.as_str(), "search" | "query" | "get") {
+                let (reader, user, tool, input) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
+                let read = tokio::task::spawn_blocking(move || {
+                    let mut ids = Vec::new();
+                    let value = match tool.as_str() {
+                        "query" => reader.query(&user, &input, &mut ids)?,
+                        "search" => reader.search(&user, &input, &mut ids)?,
+                        _ => {
+                            let v = reader.get(&user, &input)?;
+                            if let Some(id) = v["source"].as_str() {
+                                ids.push(id.to_owned());
+                            }
+                            v
+                        }
+                    };
+                    Ok::<_, String>((ids, value))
+                })
+                .await
+                .unwrap_or_else(|_| Err("read failed".into()));
+                match read {
+                    Err(e) => Err(e),
+                    Ok((ids, value)) => crate::privacy::gate(&store, &hub, talk.seq, ids, value, &name, &args)
+                        .await
+                        .map(|(said, card)| {
+                            filled = card;
+                            said
+                        })
+                        .map_err(|_| "Cannot read private data without permission.".into()),
+                }
             } else if own.contains(&name) {
                 let (sprite, caller, tool, call_args) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
                 tokio::task::spawn_blocking(move || sprite.built_in(&caller, &tool, &call_args))
@@ -1923,6 +1963,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         show: false,
         turns: ASK_TURNS,
         effort: "low",
+        seq: None,
         seen: None,
         tell: None,
     };
@@ -1993,6 +2034,7 @@ pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[spr
         show: false,
         turns: ASK_TURNS,
         effort: "low",
+        seq: None,
         seen: None,
         tell: None,
     };
@@ -2046,6 +2088,7 @@ pub async fn chat(
     person_id: &str,
     store: Arc<Store>,
     said: &[Said],
+    seq: u64,
     seen: impl Fn(&[Step], &str) + Send + Sync,
 ) -> Result<(String, Vec<Step>), String> {
     let system = format!(
@@ -2152,6 +2195,7 @@ pub async fn chat(
         show: true,
         turns: CHAT_TURNS,
         effort: "medium",
+        seq: Some(seq),
         seen: Some(&seen),
         tell: None,
     };
@@ -2201,6 +2245,7 @@ pub async fn round(
         show: false,
         turns: ROUND_TURNS,
         effort: "low",
+        seq: None,
         seen: None,
         tell: Some(&tell),
     };

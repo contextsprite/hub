@@ -1,6 +1,6 @@
 # Show without reading: the model writes a query, the box answers
 
-Status: the owner decided on 2026-12-24 to build this as a two-week trial. Step 1 is built: `show` and `shape` in chat (`crates/sprited/src/show.rs`, wired in `talk` in `mcp.rs`), with the proof over the whole exchange in `crates/sprited/tests/show.rs`. Privacy mode (asking before rows are sent) is not built; it is the next step. Masking and the local model are not part of this.
+Status: the owner decided on 2026-12-24 to build this as a two-week trial. Step 1 is built: `show` and `shape` in chat (`crates/sprited/src/show.rs`, wired in `talk` in `mcp.rs`), with the proof over the whole exchange in `crates/sprited/tests/show.rs`. Step 2 adds per-source privacy questions in chat. Masking and the local model are not part of this.
 
 ## What is built
 
@@ -64,7 +64,7 @@ An unknown placeholder is shown as a dash and the card still appears. The model'
 
 The model decides, by which tool it picks. The system prompt says: use `show` when the person wants to see something that a query answers; use `query` when you must reason about the rows yourself.
 
-The proposed rule for reading: in a conversation where privacy mode is on, `query`, `search` and `get` on source data ask first. The person sees, in the chat:
+Privacy defaults off. A signed device reads `privacy` on each source and sets it with POST `/v1/sources/{id}` and `{"privacy":true}`. Chat asks before returning private `query`, `search` or `get` results. SQL includes all sources contributing to any referenced item type, even if a filter might exclude one. The count covers returned rows, including aggregate rows. The person sees, in the chat:
 
 > To answer this I need to read the rows themselves: about 14 payments from November and December. They would be sent to Claude. **Send them** · **Just show me**
 
@@ -105,3 +105,9 @@ A fair trial: two weeks with the owner, privacy mode on, `show` offered. Count f
 - Is the category list an acceptable leak, or should value lists be off until masking is in?
 - Should privacy mode be per conversation, per source, or a setting for the whole box?
 - Is "nothing matched" worth its one bit? Without it the model cannot retry a blind `LIKE`.
+
+## Step 2 protocol and unattended reads
+
+On a thinking chat message with `privacy: {id,text}`, display the question and two buttons. POST to `/v1/chat/privacy/{seq}` signed with `{"id":"…","send":true}` for **Send them**, false for **Just show me**. Refresh chat on success or 409 (already closed). Consent applies only to the held result. Further reads ask again. The local card uses the existing sections and rows and recalls only the tool input. Signed GET `/v1/model/privacy-trial?days=14` returns asked, send and show counts.
+
+While any source is private, rounds pause before collecting titles and workflow model steps fail closed because their prompts can already contain combined data. Local workflow steps continue. The chat graph lookup is disabled for the same reason. Direct agent grants are unchanged.

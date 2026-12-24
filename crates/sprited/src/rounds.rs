@@ -118,6 +118,9 @@ pub async fn run(hub: Arc<Hub>, person_id: String, store: Arc<Store>, why: &str)
 }
 
 async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> Result<Option<Decision>, String> {
+    if crate::privacy::restricted(&store) {
+        return Err("Rounds paused for source privacy".into());
+    }
     let looked = number(&store, LOOKED).unwrap_or(0);
     let (news, upto) = store.news_since(looked, TITLES).map_err(|e| e.to_string())?;
     let news: Vec<_> = news.into_iter().filter(|(kind, ..)| !QUIET.contains(&kind.as_str())).collect();

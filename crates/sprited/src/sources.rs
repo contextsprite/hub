@@ -809,6 +809,7 @@ impl Hub {
             Vec::new()
         };
         SourceInfo {
+            privacy: row.privacy,
             id: row.id.clone(),
             connector: row.connector.clone(),
             name: row.name.clone(),

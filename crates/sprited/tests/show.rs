@@ -58,6 +58,10 @@ async fn model(sent: Sent) -> std::net::SocketAddr {
                 // How many tools this question has used so far.
                 let used = messages.iter().rev().take_while(|m| !m["content"].is_string()).filter(|m| m["role"] == "assistant").count();
                 Json(match (said.as_str(), back.as_deref()) {
+("find fixes",None)=>uses("search",json!({"types":["location"]})),
+("read fixes",None)=>uses("query",json!({"sql":"WITH fixes AS (SELECT title FROM location) SELECT * FROM fixes"})),
+("display fixes",None)=>uses("show",json!({"title":"Visits","rows":"SELECT title FROM location"})),
+(q,None) if q.starts_with("fetch ")=>uses("get",json!({"id":q.trim_start_matches("fetch ")})),
                     (q, None) if q.contains("in November") => uses("shape", json!({})),
                     (q, Some(shape)) if q.contains("in November") && used == 1 => {
                         // It writes the query from the shape: the column and the category are in it.
@@ -321,4 +325,77 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
     for sql in ["DELETE FROM \"transaction\"", "SELECT * FROM meta"] {
         agent.refused("query", json!({ "sql": sql })).await;
     }
+}
+
+fn connectors(dir: &std::path::Path) -> String {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+    std::fs::create_dir_all(dir).unwrap();
+    for file in ["location.wasm", "location.json"] {
+        std::fs::copy(from.join(file), dir.join(file)).expect("fetch the plugins first: scripts/fetch-plugins.sh");
+    }
+    dir.to_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_reads_wait_for_one_signed_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent: Sent = Default::default();
+    let addr = model(sent.clone()).await;
+    let env = [
+        ("SPRITE_MODEL_URL", format!("http://{addr}")),
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("plugins"))),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({"key":"a-key"}))).await.0, 200);
+    let src: SourceInfo = phone.post("/v1/sources", json!({"connector":"location","name":"Travel","settings":{}})).await;
+    assert!(!src.privacy);
+    let path = format!("/v1/sources/{}", src.id);
+    assert_eq!(
+        phone
+            .send(
+                "POST",
+                &format!("{path}/items"),
+                Some(json!({"kind":"location","items":[{"id":"fix","at":1790000000,"title":"Hidden Plaza","fields":{"arrived":"Plaza"}}]}))
+            )
+            .await
+            .0,
+        200
+    );
+    say(&phone, "find fixes").await;
+    let body = sent.lock().unwrap().pop().unwrap();
+    let data: Value = serde_json::from_str(body["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"].as_str().unwrap()).unwrap();
+    let fetch = format!("fetch {}", data["results"][0]["id"].as_str().unwrap());
+    sent.lock().unwrap().clear();
+    let updated: SourceInfo = phone.post(&path, json!({"privacy":true})).await;
+    assert!(updated.privacy && phone.get::<SourceInfo>(&path).await.privacy);
+    assert_eq!(phone.send("POST", "/v1/rounds/now", Some(json!({}))).await.0, 400);
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(say(&phone, "display fixes").await.cards[0].sections[0].rows[0].title.contains("Hidden Plaza"));
+    for (question, send) in [("read fixes", false), ("find fixes", false), (fetch.as_str(), true), ("read fixes", false)] {
+        let answering = say(&phone, question);
+        let decide = async {
+            for _ in 0..200 {
+                let chat: Chat = phone.get("/v1/chat").await;
+                let m = chat.messages.last().unwrap();
+                if let Some(q) = &m.privacy {
+                    assert!(q.text.contains("about 1") && q.text.contains("Travel"));
+                    assert!(!format!("{:?}", sent.lock().unwrap()).contains("Hidden Plaza"));
+                    let url = format!("/v1/chat/privacy/{}", m.seq);
+                    let answer = json!({"id":q.id,"send":send});
+                    assert_eq!(phone.send("POST", &url, Some(answer.clone())).await.0, 200);
+                    assert_eq!(phone.send("POST", &url, Some(answer)).await.0, 409);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("no privacy question for {question}");
+        };
+        let (reply, ()) = tokio::join!(answering, decide);
+        assert_eq!(format!("{:?}", reply.cards).contains("Hidden Plaza"), !send);
+        let mut log = sent.lock().unwrap();
+        assert_eq!(format!("{log:?}").contains("Hidden Plaza"), send);
+        log.clear();
+    }
+    assert_eq!(phone.get::<Value>("/v1/model/privacy-trial").await, json!({"asked":4,"send":1,"show":3}));
 }

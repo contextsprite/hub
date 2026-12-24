@@ -908,6 +908,8 @@ pub struct LogLine {
 /// A connected source and how it is doing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceInfo {
+    #[serde(default)]
+    pub privacy: bool,
     pub id: String,
     pub connector: String,
     pub name: String,
@@ -933,6 +935,8 @@ pub struct SourceInfo {
 /// `{"room": {...}}` to allow it more room.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceChange {
+    #[serde(default)]
+    pub privacy: Option<bool>,
     #[serde(default)]
     pub paused: Option<bool>,
     #[serde(default)]
@@ -1161,6 +1165,8 @@ pub struct ChatCard {
 /// One message of the conversation between a person and their box.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<PrivacyQuestion>,
     pub seq: u64,
     pub at: u64,
     /// `you` or `sprite`.
@@ -1927,3 +1933,9 @@ mod room_tests {
 
 pub mod browser;
 pub use browser::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyQuestion {
+    pub id: String,
+    pub text: String,
+}

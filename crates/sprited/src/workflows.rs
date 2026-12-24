@@ -2103,6 +2103,7 @@ impl Hub {
     /// Ask a plugin's tool for a run and give the run its answer.
     async fn workflow_call(self: Arc<Self>, person_id: String, store: Arc<Store>, call: Call) {
         let result = match tool_of(&self, &call.tool) {
+            None if call.tool == MODEL && crate::privacy::restricted(&store) => Err("Workflow model steps paused for source privacy".into()),
             None if call.tool == MODEL => {
                 let ask: Value = serde_json::from_str(&call.input).unwrap_or_default();
                 let word = |name: &str| ask[name].as_str().unwrap_or("").to_string();

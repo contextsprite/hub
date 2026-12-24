@@ -339,6 +339,7 @@ mod tests {
 
     fn answer(columns: &[&str], rows: Value) -> SqlAnswer {
         SqlAnswer {
+            sources: vec![],
             columns: columns.iter().map(|c| c.to_string()).collect(),
             rows: serde_json::from_value(rows).unwrap(),
             more: false,

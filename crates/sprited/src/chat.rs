@@ -124,7 +124,7 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             }
         };
         let answered = tokio::select! {
-            answered = crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, seen) => Some(answered),
+            answered = crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, place.seq, seen) => Some(answered),
             _ = stopped => None,
         };
         let kept = match answered {

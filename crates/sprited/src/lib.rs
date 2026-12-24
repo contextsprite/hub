@@ -22,6 +22,7 @@ pub mod money;
 pub mod oauth;
 pub mod plugins;
 pub mod presence;
+mod privacy;
 pub mod problems;
 pub mod push;
 pub mod rounds;

@@ -134,6 +134,7 @@ const SCHEMA_VERSION: &str = "1";
 
 #[derive(Debug, Clone)]
 pub struct SourceRow {
+    pub privacy: bool,
     pub id: String,
     pub connector: String,
     pub name: String,
@@ -173,6 +174,7 @@ pub struct NoteView {
 }
 
 pub struct SearchHit {
+    pub source: String,
     pub id: String,
     pub kind: String,
     pub title: String,
@@ -224,6 +226,7 @@ impl std::error::Error for WhileRunning {
 /// What a question in SQL gave.
 #[derive(Debug, Clone)]
 pub struct SqlAnswer {
+    pub sources: Vec<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     /// There were more rows than came back.
@@ -287,6 +290,10 @@ impl Store {
         if conn.prepare("SELECT done FROM notices LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE notices ADD COLUMN done INTEGER NOT NULL DEFAULT 0;")?;
         }
+        if conn.prepare("SELECT privacy FROM sources LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE sources ADD COLUMN privacy INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS privacy_trial(day TEXT, event TEXT, n INTEGER, PRIMARY KEY(day,event))")?;
         if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
         }
@@ -582,6 +589,7 @@ impl Store {
         let mut out = Vec::new();
         let mut push = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
             let hit = SearchHit {
+                source: String::new(),
                 id: r.get(0)?,
                 kind: r.get(1)?,
                 title: r.get(2)?,
@@ -717,13 +725,13 @@ impl Store {
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let sql = if terms.is_empty() {
             format!(
-                "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at FROM items i
+                "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at,i.source FROM items i
                  WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
             )
         } else {
             values.push(Box::new(terms.join(" ")));
             format!(
-                "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at
+                "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at,i.source
                  FROM items_fts JOIN items i ON i.id = items_fts.id
                  WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
             )
@@ -737,6 +745,7 @@ impl Store {
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| v.as_ref())), |r| {
             Ok(SearchHit {
+                source: r.get(5)?,
                 id: r.get(0)?,
                 kind: r.get(1)?,
                 title: r.get(2)?,
@@ -870,11 +879,12 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT s.id, s.connector, s.name, s.settings, s.paused, s.created_at, s.last_ok, s.error,
-                    (SELECT count(*) FROM items i WHERE i.source = s.id AND i.deleted = 0), s.room
+                    (SELECT count(*) FROM items i WHERE i.source = s.id AND i.deleted = 0), s.room,s.privacy
              FROM sources s ORDER BY s.created_at",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(SourceRow {
+                privacy: r.get(10)?,
                 id: r.get(0)?,
                 connector: r.get(1)?,
                 name: r.get(2)?,
@@ -1139,6 +1149,8 @@ impl Store {
         for (name, select) in &views {
             db.execute_batch(&format!("DROP VIEW IF EXISTS temp.\"{name}\"; CREATE TEMP VIEW \"{name}\" AS {select};"))?;
         }
+        let touched = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<String>::new()));
+        let reads = touched.clone();
         let allowed = names.clone();
         let real = taken;
         db.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
@@ -1149,6 +1161,11 @@ impl Store {
                     Authorization::Allow
                 }
                 AuthAction::Read { table_name, .. } => {
+                    if table_name == "items"
+                        && let Some(kind) = ctx.accessor
+                    {
+                        reads.lock().unwrap().insert(kind.to_owned());
+                    }
                     let view = |name: &str| allowed.iter().any(|v| v == name);
                     // The store's own tables are read only through a view.
                     // A name that is no table of the store is one the
@@ -1195,7 +1212,12 @@ impl Store {
                 }
                 out.push(cells);
             }
-            Ok(SqlAnswer { columns, rows: out, more })
+            Ok(SqlAnswer {
+                sources: vec![],
+                columns,
+                rows: out,
+                more,
+            })
         })();
         let none: Option<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization> = None;
         db.authorizer(none)?;
@@ -1203,7 +1225,7 @@ impl Store {
         for name in &names {
             let _ = db.execute_batch(&format!("DROP VIEW IF EXISTS temp.\"{name}\";"));
         }
-        answer.map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
+        let mut answer = answer.map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
             Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::OperationInterrupted => {
                 anyhow!("that took too long; ask for less at a time")
             }
@@ -1219,7 +1241,16 @@ impl Store {
                 Err(e) => e,
             },
             _ => e,
-        })
+        })?;
+        if !answer.rows.is_empty() {
+            let mut stmt = db.prepare("SELECT DISTINCT source FROM items WHERE type=?1 AND deleted=0")?;
+            for kind in touched.lock().unwrap().iter() {
+                answer
+                    .sources
+                    .extend(stmt.query_map([kind], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+        }
+        Ok(answer)
     }
 
     // ---- the conversation ----
@@ -1233,6 +1264,7 @@ impl Store {
             text: r.get(3)?,
             state: r.get(4)?,
             steps: serde_json::from_value(extra["steps"].clone()).unwrap_or_default(),
+            privacy: serde_json::from_value(extra["privacy"].clone()).ok(),
             doing: extra["doing"].as_str().unwrap_or("").to_string(),
             waits: serde_json::from_value(extra["waits"].clone()).unwrap_or_default(),
             thread: r.get(6)?,
@@ -1957,7 +1989,7 @@ impl Store {
 
     // ---- workflows ----
 
-    fn changed(&self, kind: &str, id: &str, op: &str) {
+    pub(crate) fn changed(&self, kind: &str, id: &str, op: &str) {
         let _ = self.db().execute(
             "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, ?3, ?4, 'box')",
             rusqlite::params![kind, id, op, crate::now() as i64],
