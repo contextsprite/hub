@@ -20,6 +20,7 @@ pub mod model;
 pub mod money;
 pub mod oauth;
 pub mod plugins;
+pub mod presence;
 pub mod problems;
 pub mod push;
 pub mod rounds;
@@ -70,6 +71,8 @@ pub struct Config {
     /// Optional disk cache for compiled WebAssembly components (tests only).
     /// Must be owned by the host/test runner and never writable via the API.
     pub wasm_cache: Option<PathBuf>,
+    /// How long after a request a device counts as in use, in seconds.
+    pub in_use_secs: u64,
 }
 
 impl Config {
@@ -89,6 +92,7 @@ impl Config {
             plugin_index: String::new(),
             plain_connections: false,
             wasm_cache: None,
+            in_use_secs: presence::IN_USE_SECS,
         }
     }
 
@@ -115,6 +119,11 @@ impl Config {
             wasm_cache: match var("SPRITE_TEST_WASM_CACHE", "") {
                 s if s.is_empty() => None,
                 s => Some(PathBuf::from(s)),
+            },
+            in_use_secs: match var("SPRITE_TEST_IN_USE_SECS", "").as_str() {
+                "" => presence::IN_USE_SECS,
+                secs => secs.parse().context("SPRITE_TEST_IN_USE_SECS must be a number of seconds")?,
+            },
             },
         })
     }

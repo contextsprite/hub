@@ -180,11 +180,12 @@ impl Hub {
         Ok(())
     }
 
-    /// Every device of a person that gave a push token, by device id.
-    pub(crate) fn push_targets_of(&self, person_id: &str) -> Vec<(String, PushTarget)> {
+    /// Every device of a person that gave a push token, by device id, with
+    /// the last use of it that was written down.
+    pub(crate) fn push_targets_of(&self, person_id: &str) -> Vec<(String, PushTarget, u64)> {
         let db = self.db();
         let Ok(mut stmt) = db.prepare(
-            "SELECT p.device_id, p.platform, p.token, p.environment FROM push_targets p
+            "SELECT p.device_id, p.platform, p.token, p.environment, d.last_used FROM push_targets p
              JOIN devices d ON d.id = p.device_id AND d.revoked = 0 WHERE d.person_id = ?1 AND p.token != ''",
         ) else {
             return Vec::new();
@@ -195,7 +196,7 @@ impl Hub {
                 token: r.get(2)?,
                 environment: r.get(3)?,
             };
-            Ok((r.get::<_, String>(0)?, target))
+            Ok((r.get::<_, String>(0)?, target, r.get::<_, i64>(4)? as u64))
         });
         rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
     }

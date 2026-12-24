@@ -35,10 +35,11 @@ pub async fn wake(hub: &Hub, kind: &str) -> usize {
     send(hub, targets, kind, None).await
 }
 
-/// Tell a person's phones the box has a notice for them. The push names
-/// the notice by number; the phone asks the box for its words.
+/// Tell a person the box has a notice for them: on the device they are
+/// using, or on all their devices when they are using none. The push names
+/// the notice by number; the device asks the box for its words.
 pub async fn news(hub: &Hub, person_id: &str, notice: u64) -> usize {
-    send(hub, hub.push_targets_of(person_id), "news", Some(notice)).await
+    send(hub, hub.news_targets_of(person_id), "news", Some(notice)).await
 }
 
 async fn send(hub: &Hub, targets: Vec<(String, sprite_proto::PushTarget)>, kind: &str, notice: Option<u64>) -> usize {

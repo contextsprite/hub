@@ -86,6 +86,10 @@ pub struct Hub {
     pub(crate) sources_kick: tokio::sync::Notify,
     /// Notices not yet announced on their person's phones: (person, number).
     pub(crate) news: Mutex<Vec<(String, u64)>>,
+    /// When each device was last used, as seen since this start.
+    pub(crate) used: Mutex<HashMap<String, crate::presence::Used>>,
+    /// How long after a request a device counts as in use.
+    pub(crate) in_use_secs: u64,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -116,6 +120,10 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS push_targets (device_id TEXT PRIMARY KEY, platform TEXT NOT NULL, token TEXT NOT NULL,
                environment TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);",
         )?;
+        // Boxes made before a device's last use was kept.
+        if db.prepare("SELECT last_used FROM devices LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0")?;
+        }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
             None => {
@@ -123,6 +131,13 @@ impl Hub {
                 meta_set(&db, "box_id", &id)?;
                 id
             }
+        };
+        // The last use of each device that the box wrote down before this
+        // start: it does not write one again within the same minute.
+        let used: HashMap<String, crate::presence::Used> = {
+            let mut stmt = db.prepare("SELECT id, last_used FROM devices WHERE last_used > 0")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, crate::presence::Used::stored(r.get::<_, i64>(1)? as u64))))?;
+            rows.collect::<rusqlite::Result<_>>()?
         };
         let (boot_secret, boot_public) = sprite_proto::seal::sealing_keypair();
         let hub = Hub {
@@ -163,6 +178,8 @@ impl Hub {
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
             news: Mutex::new(Vec::new()),
+            used: Mutex::new(used),
+            in_use_secs: config.in_use_secs,
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),
