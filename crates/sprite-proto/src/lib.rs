@@ -4,8 +4,11 @@
 //! The box address and its certificate fingerprint come from the claim link
 //! or QR code, and the app pins that certificate.
 
+pub mod join;
 pub mod seal;
 pub mod update;
+
+pub use join::*;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -88,6 +91,11 @@ impl DeviceKey {
         b64(self.0.verifying_key().as_bytes())
     }
 
+    /// A signature over a message that is not a request (see `join`).
+    pub fn sign_message(&self, message: &[u8]) -> String {
+        b64(&self.0.sign(message).to_bytes())
+    }
+
     /// The value of the signature header for one request.
     pub fn sign(&self, method: &str, path_and_query: &str, time: u64, body: &[u8]) -> String {
         b64(&self.0.sign(signing_input(method, path_and_query, time, body).as_bytes()).to_bytes())
@@ -104,6 +112,13 @@ pub fn verify_request(public_b64: &str, method: &str, path_and_query: &str, time
     let sig: [u8; 64] = unb64(signature_b64)?.try_into().map_err(|_| ProtoError::Signature)?;
     key.verify(signing_input(method, path_and_query, time, body).as_bytes(), &Signature::from_bytes(&sig))
         .map_err(|_| ProtoError::Signature)
+}
+
+pub fn verify_message(public_b64: &str, message: &[u8], signature_b64: &str) -> Result<(), ProtoError> {
+    let key: [u8; 32] = unb64(public_b64)?.try_into().map_err(|_| ProtoError::KeyLength)?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| ProtoError::KeyLength)?;
+    let sig: [u8; 64] = unb64(signature_b64)?.try_into().map_err(|_| ProtoError::Signature)?;
+    key.verify(message, &Signature::from_bytes(&sig)).map_err(|_| ProtoError::Signature)
 }
 
 /// What the claim link and QR code in the box's log carry.
@@ -185,6 +200,11 @@ pub struct ClaimRequest {
     pub person_name: String,
     pub device_name: String,
     pub device_key: String,
+    /// The public half of the person key, when the device carries one in
+    /// its synced keychain: it lets the person's other devices join by
+    /// themselves. Empty for none.
+    #[serde(default)]
+    pub person_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +235,10 @@ pub struct Status {
     /// Empty while locked.
     pub person_name: String,
     pub role: String,
+    /// The person has a person key on the box: their other devices can
+    /// join through their synced keychain.
+    #[serde(default)]
+    pub person_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,6 +493,12 @@ pub struct DeviceInfo {
     /// Whether this is the device asking.
     #[serde(default)]
     pub this: bool,
+    /// How it came in: `claim`, `code` or `icloud`.
+    #[serde(default)]
+    pub how: String,
+    /// Whether it holds a lease, so it can open the box after a restart.
+    #[serde(default)]
+    pub leased: bool,
 }
 
 /// The push relay's answer, also to `GET /v1/net`.

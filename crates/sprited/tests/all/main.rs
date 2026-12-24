@@ -13,6 +13,7 @@ mod chat;
 mod chores;
 mod cloud_assistant;
 mod container;
+mod devices;
 mod files;
 mod home_assistant_source;
 mod leave_on_time;

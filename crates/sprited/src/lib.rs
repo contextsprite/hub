@@ -7,6 +7,7 @@ pub mod browser;
 pub mod calendar;
 pub mod chat;
 pub mod day;
+pub mod devices;
 pub mod files;
 pub mod goals;
 pub mod graph;

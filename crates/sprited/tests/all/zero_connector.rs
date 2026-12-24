@@ -39,6 +39,7 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
         person_name: "x".into(),
         device_name: "x".into(),
         device_key: DeviceKey::generate().public_b64(),
+        person_key: String::new(),
     };
     let resp = probe.post(format!("https://{addr}/v1/claim")).json(&wrong).send().await.unwrap();
     assert_eq!(resp.status(), 403, "a wrong code is refused");
@@ -343,6 +344,7 @@ async fn five_wrong_codes_pause_claiming() {
         person_name: "x".into(),
         device_name: "x".into(),
         device_key: DeviceKey::generate().public_b64(),
+        person_key: String::new(),
     };
     for _ in 0..5 {
         assert_eq!(probe.post(&url).json(&req).send().await.unwrap().status(), 403);

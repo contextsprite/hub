@@ -522,6 +522,7 @@ mod tests {
                 person_name: "Person".into(),
                 device_name: "Phone".into(),
                 device_key: key.public_b64(),
+                person_key: String::new(),
             })
             .unwrap();
         let store = hub.store(&claim.person_id).unwrap();
