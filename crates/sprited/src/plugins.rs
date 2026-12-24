@@ -189,13 +189,11 @@ impl Hub {
         self.plugin_try(id, &wasm).await?;
         {
             let _one = self.connectors.publishing();
-            let dir = &self.connectors.dir;
-            std::fs::create_dir_all(dir)?;
-            for (name, bytes) in [(format!("{id}.wasm"), &wasm), (format!("{id}.json"), &manifest)] {
-                let part = dir.join(format!(".{name}.part"));
-                std::fs::write(&part, bytes)?;
-                std::fs::rename(&part, dir.join(name))?;
-            }
+            // The two together or neither: when this fails, what was
+            // installed is still what runs.
+            self.connectors
+                .index_publish(id, &manifest, &wasm)
+                .with_context(|| format!("{id} could not be installed"))?;
         }
         self.plugin_kept(id);
         println!("sprited: installed plugin {id} {}", info.version);
@@ -311,7 +309,8 @@ impl Hub {
     /// The index's: the manifest first, so what is left of it is not
     /// listed or run, and removing again deletes the rest.
     fn plugin_delete(&self, id: &str) -> Result<bool> {
-        let mut removed = false;
+        // An update of it that was cut short goes too, and is not finished later.
+        let mut removed = self.connectors.index_discard(id)?;
         for name in [format!("{id}.json"), format!("{id}.wasm")] {
             match std::fs::remove_file(self.connectors.dir.join(&name)) {
                 Ok(()) => removed = true,
