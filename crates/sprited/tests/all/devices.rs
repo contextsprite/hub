@@ -1,7 +1,9 @@
 //! One person's Sprite on several devices: a second device joins with a
 //! code made on the first, or through the person key a synced keychain
 //! carries; the box hands it the keys once; either device opens the box
-//! after a restart; a device that is taken off can do nothing more.
+//! after a restart; a device that is taken off can do nothing more. With
+//! "Ask me on another device first" on, one that comes through the person
+//! key waits until another device allows it.
 
 use serde_json::{Value, json};
 use sprite_proto::*;
@@ -249,5 +251,196 @@ async fn either_leased_device_opens_a_restarted_box() {
             .await
             .iter()
             .any(|d| d.device_id == desktop.device_id)
+    );
+}
+
+/// A claimed box whose person has a person key and has switched "Ask me on
+/// another device first" on.
+async fn asking(dir: &std::path::Path, env: &[(&str, String)]) -> (BoxProc, Phone, Info, DeviceKey) {
+    let sprite = BoxProc::start_with(SPRITED, dir, env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
+    (sprite, phone, info, person)
+}
+
+/// The notice that asks about a device, if the person can still answer it.
+async fn question(phone: &Phone, device_id: &str) -> Option<Notice> {
+    let notices: Vec<Notice> = phone.get("/v1/notices").await;
+    notices.into_iter().find(|n| n.run == format!("{DEVICE_ASK_RUN}{device_id}"))
+}
+
+fn waits(answer: &(u16, Value)) -> bool {
+    answer.0 == 403 && answer.1["state"] == STATE_WAITING
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asked_first_a_device_waits_until_another_allows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sprite, phone, info, person) = asking(dir.path(), &[]).await;
+    assert!(phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+
+    let mut mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .expect("it is taken as waiting");
+    assert!(mac.data_key.is_empty() && mac.household_key.is_empty(), "a waiting device gets no keys");
+
+    // Everything it signs is refused, in a way it can tell from "removed".
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    assert!(waits(&mac.send("GET", "/v1/keys", None).await));
+    assert!(waits(&mac.send("GET", "/v1/notes", None).await));
+    assert!(waits(&mac.send("GET", "/v1/lease", None).await));
+    assert!(waits(&mac.send("POST", "/v1/devices/join", Some(json!({}))).await));
+    // It cannot allow itself, and a request it did not sign says nothing.
+    assert!(waits(&mac.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await));
+    let forged = Phone {
+        key: DeviceKey::generate(),
+        ..Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Pad")
+            .await
+            .unwrap()
+    };
+    assert_eq!(forged.send("GET", "/v1/status", None).await.0, 401);
+
+    // The phone lists both as waiting and is asked about each by name.
+    let seen: Vec<DeviceInfo> = phone.get("/v1/devices").await;
+    assert_eq!(names(&seen), [("Test phone", "claim"), ("Mac", "icloud"), ("Pad", "icloud")]);
+    assert_eq!(seen.iter().map(|d| d.waiting).collect::<Vec<_>>(), [false, true, true]);
+    let asked = question(&phone, &mac.device_id).await.expect("the phone is asked");
+    assert!(asked.text.contains("Mac asks to join"), "{asked:?}");
+    assert_eq!(asked.choices, ["allow", "refuse"]);
+
+    // Allowed: a device like any other, with the keys handed over once.
+    assert_eq!(phone.send("POST", "/v1/devices/d_nobody/allow", Some(json!({}))).await.0, 404);
+    let allow = format!("/v1/devices/{}/allow", mac.device_id);
+    assert_eq!(phone.send("POST", &allow, Some(json!({}))).await.0, 200);
+    assert_eq!(phone.send("POST", &allow, Some(json!({}))).await.0, 404, "it waits no longer");
+    mac.fetch_keys().await.expect("the keys, at once");
+    assert_eq!((&mac.data_key, &mac.household_key), (&phone.data_key, &phone.household_key));
+    assert_eq!(mac.fetch_keys().await.err().unwrap().0, 410);
+    assert_eq!(mac.get::<Status>("/v1/status").await.state, BoxState::Ready);
+    assert_eq!(mac.lease("/v1/lease").await.0, 200);
+    let seen: Vec<DeviceInfo> = mac.get("/v1/devices").await;
+    assert_eq!(seen.iter().map(|d| d.waiting).collect::<Vec<_>>(), [false, false, true]);
+    // The question is gone and the usual notice stands in its place.
+    assert!(question(&phone, &mac.device_id).await.is_none());
+    let notices: Value = phone.get("/v1/notices").await;
+    assert!(notices.to_string().contains("Mac was added through iCloud"), "{notices}");
+    // The one still waiting can be allowed by the device that was just let in.
+    assert!(question(&mac, &forged.device_id).await.is_some());
+
+    // A join code is a yes already: that device is in at once.
+    let made: JoinCode = phone.post("/v1/devices/join", json!({})).await;
+    let desk = Phone::join(sprite.addr, &made.code, "Desk").await.expect("the code lets it in");
+    assert_eq!(desk.data_key, phone.data_key);
+    assert_eq!(desk.get::<Status>("/v1/status").await.state, BoxState::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_device_is_taken_off_and_waiting_ones_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sprite, phone, info, person) = asking(dir.path(), &[]).await;
+    let join = async |name: &str| Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name).await;
+
+    let mac = join("Mac").await.unwrap();
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    let refuse = format!("/v1/devices/{}/refuse", mac.device_id);
+    assert_eq!(phone.send("POST", &refuse, Some(json!({}))).await.0, 200);
+    // Refused is removed: 401 as for any device taken off, and no keys.
+    assert_eq!(mac.send("GET", "/v1/status", None).await.0, 401);
+    assert_eq!(mac.send("GET", "/v1/keys", None).await.0, 401);
+    assert_eq!(phone.send("POST", &refuse, Some(json!({}))).await.0, 404);
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await.0,
+        404
+    );
+    assert!(question(&phone, &mac.device_id).await.is_none());
+    let seen: Vec<DeviceInfo> = phone.get("/v1/devices").await;
+    assert_eq!(names(&seen), [("Test phone", "claim")]);
+
+    // A device that is in cannot be refused this way.
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/refuse", phone.device_id), Some(json!({}))).await.0,
+        404
+    );
+
+    // Waiting devices count toward the twelve.
+    for n in 0..11 {
+        join(&format!("Pad {n}")).await.expect("there is room");
+    }
+    assert_eq!(join("One too many").await.err().unwrap().0, 409);
+    assert_eq!(phone.get::<Vec<DeviceInfo>>("/v1/devices").await.iter().filter(|d| d.waiting).count(), 11);
+
+    // Asked while the data is locked: allowed there too, and the keys come
+    // once the box is open.
+    let seen: Vec<DeviceInfo> = phone.get("/v1/devices").await;
+    assert_eq!(phone.send("DELETE", &format!("/v1/devices/{}", seen[1].device_id), None).await.0, 200);
+    assert_eq!(phone.send("POST", "/v1/lock", Some(json!({}))).await.0, 200);
+    let mut late = join("Late").await.unwrap();
+    assert!(waits(&late.send("GET", "/v1/keys", None).await));
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", late.device_id), Some(json!({}))).await.0,
+        200
+    );
+    assert_eq!(late.fetch_keys().await.err().unwrap().0, 423);
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock)).await.0, 200);
+    late.fetch_keys().await.expect("the keys, once it is open");
+    assert_eq!(late.data_key, phone.data_key);
+    assert!(phone.get::<Value>("/v1/notices").await.to_string().contains("Late was added through iCloud"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_device_is_dropped_when_nobody_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ten minutes, cut to two seconds for the test.
+    let (sprite, phone, info, person) = asking(dir.path(), &[("SPRITE_TEST_ASK_SECS", "2".into())]).await;
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .unwrap();
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    assert!(question(&phone, &mac.device_id).await.is_some());
+
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(mac.send("GET", "/v1/status", None).await.0, 401, "gone, not waiting");
+    let seen: Vec<DeviceInfo> = phone.get("/v1/devices").await;
+    assert_eq!(names(&seen), [("Test phone", "claim")]);
+    assert!(question(&phone, &mac.device_id).await.is_none());
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await.0,
+        404
+    );
+
+    // It may ask again, and is asked about again.
+    let again = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .unwrap();
+    assert!(waits(&again.send("GET", "/v1/status", None).await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_switch_off_a_device_comes_in_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sprite, phone, info, person) = asking(dir.path(), &[]).await;
+    // Off by default, and off again when switched off.
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": false }))).await.0, 200);
+    assert!(!phone.get::<Status>("/v1/status").await.ask_first);
+    assert!(!phone.get::<AskFirst>("/v1/person/ask").await.ask_first);
+
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, "Mac")
+        .await
+        .unwrap();
+    assert_eq!((&mac.data_key, &mac.household_key), (&phone.data_key, &phone.household_key));
+    assert_eq!(mac.get::<Status>("/v1/status").await.state, BoxState::Ready);
+    let seen: Value = phone.get("/v1/devices").await;
+    assert!(!seen.to_string().contains("waiting"), "{seen}");
+    assert!(question(&phone, &mac.device_id).await.is_none());
+    assert!(phone.get::<Value>("/v1/notices").await.to_string().contains("Mac was added through iCloud"));
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await.0,
+        404
     );
 }

@@ -152,6 +152,11 @@ pub struct EnrolResponse {
     /// asks once with `GET /v1/keys` after it has been opened.
     #[serde(default)]
     pub keys: Option<DeviceKeys>,
+    /// The person asked to be asked first: the device is not in until one
+    /// of their other devices allows it. Its signed requests are answered
+    /// 403 with `{"state": "waiting"}` until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// The person's data key and the household key, base64. The box hands
@@ -167,6 +172,21 @@ pub struct DeviceKeys {
 pub struct PersonKey {
     pub public_key: String,
 }
+
+/// `GET` and `PUT /v1/person/ask`: whether a device that joins through the
+/// person key waits for another device to allow it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskFirst {
+    pub ask_first: bool,
+}
+
+/// What a signed request from a waiting device is answered with, as 403.
+pub const STATE_WAITING: &str = "waiting";
+/// The `run` of the notice that asks about a waiting device is this and
+/// the device's id; its choices are `allow` and `refuse`.
+pub const DEVICE_ASK_RUN: &str = "device:";
+/// How long a waiting device is kept without an answer.
+pub const DEVICE_ASK_SECS: u64 = 600;
 
 /// `PUT /v1/devices/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

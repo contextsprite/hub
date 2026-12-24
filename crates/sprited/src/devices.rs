@@ -17,14 +17,19 @@
 //! by `GET /v1/keys`, which only the holder of the device's key can sign
 //! (2). The second covers a device that joined a locked box, and one that
 //! lost the first answer.
+//!
+//! "Ask me on another device first": with that on, a device that comes in
+//! through the person key is kept as waiting. It gets no keys and its signed
+//! requests are refused until one of the person's devices allows it; refused
+//! or unanswered for ten minutes, it is gone. A join code is a yes already.
 
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use sprite_proto::{
-    DeviceKeys, EnrolRequest, EnrolResponse, JOIN_ALPHABET, JOIN_CODE_SECS, JoinCode, JoinLink, MAX_SKEW_SECS, b64, enrol_message, join_proof, join_proof_is,
-    new_id, random_bytes, unb64, verify_message,
+    DEVICE_ASK_RUN, DEVICE_ASK_SECS, DeviceKeys, EnrolRequest, EnrolResponse, JOIN_ALPHABET, JOIN_CODE_SECS, JoinCode, JoinLink, MAX_SKEW_SECS, b64,
+    enrol_message, join_proof, join_proof_is, new_id, random_bytes, unb64, verify_message,
 };
 
 use crate::hub::{Device, Hub};
@@ -41,18 +46,27 @@ struct Code {
 
 /// A device that came in while its person's data was locked: its name and
 /// the notice about it are written when the data is next opened.
-struct Waiting {
+struct Unwritten {
     person_id: String,
     device_id: String,
     name: String,
     how: &'static str,
 }
 
+/// How long a waiting device is kept without an answer.
+fn ask_secs() -> u64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(secs) = std::env::var("SPRITE_TEST_ASK_SECS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        return secs;
+    }
+    DEVICE_ASK_SECS
+}
+
 #[derive(Default)]
 pub struct Joins {
     /// One live code per person.
     codes: HashMap<String, Code>,
-    waiting: Vec<Waiting>,
+    unwritten: Vec<Unwritten>,
 }
 
 #[derive(Debug)]
@@ -170,6 +184,10 @@ impl Hub {
             _ => return Err(EnrolError::Bad("send either the proof of a join code or the person key's signature".into())),
         };
         let other = EnrolError::Other;
+        self.waiting_sweep();
+        // A join code is a yes from a device that is in; the person key
+        // alone is not one for a person who asked to be asked first.
+        let ask = how == "icloud" && self.ask_first(&person_id);
 
         let device_key = req.device_key.trim();
         let (device_id, again) = {
@@ -198,8 +216,8 @@ impl Hub {
                     }
                     let id = new_id("d");
                     db.execute(
-                        "INSERT INTO devices (id, person_id, public_key, created_at, how, keys_given) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                        params![id, person_id, device_key, now() as i64, how],
+                        "INSERT INTO devices (id, person_id, public_key, created_at, how, keys_given, waiting) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                        params![id, person_id, device_key, now() as i64, how, ask as i64],
                     )
                     .map_err(|e| other(e.into()))?;
                     (id, false)
@@ -209,8 +227,9 @@ impl Hub {
 
         if !again {
             match self.store(&person_id) {
+                Some(store) if ask => self.device_ask(&person_id, &store, &device_id, &name),
                 Some(store) => self.device_announce(&person_id, &store, &device_id, &name, how),
-                None => self.joins().waiting.push(Waiting {
+                None => self.joins().unwritten.push(Unwritten {
                     person_id: person_id.clone(),
                     device_id: device_id.clone(),
                     name,
@@ -218,21 +237,158 @@ impl Hub {
                 }),
             }
             self.bump();
+        } else if how == "code" && self.device_waits(&device_id) == Some(true) {
+            // It waited for a yes and now brings a code: that is the yes.
+            self.device_let_in(&person_id, &device_id).map_err(other)?;
         }
         // The keys are in the answer that made the device. The same request
         // sent again is answered without them: whoever repeats it need not
-        // hold the device's key.
+        // hold the device's key. A waiting device gets none: `keys_take`
+        // decides that and the count in one statement.
         let keys = if again { None } else { self.keys_take(&person_id, &device_id, 1).ok() };
+        let waiting = keys.is_none() && self.device_waits(&device_id) == Some(true);
         Ok(EnrolResponse {
             box_id: self.box_id.clone(),
             person_id,
             device_id,
             proof,
             keys,
+            waiting,
         })
     }
 
+    // ---- "Ask me on another device first" ----
+
+    pub fn ask_first(&self, person_id: &str) -> bool {
+        self.db()
+            .query_row("SELECT ask_first FROM people WHERE id = ?1", [person_id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            != 0
+    }
+
+    pub fn ask_first_set(&self, person_id: &str, on: bool) -> Result<()> {
+        self.db()
+            .execute("UPDATE people SET ask_first = ?2 WHERE id = ?1", params![person_id, on as i64])?;
+        Ok(())
+    }
+
+    /// Whether a device that is not taken off waits for a yes. `None` for
+    /// one that is gone.
+    fn device_waits(&self, device_id: &str) -> Option<bool> {
+        self.db()
+            .query_row("SELECT waiting FROM devices WHERE id = ?1 AND revoked = 0", [device_id], |r| r.get::<_, i64>(0))
+            .ok()
+            .map(|w| w != 0)
+    }
+
+    /// A waiting device by its id: what its signed requests are checked
+    /// against, so that only the device itself is told it waits.
+    pub fn device_waiting(&self, device_id: &str) -> Option<Device> {
+        self.db()
+            .query_row(
+                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0 AND waiting = 1",
+                [device_id],
+                |r| {
+                    Ok(Device {
+                        device_id: r.get(0)?,
+                        person_id: r.get(1)?,
+                        public_key: r.get(2)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Drop the devices that waited too long for an answer. Their rows go,
+    /// so the same device can ask again.
+    pub fn waiting_sweep(&self) {
+        let before = now().saturating_sub(ask_secs()) as i64;
+        let gone: Vec<(String, String)> = {
+            let db = self.db();
+            let Ok(mut stmt) = db.prepare("SELECT id, person_id FROM devices WHERE waiting = 1 AND created_at <= ?1") else {
+                return;
+            };
+            let rows = stmt.query_map([before], |r| Ok((r.get(0)?, r.get(1)?)));
+            let gone: Vec<(String, String)> = rows.map(|rows| rows.flatten().collect()).unwrap_or_default();
+            drop(stmt);
+            for (id, _) in &gone {
+                let _ = db.execute("DELETE FROM devices WHERE id = ?1 AND waiting = 1", [id]);
+            }
+            gone
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for (device_id, person_id) in &gone {
+            self.ask_close(person_id, device_id);
+        }
+        self.bump();
+    }
+
+    /// The question about a device is answered or over: it leaves the
+    /// person's dashboard and can no longer be answered.
+    fn ask_close(&self, person_id: &str, device_id: &str) {
+        self.joins().unwritten.retain(|w| w.device_id != device_id);
+        if let Some(store) = self.store(person_id) {
+            let _ = store.notices_close(&format!("{DEVICE_ASK_RUN}{device_id}"));
+        }
+    }
+
+    fn device_ask(&self, person_id: &str, store: &crate::store::Store, device_id: &str, name: &str) {
+        let _ = store.set_device_name(device_id, name);
+        let text = format!("{name} asks to join through iCloud. Allow it only if that is you. Unanswered, it is turned away after ten minutes.");
+        let choices = ["allow".to_string(), "refuse".to_string()];
+        if let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &format!("{DEVICE_ASK_RUN}{device_id}"), &choices, None) {
+            self.news.lock().unwrap().push((person_id.to_string(), seq));
+        }
+    }
+
+    /// A waiting device becomes a device like any other.
+    fn device_let_in(&self, person_id: &str, device_id: &str) -> Result<()> {
+        let changed = self.db().execute(
+            "UPDATE devices SET waiting = 0 WHERE id = ?1 AND person_id = ?2 AND waiting = 1 AND revoked = 0",
+            params![device_id, person_id],
+        )?;
+        if changed == 0 {
+            bail!("no such waiting device");
+        }
+        // With the data open it is announced now; with it locked, what was
+        // kept for the question is written as the announcement on opening.
+        if let Some(store) = self.store(person_id) {
+            let _ = store.notices_close(&format!("{DEVICE_ASK_RUN}{device_id}"));
+            let name = store.device_names().ok().and_then(|mut n| n.remove(device_id)).unwrap_or_default();
+            let name = if name.is_empty() { "A device".to_string() } else { name };
+            self.device_announce(person_id, &store, device_id, &name, "icloud");
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// One of the person's devices says yes to a waiting one. Its keys are
+    /// handed over once, as to any device: when it next asks.
+    pub fn device_allow(&self, by: &Device, device_id: &str) -> Result<()> {
+        self.waiting_sweep();
+        self.device_let_in(&by.person_id, device_id)
+    }
+
+    /// One of the person's devices says no to a waiting one: it is taken
+    /// off, and its key is not let back in.
+    pub fn device_refuse(&self, by: &Device, device_id: &str) -> Result<()> {
+        self.waiting_sweep();
+        let changed = self.db().execute(
+            "UPDATE devices SET revoked = 1, waiting = 0 WHERE id = ?1 AND person_id = ?2 AND waiting = 1 AND revoked = 0",
+            params![device_id, by.person_id],
+        )?;
+        if changed == 0 {
+            bail!("no such waiting device");
+        }
+        self.ask_close(&by.person_id, device_id);
+        self.bump();
+        Ok(())
+    }
+
     /// `step` 1 is the answer to enrolment, 2 the device's own signed fetch.
+    /// A waiting device gets the keys at neither.
     fn keys_take(&self, person_id: &str, device_id: &str, step: i64) -> std::result::Result<DeviceKeys, KeysError> {
         let data_key = self.keys.lock().unwrap().get(person_id).copied().ok_or(KeysError::Locked)?;
         let household_key = self.household_key.lock().unwrap().ok_or(KeysError::Locked)?;
@@ -240,7 +396,7 @@ impl Hub {
         // One statement: of two requests at once, one gets the keys.
         let taken = db
             .execute(
-                "UPDATE devices SET keys_given = ?2 WHERE id = ?1 AND revoked = 0 AND keys_given < ?2",
+                "UPDATE devices SET keys_given = ?2 WHERE id = ?1 AND revoked = 0 AND waiting = 0 AND keys_given < ?2",
                 params![device_id, step],
             )
             .map_err(|_| KeysError::Given)?;
@@ -269,14 +425,19 @@ impl Hub {
     /// Write down what waited for the person's data to be open.
     pub(crate) fn devices_opened(&self, person_id: &str) {
         let Some(store) = self.store(person_id) else { return };
-        let waiting: Vec<Waiting> = {
+        self.waiting_sweep();
+        let unwritten: Vec<Unwritten> = {
             let mut joins = self.joins();
-            let (mine, rest) = std::mem::take(&mut joins.waiting).into_iter().partition(|w| w.person_id == person_id);
-            joins.waiting = rest;
+            let (mine, rest) = std::mem::take(&mut joins.unwritten).into_iter().partition(|w| w.person_id == person_id);
+            joins.unwritten = rest;
             mine
         };
-        for w in waiting {
-            self.device_announce(person_id, &store, &w.device_id, &w.name, w.how);
+        for w in unwritten {
+            match self.device_waits(&w.device_id) {
+                Some(true) => self.device_ask(person_id, &store, &w.device_id, &w.name),
+                Some(false) => self.device_announce(person_id, &store, &w.device_id, &w.name, w.how),
+                None => {}
+            }
         }
     }
 
@@ -288,7 +449,7 @@ impl Hub {
         {
             let db = self.db();
             let changed = db.execute(
-                "UPDATE devices SET revoked = 1 WHERE id = ?1 AND person_id = ?2 AND revoked = 0",
+                "UPDATE devices SET revoked = 1, waiting = 0 WHERE id = ?1 AND person_id = ?2 AND revoked = 0",
                 params![device_id, by.person_id],
             )?;
             if changed == 0 {
@@ -303,8 +464,8 @@ impl Hub {
         {
             let mut joins = self.joins();
             joins.codes.retain(|_, c| c.by_device != device_id);
-            joins.waiting.retain(|w| w.device_id != device_id);
         }
+        self.ask_close(&by.person_id, device_id);
         self.used.lock().unwrap_or_else(|e| e.into_inner()).remove(device_id);
         self.bump();
         Ok(())

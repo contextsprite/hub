@@ -140,22 +140,29 @@ impl Hub {
     /// A person's devices, the one asking first. Names are filled in by
     /// whoever holds the person's store.
     pub fn devices_of(&self, person_id: &str, asking: &str) -> Vec<DeviceInfo> {
-        let rows: Vec<(String, u64, u64, String, bool)> = {
+        let rows: Vec<(String, u64, u64, String, bool, bool)> = {
             let db = self.db();
             let Ok(mut stmt) = db.prepare(
-                "SELECT d.id, d.created_at, d.last_used, d.how, EXISTS (SELECT 1 FROM leases l WHERE l.device_id = d.id)
+                "SELECT d.id, d.created_at, d.last_used, d.how, EXISTS (SELECT 1 FROM leases l WHERE l.device_id = d.id), d.waiting
                  FROM devices d WHERE d.person_id = ?1 AND d.revoked = 0 ORDER BY d.created_at, d.rowid",
             ) else {
                 return Vec::new();
             };
             let rows = stmt.query_map([person_id], |r| {
-                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             });
             rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
         };
         let mut devices: Vec<DeviceInfo> = rows
             .into_iter()
-            .map(|(device_id, created_at, written, how, leased)| {
+            .map(|(device_id, created_at, written, how, leased, waiting)| {
                 let used = self.last_used(&device_id, written).ms;
                 DeviceInfo {
                     this: device_id == asking,
@@ -166,6 +173,7 @@ impl Hub {
                     in_use: self.in_use(used),
                     how,
                     leased,
+                    waiting,
                 }
             })
             .collect();
