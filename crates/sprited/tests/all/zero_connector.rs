@@ -358,7 +358,12 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
-        if path.is_dir() { out.extend(walk(&path)) } else { out.push(path) }
+        // What holds data is folders and files; the console's socket holds none.
+        if path.is_dir() {
+            out.extend(walk(&path))
+        } else if path.is_file() {
+            out.push(path)
+        }
     }
     out
 }

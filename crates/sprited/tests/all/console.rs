@@ -243,6 +243,7 @@ async fn the_console_is_a_socket_for_the_box_account_and_not_on_https() {
 
     // With no box running there is nothing to ask.
     sprite.stop();
+    assert!(!dir.path().join("console.sock").exists(), "a box that stops takes its socket with it");
     let (code, out, err) = console(dir.path(), &["join-code"]);
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert!(err.contains("No box answers"), "{err}");

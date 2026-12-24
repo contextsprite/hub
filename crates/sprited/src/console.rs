@@ -64,9 +64,24 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 
 // ---- the box's side ----
 
+/// The socket this box listens on, to take away when it stops.
+pub struct Listening {
+    pub path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Listening {
+    /// Remove the socket, unless a box started since has put its own there.
+    pub fn close(&self) {
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Listen for console commands in the data folder. An error says why the
 /// box does not: it then runs without a console.
-pub fn listen(hub: Arc<Hub>, data_dir: &Path) -> Result<()> {
+pub fn listen(hub: Arc<Hub>, data_dir: &Path) -> Result<Listening> {
     let me = unsafe { libc::geteuid() };
     let folder = std::fs::metadata(data_dir).with_context(|| format!("look at {}", data_dir.display()))?;
     if folder.uid() != me {
@@ -76,7 +91,7 @@ pub fn listen(hub: Arc<Hub>, data_dir: &Path) -> Result<()> {
         bail!("{} can be written to by other accounts (chmod go-w it)", data_dir.display());
     }
     let path = socket_path(data_dir);
-    // One left by a box that ran here before. Nothing listens on it.
+    // One left by a box that did not stop cleanly. Nothing listens on it.
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("remove the old {}", path.display())),
         _ => {}
@@ -84,6 +99,11 @@ pub fn listen(hub: Arc<Hub>, data_dir: &Path) -> Result<()> {
     // The umask set at the start keeps it from others from the moment it is made.
     let listener = std::os::unix::net::UnixListener::bind(&path).with_context(|| format!("listen on {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let made = std::fs::symlink_metadata(&path)?;
+    let listening = Listening {
+        path,
+        file: (made.dev(), made.ino()),
+    };
     listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(listener)?;
     tokio::spawn(async move {
@@ -98,7 +118,7 @@ pub fn listen(hub: Arc<Hub>, data_dir: &Path) -> Result<()> {
             });
         }
     });
-    Ok(())
+    Ok(listening)
 }
 
 async fn serve_one(hub: Arc<Hub>, stream: tokio::net::UnixStream, me: u32) -> Result<()> {

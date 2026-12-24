@@ -299,7 +299,7 @@ is in their data). It may be left out when the box has one person.
 How it is reached. The running box listens on a Unix socket,
 `console.sock` in the data folder, mode 0600. The commands are the same
 `sprited` binary, which sends one line to that socket and prints the
-answer. The box does not listen when the data folder belongs to another
+answer. A box that stops removes the socket. The box does not listen when the data folder belongs to another
 account or can be written to by group or others, and it answers only a
 caller that runs as its own account or as root (asked of the kernel, not
 of the caller). Nothing of it is on the HTTPS API or the public listener.
