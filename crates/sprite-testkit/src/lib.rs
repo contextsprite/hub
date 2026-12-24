@@ -295,6 +295,20 @@ impl Phone {
         Ok((phone, done))
     }
 
+    /// Fetch the keys the box did not hand over when this device joined:
+    /// its data was locked then, or the device waited to be allowed. The
+    /// answer's status when the box does not give them.
+    pub async fn fetch_keys(&mut self) -> Result<(), (u16, Value)> {
+        let (status, body) = self.send("GET", "/v1/keys", None).await;
+        if status != 200 {
+            return Err((status, body));
+        }
+        let keys: DeviceKeys = serde_json::from_value(body).unwrap();
+        self.data_key = keys.data_key;
+        self.household_key = keys.household_key;
+        Ok(())
+    }
+
     /// The same phone, talking to the box at the address it restarted on.
     pub fn at(self, addr: SocketAddr, cert_pem: &str) -> Self {
         Phone {

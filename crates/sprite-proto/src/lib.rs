@@ -239,6 +239,10 @@ pub struct Status {
     /// join through their synced keychain.
     #[serde(default)]
     pub person_key: bool,
+    /// "Ask me on another device first" is on: a device that joins through
+    /// the person key waits until one of the person's devices allows it.
+    #[serde(default)]
+    pub ask_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +503,10 @@ pub struct DeviceInfo {
     /// Whether it holds a lease, so it can open the box after a restart.
     #[serde(default)]
     pub leased: bool,
+    /// It joined through the person key and waits for another device to
+    /// allow it (`POST /v1/devices/{id}/allow`) or refuse it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// The push relay's answer, also to `GET /v1/net`.

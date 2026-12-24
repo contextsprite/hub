@@ -134,6 +134,16 @@ impl Hub {
                  ALTER TABLE people ADD COLUMN person_key TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        // Boxes made before a person could ask to be asked first.
+        if db.prepare("SELECT waiting FROM devices LIMIT 0").is_err() {
+            db.execute_batch(
+                "ALTER TABLE devices ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        // A device that waited for a yes when the box stopped asks again:
+        // its name and the question about it were kept in memory only.
+        db.execute("DELETE FROM devices WHERE waiting = 1", [])?;
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
             None => {
@@ -337,7 +347,7 @@ impl Hub {
         Ok(self
             .db()
             .query_row(
-                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0",
+                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0 AND waiting = 0",
                 [device_id],
                 |r| {
                     Ok(Device {

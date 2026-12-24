@@ -2210,6 +2210,14 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// What was asked under this name is answered or over: its notices
+    /// are done with and offer no answers any more.
+    pub fn notices_close(&self, run: &str) -> Result<()> {
+        self.notices_done_for(run, false, &[])?;
+        self.db().execute("UPDATE notices SET choices = '' WHERE run = ?1", [run])?;
+        Ok(())
+    }
+
     /// The person answered a run, or it ended: what it said before is
     /// done with, all of it or only what asked for an answer. `keep`
     /// are the notices it has only just sent.
@@ -2248,7 +2256,8 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT seq, at, title, text, by, run,
-                    CASE WHEN EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0) THEN choices ELSE '' END, map, done
+                    CASE WHEN notices.run LIKE 'device:%' OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0)
+                         THEN choices ELSE '' END, map, done
              FROM notices ORDER BY seq DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {

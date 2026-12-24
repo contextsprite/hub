@@ -2,8 +2,9 @@
 
 Status: agreed on 2026-12-24, with every recommendation below taken as written. The
 box's side (cards 1 to 3 and 6) is built: join code, enrolment by code and by the
-person key, keys handed over once, list, rename and remove. "Ask me on another device
-first" (question 2) and the console join code (question 8) are not built yet.
+person key, keys handed over once, list, rename and remove, and "Ask me on another
+device first" (question 2; see "Joining through the person key"). The console join
+code (question 8) is not built yet.
 
 Changed after review of the built code (2026-12-24):
 - Wrong join-code proofs are not counted. A proof does not say which code it
@@ -211,7 +212,27 @@ What happens:
 5. The device makes its own lease.
 
 With "Ask me on another device first" on, step 3 leaves the row waiting and
-the notice carries Allow and Refuse.
+the notice carries Allow and Refuse. As built:
+
+- The switch is per person and off by default: `GET` and `PUT /v1/person/ask`
+  with `{"ask_first": true}`, signed as any request. `GET /v1/status` says
+  `ask_first`.
+- The answer to `POST /v1/enrol` then says `waiting: true` and carries no
+  keys. Every signed request from the device is answered 403 with
+  `{"state": "waiting"}`, which is not the 401 a removed device gets; the
+  device shows "waiting for your other device" and asks `GET /v1/keys` until
+  it is given them (or 423 while the data is locked, or 401 once it is gone).
+- The person's other devices get the notice "Allow a new device?" naming it.
+  Its `run` is `device:<device id>` and its choices are `allow` and `refuse`;
+  the answer goes to `POST /v1/devices/{id}/allow` or `.../refuse`, signed
+  by a device that is in. Allow makes it a device like any other and writes
+  the usual "was added" notice; refuse takes it off like a removal, so its
+  key is not let back in.
+- A waiting device counts toward the 12, is listed by `GET /v1/devices`
+  with `waiting: true`, and is dropped after ten minutes without an answer;
+  the same device may then ask again. A restart of the box drops it too.
+- A join code is a yes from a device that is in: joining with one is never
+  made to wait, also for a device that was waiting.
 
 **Where the person key comes from.** A new claim sends its public half with
 the claim. An existing phone makes one after the update and registers it
