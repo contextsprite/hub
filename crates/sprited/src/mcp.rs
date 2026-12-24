@@ -1433,11 +1433,14 @@ struct Talk<'a> {
     effort: &'a str,
     /// Told before the tools of a turn are used and after each of them:
     /// all it used so far, and what the model says it is doing now.
-    seen: Option<&'a (dyn Fn(&[Step], &str) + Send + Sync)>,
+    seen: Option<SeenFn<'a>>,
     /// When the box works by itself: how it tells the person something,
     /// given a title and the words. Offered as the tool `tell`.
-    tell: Option<&'a (dyn Fn(&str, &str) -> Result<String, String> + Send + Sync)>,
+    tell: Option<TellFn<'a>>,
 }
+
+type SeenFn<'a> = &'a (dyn Fn(&[Step], &str) + Send + Sync);
+type TellFn<'a> = &'a (dyn Fn(&str, &str) -> Result<String, String> + Send + Sync);
 
 /// The person's local time now, written as if UTC, without the Z.
 fn local_now(store: &Store) -> String {
@@ -1751,7 +1754,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 }
             } else if let Some((_, plugin, action, source)) = plugin_tools.iter().find(|(tool, ..)| *tool == name) {
                 act(&hub, &caller, plugin, source, action, &args).await.map(Value::String)
-            } else if own.iter().any(|tool| *tool == name) {
+            } else if own.contains(&name) {
                 let (sprite, caller, tool, call_args) = (sprite.clone(), caller.clone(), name.clone(), args.clone());
                 tokio::task::spawn_blocking(move || sprite.built_in(&caller, &tool, &call_args))
                     .await

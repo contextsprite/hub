@@ -84,10 +84,10 @@ impl Hub {
         if self.plugin_index.is_empty() {
             bail!("this box has no index of plugins set");
         }
-        if let Some((at, entries)) = self.plugin_index_seen.lock().unwrap().as_ref() {
-            if at.elapsed() < Duration::from_secs(60) {
-                return Ok(entries.clone());
-            }
+        if let Some((at, entries)) = self.plugin_index_seen.lock().unwrap().as_ref()
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(entries.clone());
         }
         let body = self
             .plugin_fetch(&self.plugin_index, 1 << 20)
@@ -144,7 +144,7 @@ impl Hub {
                 }
             }
         }
-        plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        plugins.sort_by_key(|a| a.name.to_lowercase());
         PluginList { plugins, problem }
     }
 
