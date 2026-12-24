@@ -22,6 +22,8 @@ const MOST_VALUE: usize = 24;
 
 pub const SHOWN: &str = "shown";
 pub const NOTHING: &str = "nothing matched";
+/// All that is said of a query that failed while it ran over the rows.
+pub const FAILED: &str = "the query failed while it ran; why is not told, as that could quote a row. Check each function and what it is given.";
 
 /// The two tools, as offered to the model in a conversation.
 pub fn tools() -> [Value; 2] {
@@ -101,7 +103,9 @@ enum Holds {
     Nothing,
 }
 
-/// A day, or a day and a time, as SQLite and the sources write them.
+/// A day, or a day and a time, as SQLite and the sources write them, in
+/// UTC: a time written with its own offset (`+02:00`, `-0500`) is moved
+/// by it. A day without a time is kept at noon.
 fn moment(text: &str) -> Option<chrono::NaiveDateTime> {
     let text = text.trim().trim_end_matches('Z');
     if text.len() < 10 || !text.is_char_boundary(10) {
@@ -112,11 +116,27 @@ fn moment(text: &str) -> Option<chrono::NaiveDateTime> {
     if rest.is_empty() {
         return day.and_hms_opt(12, 0, 0);
     }
-    let rest = rest.split(['.', '+']).next().unwrap_or("");
+    let (rest, ahead) = match rest.find(['+', '-']) {
+        Some(at) => {
+            let (sign, by) = (if rest[at..].starts_with('-') { -1 } else { 1 }, &rest[at + 1..]);
+            let (hours, minutes) = match (by.len(), by.split_once(':')) {
+                (_, Some((hours, minutes))) => (hours, minutes),
+                (4, None) if by.is_ascii() => by.split_at(2),
+                _ => (by, "0"),
+            };
+            let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
+            if hours > 14 || minutes > 59 {
+                return None;
+            }
+            (&rest[..at], sign * (i64::from(hours) * 60 + i64::from(minutes)))
+        }
+        None => (rest, 0),
+    };
+    let rest = rest.split('.').next().unwrap_or("");
     let time = chrono::NaiveTime::parse_from_str(rest, "%H:%M:%S")
         .or_else(|_| chrono::NaiveTime::parse_from_str(rest, "%H:%M"))
         .ok()?;
-    Some(day.and_time(time))
+    Some(day.and_time(time) - chrono::Duration::minutes(ahead))
 }
 
 fn holds(answer: &SqlAnswer, column: usize) -> Holds {
@@ -349,6 +369,21 @@ mod tests {
         );
         assert_eq!((rows[1].lead.as_str(), rows[1].detail.as_str()), ("27 Nov 2025 09:05", ""));
         assert!(card.text.is_empty() && card.asked.contains("SELECT sum(1)"));
+    }
+
+    #[test]
+    fn a_time_with_its_own_offset_is_moved_by_it() {
+        // The person is at UTC+1.
+        let shown = |text: &str| written(&json!(text), 60, 2026);
+        assert_eq!(shown("2026-11-04T09:30:00+02:00"), "4 Nov 08:30");
+        assert_eq!(shown("2026-11-04 09:30+0200"), "4 Nov 08:30");
+        assert_eq!(shown("2026-11-04T09:30:00.250-05:00"), "4 Nov 15:30");
+        assert_eq!(shown("2026-11-04T23:30:00-05"), "5 Nov 05:30");
+        assert_eq!(shown("2026-11-04T09:30:00Z"), "4 Nov 10:30");
+        assert_eq!(shown("2026-11-04"), "4 Nov");
+        // Not a time: left as it is written.
+        assert_eq!(shown("2026-11-04T09:30+99:00"), "2026-11-04T09:30+99:00");
+        assert_eq!(shown("2026-11-04 to 2026-11-09"), "2026-11-04 to 2026-11-09");
     }
 
     #[test]

@@ -203,6 +203,24 @@ pub struct TableInfo {
     pub rows: u64,
 }
 
+/// A question in SQL that failed while it ran over the rows, not while
+/// it was read: what SQLite says then can quote what a row holds, such
+/// as a text used as a JSON path. It reads as the error it wraps.
+#[derive(Debug)]
+pub struct WhileRunning(pub rusqlite::Error);
+
+impl std::fmt::Display for WhileRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for WhileRunning {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 /// What a question in SQL gave.
 #[derive(Debug, Clone)]
 pub struct SqlAnswer {
@@ -1147,6 +1165,9 @@ impl Store {
         }))?;
         let started = std::time::Instant::now();
         db.progress_handler(1000, Some(move || started.elapsed() > std::time::Duration::from_secs(3)))?;
+        // Up to here an error is about the question as written; from the
+        // first row on it may be about what the rows hold.
+        let running = std::cell::Cell::new(false);
         let answer = (|| -> Result<SqlAnswer> {
             let mut stmt = db.prepare(sql)?;
             if !stmt.readonly() {
@@ -1154,6 +1175,7 @@ impl Store {
             }
             let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
             let mut rows = stmt.query([])?;
+            running.set(true);
             let mut out = Vec::new();
             let mut more = false;
             while let Some(row) = rows.next()? {
@@ -1192,6 +1214,10 @@ impl Store {
                     names.join(", ")
                 )
             }
+            _ if running.get() => match e.downcast::<rusqlite::Error>() {
+                Ok(e) => anyhow::Error::new(WhileRunning(e)),
+                Err(e) => e,
+            },
             _ => e,
         })
     }

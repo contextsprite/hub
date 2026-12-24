@@ -4,7 +4,7 @@ Status: the owner decided on 2026-12-24 to build this as a two-week trial. Step 
 
 ## What is built
 
-- `show { title, rows, totals, caption }` is offered in chat only, beside `query`. It runs through the same engine with the same limits. `totals` must return exactly one row. The card shows the first 50 rows and says how many are left out. The model is told `shown`, `nothing matched`, or what is wrong with the query.
+- `show { title, rows, totals, caption }` is offered in chat only, beside `query`. It runs through the same engine with the same limits. `totals` must return exactly one row. The card shows the first 50 rows and says how many are left out. The model is told `shown`, `nothing matched`, or what is wrong with the query. What is wrong is told only for a query that could not be read (a wrong column name); one that fails while it runs over the rows gets one fixed sentence, because SQLite's own words can quote a row then. A time written with its own offset is moved to the person's clock.
 - `shape` gives the model what it writes the query from: types, their `about` line, column names and kinds, no counts and no source names. Value lists are given only for text columns named `category`, `status`, `list`, `kind` or `state` (this fixed list is what "marked as a kind" means for now) that have at most 30 distinct values of at most 24 characters each. `schema` is unchanged and still has counts.
 - At most three `show` calls per question; a failed one counts; a fourth is refused without being run.
 - The card is the one the app already draws. It carries one new field, `asked`: the model's own call. In later turns the model is recalled that call and not the card's lines.

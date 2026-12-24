@@ -1748,7 +1748,14 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                     );
                     let year = year.get(..4).and_then(|y| y.parse::<i32>().ok()).unwrap_or(0);
                     let ran = tokio::task::spawn_blocking(move || {
-                        let ask = |sql: &str| sprite.asked(&caller, sql).map_err(|e| e.to_string());
+                        // What SQLite says of a query that failed over the rows can
+                        // quote a row: the model is told only that it failed.
+                        let ask = |sql: &str| {
+                            sprite.asked(&caller, sql).map_err(|e| match e.downcast_ref::<crate::store::WhileRunning>() {
+                                Some(_) => crate::show::FAILED.to_string(),
+                                None => e.to_string(),
+                            })
+                        };
                         if shape {
                             return sprite.schema(&caller).map(|schema| (crate::show::shape(&schema, &ask), None));
                         }

@@ -75,6 +75,15 @@ async fn model(sent: Sent) -> std::net::SocketAddr {
                         "show",
                         json!({ "title": "Energy", "rows": "SELECT title FROM \"transaction\"", "totals": "SELECT category, count(*) FROM \"transaction\" GROUP BY category" }),
                     ),
+                    // A row's text used as a JSON path: SQLite quotes it in what it says is wrong.
+                    (q, None) if q.contains("as a path") => uses(
+                        "show",
+                        json!({ "title": "Energy", "rows": "SELECT json_extract('{}', title) FROM \"transaction\" WHERE category = 'energy'" }),
+                    ),
+                    (q, None) if q.contains("path in the totals") => uses(
+                        "show",
+                        json!({ "title": "Energy", "rows": "SELECT title FROM \"transaction\"", "totals": "SELECT max(json_extract('{}', counterparty)) AS m FROM \"transaction\"" }),
+                    ),
                     // It guesses at a name until the box stops it.
                     (q, back) if q.contains("keep trying") && !back.is_some_and(|b| b.contains("the most")) => uses(
                         "show",
@@ -85,6 +94,7 @@ async fn model(sent: Sent) -> std::net::SocketAddr {
                     (_, Some("shown")) => says("Here is what went to energy."),
                     (_, Some("nothing matched")) => says("I found nothing for that."),
                     (_, Some(back)) if back.contains("the most") => says("I could not find it."),
+                    (_, Some(back)) if back.contains("failed while it ran") => says("My query failed."),
                     (_, Some(back)) if back.contains("no such column: amout") || back.contains("exactly one row") => says("My query was wrong."),
                     (_, Some(_)) => says("It was higher."),
                     (_, None) => says("Hello."),
@@ -109,6 +119,11 @@ async fn say(phone: &Phone, text: &str) -> ChatMessage {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no answer to {text:?}");
+}
+
+/// All the model is told of a query that failed over the rows.
+fn sprited_failed() -> &'static str {
+    "the query failed while it ran; why is not told, as that could quote a row. Check each function and what it is given."
 }
 
 /// What of the fixture's rows must never reach the model: names,
@@ -213,6 +228,26 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
     let answer = say(&phone, "Show energy with two rows of totals").await;
     assert_eq!((answer.text.as_str(), answer.cards.len()), ("My query was wrong.", 0));
 
+    // ---- a query that fails over the rows: SQLite would quote the row, the box does not ----
+    for (text, part) in [
+        ("Show energy with the title as a path", "`rows`"),
+        ("Show energy with a path in the totals", "`totals`"),
+    ] {
+        let answer = say(&phone, text).await;
+        assert_eq!((answer.text.as_str(), answer.cards.len()), ("My query failed.", 0));
+        let failed = sent.lock().unwrap().last().cloned().unwrap();
+        let failed = failed["messages"].as_array().unwrap().last().unwrap()["content"][0].clone();
+        assert_eq!(
+            (failed["is_error"].clone(), failed["content"].as_str().unwrap()),
+            (json!(true), format!("{part}: {}", sprited_failed()).as_str()),
+        );
+    }
+    // The same query through `query`, which may read rows, says it as before.
+    let said = agent
+        .refused("query", json!({ "sql": "SELECT json_extract('{}', title) FROM \"transaction\"" }))
+        .await;
+    assert!(said.contains("Northwind"), "{said}");
+
     // ---- at most three for one question: the fourth is not run ----
     let answer = say(&phone, "Find it, keep trying").await;
     assert_eq!((answer.text.as_str(), answer.steps.len(), answer.cards.len()), ("I could not find it.", 4, 0));
@@ -227,7 +262,7 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
     // the requests so far: the system prompt, the tools, the shape, the
     // tools' answers and the earlier turns as they are recalled.
     let all = sent.lock().unwrap().clone();
-    assert!(all.len() >= 14, "{}", all.len());
+    assert!(all.len() >= 18, "{}", all.len());
     let whole = all.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
     for value in ROW_VALUES {
         assert!(!whole.contains(value), "{value} went to the model");
@@ -275,7 +310,7 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
     };
     assert_eq!(
         (went("shown", false), went("nothing", false), went("error", false), went("shown", true)),
-        (2, 2, 2, 1),
+        (2, 2, 4, 1),
         "{counts}"
     );
     for value in ROW_VALUES {
