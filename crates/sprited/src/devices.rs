@@ -244,12 +244,13 @@ impl Hub {
             // It waited for a yes and now brings a code: that is the yes.
             self.device_let_in(&person_id, &device_id).map_err(other)?;
         }
+        let waiting = self.device_waits(&device_id) == Some(true);
         // The keys are in the answer that made the device. The same request
         // sent again is answered without them: whoever repeats it need not
-        // hold the device's key. A waiting device gets none: `keys_take`
-        // decides that and the count in one statement.
-        let keys = if again { None } else { self.keys_take(&person_id, &device_id, 1).ok() };
-        let waiting = keys.is_none() && self.device_waits(&device_id) == Some(true);
+        // hold the device's key. A waiting device gets none, and one reading
+        // of "waits" decides both: a yes that lands after it leaves the keys
+        // untaken, for the device to fetch once it is told.
+        let keys = if waiting || again { None } else { self.keys_take(&person_id, &device_id, 1).ok() };
         Ok(EnrolResponse {
             box_id: self.box_id.clone(),
             person_id,
@@ -339,9 +340,18 @@ impl Hub {
         let _ = store.set_device_name(device_id, name);
         let text = format!("{name} asks to join through iCloud. Allow it only if that is you. Unanswered, it is turned away after ten minutes.");
         let choices = ["allow".to_string(), "refuse".to_string()];
-        if let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &format!("{DEVICE_ASK_RUN}{device_id}"), &choices, None) {
-            self.news.lock().unwrap().push((person_id.to_string(), seq));
+        let run = format!("{DEVICE_ASK_RUN}{device_id}");
+        let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &run, &choices, None) else {
+            return;
+        };
+        // The device is listed before its question is written. An answer
+        // given from the list in between found no question to close, so
+        // this one is closed here. An answer after this reading finds it.
+        if self.device_waits(device_id) != Some(true) {
+            let _ = store.notices_close(&run);
+            return;
         }
+        self.news.lock().unwrap().push((person_id.to_string(), seq));
     }
 
     /// A waiting device becomes a device like any other.
