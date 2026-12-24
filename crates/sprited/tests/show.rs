@@ -1,8 +1,16 @@
-//! A proof for docs/show-without-reading.md: the model is given the
-//! shape of the data and the question, and returns a query and a caption
-//! with placeholders. The box runs the query and fills the caption. No
-//! row value is in anything the model was sent. The model here is a
+//! The proof for docs/show-without-reading.md, over the whole exchange:
+//! in a conversation the model asks for the shape of the data, writes a
+//! query and a caption, and the box runs the query and fills a card for
+//! the app. Everything the box sends to the model is kept here, and no
+//! value of any row is in it: not in a tool's answer, not in the value
+//! lists, not in what is recalled in later turns; for a hit, a miss, a
+//! query that is wrong and a model that keeps trying. The model is a
 //! stand-in, and the fixture is made up.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{Json, Router, extract::State, routing::get, routing::post};
 
 use serde_json::{Value, json};
 use sprite_proto::*;
@@ -10,66 +18,135 @@ use sprite_testkit::*;
 
 const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
 
-/// What a "show" call carries: rows for the table, one row of totals,
-/// and a caption whose `{name}` is a column of the totals.
-struct Plan {
-    rows_sql: String,
-    totals_sql: String,
-    caption: String,
+type Sent = Arc<Mutex<Vec<Value>>>;
+
+fn uses(name: &str, input: Value) -> Value {
+    json!({ "stop_reason": "tool_use", "content": [
+        { "type": "text", "text": "Looking that up" },
+        { "type": "tool_use", "id": "use_1", "name": name, "input": input }] })
 }
 
-/// A stand-in for the model. It keeps everything it was sent.
-#[derive(Default)]
-struct FakeModel {
-    seen: Vec<String>,
+fn says(text: &str) -> Value {
+    json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] })
 }
 
-impl FakeModel {
-    /// One turn: the shape, what was said so far and the question go in;
-    /// a plan comes out. The month is taken from the question, or from
-    /// the model's own earlier plan when the question is a follow-up.
-    fn turn(&mut self, shape: &Value, before: &[Value], question: &str) -> Plan {
-        self.seen.push(json!({ "shape": shape, "before": before, "question": question }).to_string());
-        let (from, to) = if question.contains("December") {
-            ("2026-12-01", "2027-01-01")
-        } else {
-            ("2026-11-01", "2026-12-01")
-        };
-        let filter = format!("category = 'energy' AND at >= '{from}' AND at < '{to}'");
-        Plan {
-            rows_sql: format!("SELECT at, title, amount FROM \"transaction\" WHERE {filter} ORDER BY at"),
-            totals_sql: format!("SELECT round(-sum(amount), 2) AS paid, count(*) AS n FROM \"transaction\" WHERE {filter}"),
-            caption: "You paid {paid} in {n} payments.".into(),
+/// The `show` call for one month of one category.
+fn plan(category: &str, from: &str, to: &str) -> Value {
+    let filter = format!("category = '{category}' AND at >= '{from}' AND at < '{to}'");
+    json!({
+        "title": format!("{category}, from {from}"),
+        "rows": format!("SELECT at, title, amount FROM \"transaction\" WHERE {filter} ORDER BY at"),
+        "totals": format!("SELECT round(-sum(amount), 2) AS paid, count(*) AS n FROM \"transaction\" WHERE {filter}"),
+        "caption": "You paid {paid} in {n} payments.",
+    })
+}
+
+/// A stand-in for the model. It keeps every request it was sent, and
+/// answers by what the person said last and what the box said back.
+async fn model(sent: Sent) -> std::net::SocketAddr {
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|State(sent): State<Sent>, Json(body): Json<Value>| async move {
+                sent.lock().unwrap().push(body.clone());
+                let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                let said = messages.iter().rev().find(|m| m["role"] == "user" && m["content"].is_string());
+                let said = said.and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                // What the box gave for the last tool, if this turn follows one.
+                let back = messages.last().and_then(|m| m["content"][0]["content"].as_str()).map(str::to_string);
+                // How many tools this question has used so far.
+                let used = messages.iter().rev().take_while(|m| !m["content"].is_string()).filter(|m| m["role"] == "assistant").count();
+                Json(match (said.as_str(), back.as_deref()) {
+                    (q, None) if q.contains("in November") => uses("shape", json!({})),
+                    (q, Some(shape)) if q.contains("in November") && used == 1 => {
+                        // It writes the query from the shape: the column and the category are in it.
+                        assert!(shape.contains("amount (number)") && shape.contains("\"energy\""), "{shape}");
+                        uses("show", plan("energy", "2026-11-01", "2026-12-01"))
+                    }
+                    (q, None) if q.contains("in December") => {
+                        // Its own earlier call is recalled to it, not the card.
+                        assert!(body.to_string().contains("Your call was:") && body.to_string().contains("2026-11-01"), "{body}");
+                        uses("show", plan("energy", "2026-12-01", "2027-01-01"))
+                    }
+                    (q, None) if q.contains("water") => uses("show", plan("water", "2026-11-01", "2026-12-01")),
+                    (q, None) if q.contains("misspelt") => uses("show", json!({ "title": "Energy", "rows": "SELECT at, title, amout FROM \"transaction\"" })),
+                    (q, None) if q.contains("two rows") => uses(
+                        "show",
+                        json!({ "title": "Energy", "rows": "SELECT title FROM \"transaction\"", "totals": "SELECT category, count(*) FROM \"transaction\" GROUP BY category" }),
+                    ),
+                    // It guesses at a name until the box stops it.
+                    (q, back) if q.contains("keep trying") && !back.is_some_and(|b| b.contains("the most")) => uses(
+                        "show",
+                        json!({ "title": "Guess", "rows": format!("SELECT title FROM \"transaction\" WHERE title LIKE 'Guess{used}%'") }),
+                    ),
+                    (q, None) if q.contains("Why") => uses("show", plan("energy", "2026-12-01", "2027-01-01")),
+                    (q, Some("shown")) if q.contains("Why") => uses("query", json!({ "sql": "SELECT title, amount FROM \"transaction\" WHERE category = 'energy'" })),
+                    (_, Some("shown")) => says("Here is what went to energy."),
+                    (_, Some("nothing matched")) => says("I found nothing for that."),
+                    (_, Some(back)) if back.contains("the most") => says("I could not find it."),
+                    (_, Some(back)) if back.contains("no such column: amout") || back.contains("exactly one row") => says("My query was wrong."),
+                    (_, Some(_)) => says("It was higher."),
+                    (_, None) => says("Hello."),
+                })
+            }),
+        )
+        .with_state(sent);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn say(phone: &Phone, text: &str) -> ChatMessage {
+    let _: Chat = phone.post("/v1/chat", json!({ "text": text })).await;
+    for _ in 0..400 {
+        let chat: Chat = phone.get("/v1/chat").await;
+        let last = chat.messages.last().unwrap().clone();
+        if last.from == "sprite" && last.state != "thinking" {
+            return last;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    panic!("no answer to {text:?}");
 }
 
-/// The box's side: run both queries with the person's rights, fill the
-/// caption from the totals. Returns what the app would draw and the one
-/// word that goes back to the model.
-async fn show(agent: &Agent, plan: &Plan) -> (Value, String, &'static str) {
-    let table = agent.call("query", json!({ "sql": plan.rows_sql })).await;
-    let totals = agent.call("query", json!({ "sql": plan.totals_sql })).await;
-    let mut caption = plan.caption.clone();
-    let names = totals["columns"].as_array().unwrap();
-    let values = totals["rows"][0].as_array().unwrap();
-    for (name, value) in names.iter().zip(values) {
-        let text = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
-        caption = caption.replace(&format!("{{{}}}", name.as_str().unwrap()), &text);
-    }
-    let outcome = if table["rows"].as_array().unwrap().is_empty() {
-        "nothing matched"
-    } else {
-        "shown"
-    };
-    (table, caption, outcome)
-}
+/// What of the fixture's rows must never reach the model: names,
+/// accounts, amounts, days, keys, totals, as kept and as the box writes them.
+const ROW_VALUES: [&str; 22] = [
+    "Northwind",
+    "Greengrocer",
+    "NL00FAKE",
+    "84.5",
+    "91.25",
+    "12.4",
+    "102.75",
+    "175.75",
+    "2026-11-04",
+    "2026-11-27",
+    "2026-11-09",
+    "2026-12-05",
+    "4 Nov",
+    "27 Nov",
+    "5 Dec",
+    "fixkey",
+    "long delay",
+    "2 payments",
+    "1 payments",
+    "more are not shown",
+    "\"n\"",
+    "itm_",
+];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_box_answers_and_no_row_goes_to_the_model() {
     let dir = tempfile::tempdir().unwrap();
-    let sprite = BoxProc::start(SPRITED, &dir.path().join("data")).await;
+    let sent: Sent = Default::default();
+    let addr = model(sent.clone()).await;
+    let env = [("SPRITE_MODEL_URL", format!("http://{addr}"))];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
     let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
     let grants = vec![Grant {
         kind: "transaction".into(),
@@ -78,7 +155,11 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
     let created: AgentCreated = phone.post("/v1/agents", NewAgent { name: "show".into(), grants }).await;
     let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
 
-    let columns = json!([{ "name": "amount", "type": "number" }, { "name": "counterparty", "type": "text" }, { "name": "category", "type": "text" }]);
+    // `category` is a kind with few short values: it may be listed.
+    // `state` is one too, but a value of it is long: it is not.
+    let columns = json!([
+        { "name": "amount", "type": "number" }, { "name": "counterparty", "type": "text" },
+        { "name": "category", "type": "text" }, { "name": "state", "type": "text" }]);
     agent
         .call(
             "table_define",
@@ -86,67 +167,120 @@ async fn the_box_answers_and_no_row_goes_to_the_model() {
         )
         .await;
     let rows = json!([
-        { "key": "f1", "at": "2026-11-04", "title": "Northwind Energy", "amount": -84.5, "counterparty": "NL00FAKE0123456789", "category": "energy" },
-        { "key": "f2", "at": "2026-11-27", "title": "Northwind Energy", "amount": -91.25, "counterparty": "NL00FAKE0123456789", "category": "energy" },
-        { "key": "f3", "at": "2026-11-09", "title": "Corner Greengrocer", "amount": -12.4, "counterparty": "NL00FAKE0987654321", "category": "groceries" },
-        { "key": "f4", "at": "2026-12-05", "title": "Northwind Energy", "amount": -102.75, "counterparty": "NL00FAKE0123456789", "category": "energy" },
+        { "key": "fixkey1", "at": "2026-11-04", "title": "Northwind Energy", "amount": -84.5, "counterparty": "NL00FAKE0123456789", "category": "energy", "state": "booked after a long delay at the bank" },
+        { "key": "fixkey2", "at": "2026-11-27", "title": "Northwind Energy", "amount": -91.25, "counterparty": "NL00FAKE0123456789", "category": "energy" },
+        { "key": "fixkey3", "at": "2026-11-09", "title": "Corner Greengrocer", "amount": -12.4, "counterparty": "NL00FAKE0987654321", "category": "groceries" },
+        { "key": "fixkey4", "at": "2026-12-05", "title": "Northwind Energy", "amount": -102.75, "counterparty": "NL00FAKE0123456789", "category": "energy" },
     ]);
     agent.call("table_put", json!({ "table": "transaction", "rows": rows })).await;
 
-    // The shape: what `schema` gives today for the type, and the values
-    // of the one column the design lets through, the category.
-    let schema = agent.call("schema", json!({})).await;
-    let listed = schema["types"].as_array().unwrap().iter().find(|t| t["type"] == "transaction").unwrap().clone();
-    let kinds = agent
-        .call("query", json!({ "sql": "SELECT DISTINCT category FROM \"transaction\" ORDER BY category" }))
-        .await;
-    let shape = json!({ "type": "transaction", "about": listed["about"], "columns": listed["columns"], "values": { "category": kinds["rows"] } });
+    // ---- a hit: the card is filled by the box, the model gets one word ----
+    let answer = say(&phone, "What did I pay the energy company in November?").await;
+    assert_eq!(
+        (answer.text.as_str(), answer.steps.clone()),
+        ("Here is what went to energy.", vec!["shape".to_string(), "show".to_string()])
+    );
+    assert_eq!(answer.cards.len(), 1);
+    let card = &answer.cards[0];
+    assert_eq!(card.headline, "You paid 175.75 in 2 payments.");
+    let lines = &card.sections[0].rows;
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].lead.starts_with("4 Nov") && lines[1].lead.starts_with("27 Nov"), "{lines:?}");
+    assert_eq!(
+        (lines[0].title.as_str(), lines[0].figure.as_str(), lines[0].detail.as_str()),
+        ("Northwind Energy", "-84.50", "")
+    );
+    // What the model got back for the `show`.
+    let after = sent.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(after["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"], "shown");
 
-    let mut model = FakeModel::default();
-    let question = "What did I pay the energy company in November?";
-    let plan = model.turn(&shape, &[], question);
-    let (table, caption, outcome) = show(&agent, &plan).await;
-    assert_eq!(caption, "You paid 175.75 in 2 payments.");
-    assert_eq!(table["rows"].as_array().unwrap().len(), 2);
-    assert_eq!(table["rows"][0][1], "Northwind Energy");
-    assert_eq!(outcome, "shown");
+    // ---- the follow-up: it has its own earlier call, not the result ----
+    let answer = say(&phone, "And in December?").await;
+    assert_eq!(answer.steps, ["show"]);
+    assert_eq!(answer.cards[0].headline, "You paid 102.75 in 1 payments.");
+    assert_eq!(
+        (answer.cards[0].sections[0].rows.len(), answer.cards[0].sections[0].rows[0].figure.as_str()),
+        (1, "-102.75")
+    );
 
-    // The follow-up: the model has its own earlier plan and the one word
-    // from the box, not the result.
-    let before = [
-        json!({ "person": question }),
-        json!({ "show": { "rows": plan.rows_sql, "totals": plan.totals_sql, "caption": plan.caption } }),
-        json!({ "box": outcome }),
-    ];
-    let plan = model.turn(&shape, &before, "And in December?");
-    let (table, caption, _) = show(&agent, &plan).await;
-    assert_eq!(caption, "You paid 102.75 in 1 payments.");
-    assert_eq!(table["rows"], json!([["2026-12-05 12:00:00", "Northwind Energy", -102.75]]));
+    // ---- a miss: no card, and the model is told only that ----
+    let answer = say(&phone, "And what went to water?").await;
+    assert_eq!((answer.text.as_str(), answer.cards.len()), ("I found nothing for that.", 0));
 
-    // Nothing from a row is in what the model was sent: no name, account,
-    // amount, day, key or total.
-    assert_eq!(model.seen.len(), 2);
-    let sent = model.seen.join("\n");
-    for value in [
-        "Northwind",
-        "Greengrocer",
-        "NL00FAKE",
-        "84.5",
-        "91.25",
-        "12.4",
-        "102.75",
-        "175.75",
-        "2026-11-04",
-        "2026-11-27",
-        "2026-11-09",
-        "2026-12-05",
-        "f1",
-        "f4",
-    ] {
-        assert!(!sent.contains(value), "{value} went to the model: {sent}");
+    // ---- a query that is wrong: what is wrong with it, and no card ----
+    let answer = say(&phone, "Show energy with a misspelt column").await;
+    assert_eq!((answer.text.as_str(), answer.cards.len()), ("My query was wrong.", 0));
+    let answer = say(&phone, "Show energy with two rows of totals").await;
+    assert_eq!((answer.text.as_str(), answer.cards.len()), ("My query was wrong.", 0));
+
+    // ---- at most three for one question: the fourth is not run ----
+    let answer = say(&phone, "Find it, keep trying").await;
+    assert_eq!((answer.text.as_str(), answer.steps.len(), answer.cards.len()), ("I could not find it.", 4, 0));
+    let refused = sent.lock().unwrap().last().cloned().unwrap();
+    let refused = refused["messages"].as_array().unwrap().last().unwrap()["content"][0].clone();
+    assert!(
+        refused["is_error"] == true && refused["content"].as_str().unwrap().contains("the most"),
+        "{refused}"
+    );
+
+    // Nothing from a row is in anything the model was sent, in any of
+    // the requests so far: the system prompt, the tools, the shape, the
+    // tools' answers and the earlier turns as they are recalled.
+    let all = sent.lock().unwrap().clone();
+    assert!(all.len() >= 14, "{}", all.len());
+    let whole = all.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    for value in ROW_VALUES {
+        assert!(!whole.contains(value), "{value} went to the model");
     }
-    // What did go, and is meant to: field names and the category list.
-    assert!(sent.contains("counterparty (text)") && sent.contains("groceries"), "{sent}");
+    // What did go, and is meant to: column names and kinds, what the type
+    // is about, and the category list. No counts of rows.
+    for meant in ["counterparty (text)", "A payment in or out.", "\\\"groceries\\\"", "\\\"values\\\""] {
+        assert!(whole.contains(meant), "{meant} did not go to the model");
+    }
+    let shape = all[1]["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shape: Value = serde_json::from_str(&shape).unwrap();
+    let listed = shape["types"].as_array().unwrap().iter().find(|t| t["type"] == "transaction").unwrap();
+    assert_eq!(listed["values"], json!({ "category": ["energy", "groceries"] }));
+    assert!(
+        shape["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("count").is_none() && t.get("source").is_none()),
+        "{shape}"
+    );
+
+    // ---- a question that needs the rows read goes on to `query`, as before ----
+    let answer = say(&phone, "Why was energy higher in December?").await;
+    assert_eq!(
+        (answer.text.as_str(), answer.steps.clone()),
+        ("It was higher.", vec!["show".to_string(), "query".to_string()])
+    );
+    // That path does send rows: the check above would have seen them.
+    assert!(sent.lock().unwrap().last().unwrap().to_string().contains("Northwind"));
+
+    // ---- the trial's counts: how each question went, and nothing of the rows ----
+    let counts: Value = phone.get("/v1/model/show-trial").await;
+    let went = |show: &str, read: bool| {
+        counts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["show"] == show && c["read"] == read)
+            .map(|c| c["questions"].as_i64().unwrap())
+            .sum::<i64>()
+    };
+    assert_eq!(
+        (went("shown", false), went("nothing", false), went("error", false), went("shown", true)),
+        (2, 2, 2, 1),
+        "{counts}"
+    );
+    for value in ROW_VALUES {
+        assert!(!counts.to_string().contains(value), "{value} is in the counts");
+    }
 
     // A plan cannot change anything or read outside the person's types.
     for sql in ["DELETE FROM \"transaction\"", "SELECT * FROM meta"] {

@@ -239,9 +239,13 @@ pub fn card(args: &serde_json::Map<String, Value>) -> Result<Value, String> {
 fn cards(steps: &[Step]) -> Vec<sprite_proto::ChatCard> {
     steps
         .iter()
-        .filter(|s| s.ok && s.tool == "card_show")
-        .filter_map(|s| serde_json::from_str::<Value>(&s.gave).ok())
-        .filter_map(|gave| serde_json::from_value(gave["card"].clone()).ok())
+        .filter(|s| s.ok)
+        .filter_map(|s| match &s.card {
+            // One the box filled itself: the model was not given it.
+            Some(card) => Some(card.clone()),
+            None if s.tool == "card_show" => serde_json::from_value(serde_json::from_str::<Value>(&s.gave).ok()?["card"].clone()).ok(),
+            None => None,
+        })
         .take(MOST_CARDS)
         .collect()
 }
@@ -279,6 +283,14 @@ fn fetched_words(files: &[sprite_proto::ChatFile]) -> String {
 
 /// A card in plain lines, for the model to recall what it showed.
 fn card_words(card: &sprite_proto::ChatCard) -> String {
+    // One the box filled from a query: the model never saw its lines and
+    // is not shown them now. It recalls what it asked for.
+    if !card.asked.is_empty() {
+        return format!(
+            "[You showed a card with `show`; the box filled it and you were told only `shown`, not what is on it. Your call was: {}]",
+            card.asked
+        );
+    }
     let mut out = vec![format!("[You showed a card, \"{}\":", card.title)];
     out.extend([&card.headline, &card.text].into_iter().filter(|t| !t.is_empty()).cloned());
     for section in &card.sections {

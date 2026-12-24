@@ -1143,6 +1143,11 @@ pub struct ChatCard {
     pub text: String,
     #[serde(default)]
     pub sections: Vec<CardSection>,
+    /// For a card the box filled from a query the model wrote without
+    /// seeing the answer: that call, as written. Later the model is
+    /// recalled this and not the card's lines. Empty for any other card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
 }
 
 /// One message of the conversation between a person and their box.

@@ -606,13 +606,18 @@ impl SpriteMcp {
         Ok(out)
     }
 
-    fn query(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
-        let sql = arg_str(args, "sql")?;
+    /// One SELECT over what the caller may read, as `query` asks it.
+    fn asked(&self, caller: &Caller, sql: &str) -> anyhow::Result<crate::store::SqlAnswer> {
         let mut kinds = caller.readable_items(&self.hub);
         kinds.extend(caller.tables().into_iter().map(|t| t.kind));
         kinds.sort();
         kinds.dedup();
-        let answer = caller.store.ask_sql(sql, &kinds, &caller.readable()).map_err(|e| e.to_string())?;
+        caller.store.ask_sql(sql, &kinds, &caller.readable())
+    }
+
+    fn query(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        let sql = arg_str(args, "sql")?;
+        let answer = self.asked(caller, sql).map_err(|e| e.to_string())?;
         let mut out = json!({ "columns": answer.columns, "rows": answer.rows });
         if answer.more {
             out["note"] = json!(format!(
@@ -1327,6 +1332,8 @@ pub struct Step {
     pub ok: bool,
     /// What the tool gave, as the model got it.
     pub gave: String,
+    /// A card the box filled for the app without giving it to the model.
+    pub card: Option<sprite_proto::ChatCard>,
 }
 
 /// The source the person's phone feeds places into, if they have one.
@@ -1432,6 +1439,9 @@ struct Talk<'a> {
     writes: bool,
     /// Whether it answers in a conversation, where a card can be shown.
     card: bool,
+    /// Whether it may have the box show the answer to a query it wrote,
+    /// without being given the rows: `show`, and `shape` to write it from.
+    show: bool,
     turns: usize,
     effort: &'a str,
     /// Told before the tools of a turn are used and after each of them:
@@ -1535,6 +1545,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                         "detail": { "type": "string", "description": "A smaller line under the title." },
                         "figure": { "type": "string", "description": "What stands at the end, such as an amount with its currency." } } } } } } } } },
         }));
+    }
+    if talk.show {
+        offered.extend(crate::show::tools());
     }
     if talk.writes {
         offered.push(json!({
@@ -1655,6 +1668,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     let mut steps = Vec::new();
     let most = if talk.writes { 16000 } else { 4000 };
     let mut cut = 0;
+    let mut shows = 0;
     let run = crate::model::run_name();
     let asked = crate::model::Asked {
         task: talk.by,
@@ -1701,6 +1715,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                     if talk.by == "chat" {
                         crate::measurement::finish(&store, &run, &steps, &text);
                     }
+                    if talk.show {
+                        crate::show::count(&store, &steps);
+                    }
                     Ok((text, steps))
                 };
             }
@@ -1715,7 +1732,40 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             let name = block["name"].as_str().unwrap_or("").to_string();
             let args = block["input"].as_object().cloned().unwrap_or_default();
             let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            let result: ToolResult = if graph && name == "about" {
+            let mut filled = None;
+            let result: ToolResult = if talk.show && (name == "show" || name == "shape") {
+                shows += usize::from(name == "show");
+                if name == "show" && shows > crate::show::MOST_SHOWS {
+                    Err(format!(
+                        "`show` was used {} times for this question, which is the most. Say what you could not show.",
+                        crate::show::MOST_SHOWS
+                    ))
+                } else {
+                    let (sprite, caller, shape, call_args) = (sprite.clone(), caller.clone(), name == "shape", args.clone());
+                    let (offset, year) = (
+                        store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0),
+                        local_now(&store),
+                    );
+                    let year = year.get(..4).and_then(|y| y.parse::<i32>().ok()).unwrap_or(0);
+                    let ran = tokio::task::spawn_blocking(move || {
+                        let ask = |sql: &str| sprite.asked(&caller, sql).map_err(|e| e.to_string());
+                        if shape {
+                            return sprite.schema(&caller).map(|schema| (crate::show::shape(&schema, &ask), None));
+                        }
+                        // The model is given one of two words, or what is wrong with its query.
+                        Ok(match crate::show::show(&call_args, &ask, offset, year)? {
+                            Some(card) => (Value::String(crate::show::SHOWN.into()), Some(card)),
+                            None => (Value::String(crate::show::NOTHING.into()), None),
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    ran.map(|(said, card)| {
+                        filled = card;
+                        said
+                    })
+                }
+            } else if graph && name == "about" {
                 crate::graph::about(&store, &word("who")).map_err(|e| e.to_string())
             } else if talk.writes && name == "fact_save" {
                 crate::graph::fact(&store, &word("about"), &word("kind"), &word("relation"), &word("value"))
@@ -1774,7 +1824,12 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             let sent: String = sent.chars().take(ASK_MOST).collect();
             let _ = store.log_access("model", &model, &format!("{}:{name}", talk.by), &detail(&name, &args), ok, &sent);
             results.push(json!({ "type": "tool_result", "tool_use_id": block["id"], "content": sent, "is_error": !ok }));
-            steps.push(Step { tool: name, ok, gave: sent });
+            steps.push(Step {
+                tool: name,
+                ok,
+                gave: sent,
+                card: filled,
+            });
             if let Some(seen) = talk.seen {
                 seen(&steps, &doing);
             }
@@ -1814,6 +1869,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     if text.is_empty() {
         Err("that took too many steps to answer; ask something narrower".into())
     } else {
+        if talk.show {
+            crate::show::count(&store, &steps);
+        }
         Ok((text, steps))
     }
 }
@@ -1855,6 +1913,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         only: Some(&ASK_TOOLS),
         writes: false,
         card: false,
+        show: false,
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
@@ -1924,6 +1983,7 @@ pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[spr
         only: Some(&ASK_TOOLS),
         writes: false,
         card: false,
+        show: false,
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
@@ -2010,6 +2070,12 @@ pub async fn chat(
          asks them there to sign in, and brings back what it downloads as files for `file_read`. Say first in a line what you are going to fetch. \
          When the answer is a handful of things with times, days or figures, such as their open parcels, what is due or what was spent where, \
          show them with `card_show` and say only a line beside it: the app draws the card under your message. \
+         When they want to see something that one query answers, such as what was paid to a company in a month or what is due this week, use `show` instead: \
+         you write the query and a caption, the box runs it and the app draws the result under your message, and you are told only whether something was shown. \
+         Call `shape` first to write the query from. You do not see what is on that card, so the line you say beside it must not state a figure, \
+         a name, a day or a count from it: say what the card is, such as \"Here is what went to energy in November.\" \
+         When nothing matched, try once more with a wider query or say that nothing was found. \
+         Use `query` when you have to reason about the rows yourself, such as why something changed, whether something is right or what to do about it. \
          When they ask to see something larger laid out, such as a summary with many figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
          The app already has a page for their day, under Today, with their calendar, what is due, what is to pay, parcels and unread mail: \
@@ -2076,6 +2142,7 @@ pub async fn chat(
         only: None,
         writes: true,
         card: true,
+        show: true,
         turns: CHAT_TURNS,
         effort: "medium",
         seen: Some(&seen),
@@ -2124,6 +2191,7 @@ pub async fn round(
         only: Some(&ROUND_TOOLS),
         writes: false,
         card: false,
+        show: false,
         turns: ROUND_TURNS,
         effort: "low",
         seen: None,

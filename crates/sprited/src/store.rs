@@ -324,6 +324,9 @@ impl Store {
                ok INTEGER NOT NULL, error TEXT NOT NULL, tools TEXT NOT NULL, again INTEGER NOT NULL,
                sent_chars INTEGER NOT NULL, answer TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS model_calls_task ON model_calls(task, id);
+             CREATE TABLE IF NOT EXISTS show_trial (
+               day TEXT NOT NULL, show TEXT NOT NULL, read INTEGER NOT NULL, questions INTEGER NOT NULL,
+               PRIMARY KEY (day, show, read));
              CREATE TABLE IF NOT EXISTS model_use (
                day TEXT NOT NULL, task TEXT NOT NULL, step TEXT NOT NULL, model TEXT NOT NULL,
                calls INTEGER NOT NULL, failed INTEGER NOT NULL, tokens_in INTEGER NOT NULL,

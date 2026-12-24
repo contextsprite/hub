@@ -25,6 +25,7 @@ pub mod presence;
 pub mod problems;
 pub mod push;
 pub mod rounds;
+mod show;
 pub mod sources;
 pub mod store;
 pub mod update;

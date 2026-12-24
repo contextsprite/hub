@@ -302,6 +302,7 @@ mod tests {
             tool: "save".into(),
             ok: true,
             gave: r#"{"rows":["blue"]}"#.into(),
+            card: None,
         }];
         assert!(!measure(&steps, "blue").lookup);
         steps[0].tool = "query".into();

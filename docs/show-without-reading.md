@@ -1,6 +1,16 @@
 # Show without reading: the model writes a query, the box answers
 
-Status: a design for the owner to decide on. Nothing is built except a proof in `crates/sprited/tests/show.rs`.
+Status: the owner decided on 2026-12-24 to build this as a two-week trial. Step 1 is built: `show` and `shape` in chat (`crates/sprited/src/show.rs`, wired in `talk` in `mcp.rs`), with the proof over the whole exchange in `crates/sprited/tests/show.rs`. Privacy mode (asking before rows are sent) is not built; it is the next step. Masking and the local model are not part of this.
+
+## What is built
+
+- `show { title, rows, totals, caption }` is offered in chat only, beside `query`. It runs through the same engine with the same limits. `totals` must return exactly one row. The card shows the first 50 rows and says how many are left out. The model is told `shown`, `nothing matched`, or what is wrong with the query.
+- `shape` gives the model what it writes the query from: types, their `about` line, column names and kinds, no counts and no source names. Value lists are given only for text columns named `category`, `status`, `list`, `kind` or `state` (this fixed list is what "marked as a kind" means for now) that have at most 30 distinct values of at most 24 characters each. `schema` is unchanged and still has counts.
+- At most three `show` calls per question; a failed one counts; a fourth is refused without being run.
+- The card is the one the app already draws. It carries one new field, `asked`: the model's own call. In later turns the model is recalled that call and not the card's lines.
+- The box keeps no locale, so numbers are written whole or with two decimals and without a thousands mark, and days as `4 Nov` (with the year when it is not this one, and the time when the value has one).
+- Counts for the trial are kept per person in the table `show_trial` (day, how `show` ended: `shown`, `nothing`, `error` or `none`; whether `query`, `search` or `get` was used afterwards; number of questions) and read at `GET /v1/model/show-trial?days=14`. A question counts once, by its last `show`. No row content is in them. "Shown wrongly" is the owner's to mark and is not counted here.
+- The owner's answers to the open questions: short value lists may be sent; "nothing matched" stays.
 
 ## Today
 
