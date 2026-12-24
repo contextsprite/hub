@@ -1015,10 +1015,10 @@ impl Hub {
             }
         }
         for (key, (store, row)) in wanted {
-            if !runners.running.contains_key(&key) {
+            runners.running.entry(key).or_insert_with(|| {
                 let task = tokio::spawn(self.clone().keep_running(store, row));
-                runners.running.insert(key, task.abort_handle());
-            }
+                task.abort_handle()
+            });
         }
     }
 

@@ -249,10 +249,10 @@ async fn install(phone: &Phone, version: &str) -> (UpdateResult, Duration) {
             started.elapsed() < Duration::from_secs(90),
             "the update to {version} neither installed nor rolled back"
         );
-        if let Some(UpdateState { last: Some(last), .. }) = update_state(phone).await {
-            if last.version == version {
-                return (last, started.elapsed());
-            }
+        if let Some(UpdateState { last: Some(last), .. }) = update_state(phone).await
+            && last.version == version
+        {
+            return (last, started.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -121,7 +121,15 @@ pub fn fill(text: &str, vars: &Fields, missing: &str) -> String {
 
 /// The first section of a template: where it opens, its sign (`#` or
 /// `^`), its name, its body, and where the text after it begins.
-fn section(text: &str) -> Result<Option<(usize, char, &str, &str, usize)>, String> {
+struct Section<'a> {
+    open: usize,
+    sign: char,
+    name: &'a str,
+    body: &'a str,
+    after: usize,
+}
+
+fn section(text: &str) -> Result<Option<Section<'_>>, String> {
     let mut from = 0;
     while let Some(open) = text[from..].find('{').map(|i| i + from) {
         let Some(close) = text[open..].find('}').map(|i| i + open) else { break };
@@ -136,7 +144,13 @@ fn section(text: &str) -> Result<Option<(usize, char, &str, &str, usize)>, Strin
             let Some(stop) = text[close + 1..].find(&end).map(|i| i + close + 1) else {
                 return Err(format!("{{{tag}}} is never closed with {end}"));
             };
-            return Ok(Some((open, sign, name, &text[close + 1..stop], stop + end.len())));
+            return Ok(Some(Section {
+                open,
+                sign,
+                name,
+                body: &text[close + 1..stop],
+                after: stop + end.len(),
+            }));
         }
         from = close + 1;
     }
@@ -146,9 +160,9 @@ fn section(text: &str) -> Result<Option<(usize, char, &str, &str, usize)>, Strin
 /// Whether a template's repeated parts open and close as they should.
 pub fn render_check(template: &str) -> Result<(), String> {
     let mut rest = template;
-    while let Some((_, _, _, body, after)) = section(rest)? {
-        render_check(body)?;
-        rest = &rest[after..];
+    while let Some(part) = section(rest)? {
+        render_check(part.body)?;
+        rest = &rest[part.after..];
     }
     Ok(())
 }
@@ -159,7 +173,7 @@ pub fn render_check(template: &str) -> Result<(), String> {
 pub fn render(template: &str, vars: &Fields) -> String {
     let mut out = String::new();
     let mut rest = template;
-    while let Ok(Some((open, sign, name, body, after))) = section(rest) {
+    while let Ok(Some(Section { open, sign, name, body, after })) = section(rest) {
         out.push_str(&fill(&rest[..open], vars, ""));
         let each = |i: usize| format!("{name}.{i}.");
         let count = (0..).take_while(|i| vars.keys().any(|k| k.starts_with(&each(*i)))).count();
