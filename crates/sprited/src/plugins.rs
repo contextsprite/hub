@@ -306,19 +306,10 @@ impl Hub {
         sweep(&gone).map(|_| true)
     }
 
-    /// The index's: the manifest first, so what is left of it is not
-    /// listed or run, and removing again deletes the rest.
+    /// The index's: one whole plugin is deleted, after an update of it
+    /// that was cut short is settled.
     fn plugin_delete(&self, id: &str) -> Result<bool> {
-        // An update of it that was cut short goes too, and is not finished later.
-        let mut removed = self.connectors.index_discard(id)?;
-        for name in [format!("{id}.json"), format!("{id}.wasm")] {
-            match std::fs::remove_file(self.connectors.dir.join(&name)) {
-                Ok(()) => removed = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting {name}")),
-            }
-        }
-        Ok(removed)
+        self.connectors.index_remove(id)
     }
 
     /// Its files changed or went: drop the compiled copy and stop what
