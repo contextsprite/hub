@@ -49,9 +49,11 @@ async fn a_second_device_joins_with_a_code_and_is_taken_off_again() {
     let notices: Value = phone.get("/v1/notices").await;
     assert!(notices.to_string().contains("Desk was added with a join code"), "{notices}");
 
-    // A code is for one device, and the keys are handed over once.
+    // A code is for one device. The keys came in the answer; the device's
+    // own signed fetch gives them once more (for a lost answer), then never.
     let (status, _) = Phone::join(sprite.addr, &made.code, "Again").await.err().expect("used up");
     assert_eq!(status, 403);
+    assert_eq!(desktop.send("GET", "/v1/keys", None).await.0, 200);
     assert_eq!(desktop.send("GET", "/v1/keys", None).await.0, 410);
 
     // Either renames either; a name is needed.
@@ -193,17 +195,18 @@ async fn the_person_key_lets_a_device_in_and_a_locked_box_hands_keys_later() {
     assert!(!phone.get::<Status>("/v1/status").await.person_key);
     assert_eq!(join("Mac again", &person).await.err().unwrap().0, 403);
 
-    // Five bad signatures pause this way in.
+    // Bad signatures are refused and do not shut the person out.
     assert_eq!(
         phone.send("PUT", "/v1/person/key", Some(json!({ "public_key": person.public_b64() }))).await.0,
         200
     );
-    let mut last = 0;
-    for _ in 0..6 {
-        last = join("Thief", &DeviceKey::generate()).await.err().unwrap().0;
+    for _ in 0..8 {
+        assert_eq!(join("Thief", &DeviceKey::generate()).await.err().unwrap().0, 403);
     }
-    assert_eq!(last, 429);
-    assert_eq!(join("Phone 2", &person).await.err().unwrap().0, 429, "paused for this person");
+    let again = join("Phone 2", &person).await.expect("still let in");
+    // It got the keys in the answer; its own signed fetch works once more, then never.
+    assert_eq!(again.send("GET", "/v1/keys", None).await.0, 200);
+    assert_eq!(again.send("GET", "/v1/keys", None).await.0, 410);
     assert_eq!(phone.send("DELETE", "/v1/person/key", None).await.0, 200);
     assert!(!phone.get::<Status>("/v1/status").await.person_key);
 }

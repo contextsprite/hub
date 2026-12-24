@@ -130,7 +130,7 @@ impl Hub {
         if db.prepare("SELECT how FROM devices LIMIT 0").is_err() {
             db.execute_batch(
                 "ALTER TABLE devices ADD COLUMN how TEXT NOT NULL DEFAULT 'claim';
-                 ALTER TABLE devices ADD COLUMN keys_given INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE devices ADD COLUMN keys_given INTEGER NOT NULL DEFAULT 2;
                  ALTER TABLE people ADD COLUMN person_key TEXT NOT NULL DEFAULT '';",
             )?;
         }

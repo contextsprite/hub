@@ -307,10 +307,6 @@ async fn enrol(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<EnrolResponse> {
     match hub.enrol(&req) {
         Ok(done) => Ok(Json(done)),
         Err(EnrolError::Refused) => Err(ApiErr::new(StatusCode::FORBIDDEN, "that does not let a device in")),
-        Err(EnrolError::Paused { seconds }) => Err(ApiErr::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("too many wrong tries; try again in {} minutes", seconds.div_ceil(60)),
-        )),
         Err(EnrolError::Full) => Err(ApiErr::new(
             StatusCode::CONFLICT,
             "this person has as many devices as Sprite allows; remove one first",

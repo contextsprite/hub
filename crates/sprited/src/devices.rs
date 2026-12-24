@@ -2,16 +2,21 @@
 //! already in, or the person key from their synced keychain. Also taking a
 //! device off again. See `sprite_proto::join` for the two proofs.
 //!
-//! Join codes and the count of bad signatures live in memory only: a
-//! restart ends them, and nothing about them is written to `box.db`.
+//! Join codes live in memory only: a restart ends them, and nothing about
+//! them is written to `box.db`.
 //!
 //! A wrong proof of a join code is not counted. The proof does not say
 //! which code it was meant for, so a count could only be charged to every
 //! live code, and then anyone on the network could end them all with a few
 //! requests. Guessing is hopeless without a count: a code has 60 bits and
-//! lives ten minutes. Bad person-key signatures are counted per person, and
-//! only for a person who has a person key, so a stranger who does not know
-//! a person's id cannot pause that person's way in.
+//! lives ten minutes. Bad person-key signatures are not counted either: a
+//! signature cannot be guessed, and any count is a way to lock the person out.
+//!
+//! The keys reach a device at most twice, and the count is in `box.db`
+//! (`devices.keys_given`): once in the answer that made it (1), and once
+//! by `GET /v1/keys`, which only the holder of the device's key can sign
+//! (2). The second covers a device that joined a locked box, and one that
+//! lost the first answer.
 
 use std::collections::HashMap;
 
@@ -27,8 +32,6 @@ use crate::now;
 
 /// How many devices one person can have.
 pub const MAX_DEVICES: i64 = 12;
-const ENROL_MAX_FAILS: u32 = 5;
-const ENROL_PAUSE_SECS: u64 = 600;
 
 struct Code {
     plain: String,
@@ -49,9 +52,6 @@ struct Waiting {
 pub struct Joins {
     /// One live code per person.
     codes: HashMap<String, Code>,
-    /// Per person: bad person-key signatures since the last pause, and
-    /// until when that way in is paused.
-    bad: HashMap<String, (u32, u64)>,
     waiting: Vec<Waiting>,
 }
 
@@ -60,9 +60,6 @@ pub enum EnrolError {
     /// The code or the signature does not let a device in. One answer for
     /// every such reason, so it says nothing about which it was.
     Refused,
-    Paused {
-        seconds: u64,
-    },
     Full,
     Bad(String),
     Other(anyhow::Error),
@@ -143,32 +140,14 @@ impl Hub {
         Ok((person_id, join_proof(&code.plain, "box", &self.fingerprint, &req.device_key)))
     }
 
-    /// Whom the person key's signature lets in. Five bad ones for a person
-    /// pause this way in for that person for ten minutes.
+    /// Whom the person key's signature lets in. Bad signatures are refused
+    /// and not counted: a signature cannot be guessed, and a count would
+    /// only let someone who knows a person's id pause that person's way in.
     fn enrol_by_person_key(&self, req: &EnrolRequest) -> std::result::Result<String, EnrolError> {
-        let at = now();
         let key = self.person_key(&req.person_id);
-        if key.is_empty() {
-            // Nobody by that id, or this way in is off: nothing to count.
-            return Err(EnrolError::Refused);
-        }
-        if let Some((_, until)) = self.joins().bad.get(&req.person_id)
-            && *until > at
-        {
-            return Err(EnrolError::Paused { seconds: until - at });
-        }
         let message = enrol_message(&self.box_id, &req.person_id, &req.device_key, &req.device_name, req.time);
-        let good = req.time.abs_diff(at) <= MAX_SKEW_SECS && verify_message(&key, &message, &req.signature).is_ok();
-        if !good {
-            let mut joins = self.joins();
-            let bad = joins.bad.entry(req.person_id.clone()).or_insert((0, 0));
-            bad.0 += 1;
-            if bad.0 >= ENROL_MAX_FAILS {
-                *bad = (0, at + ENROL_PAUSE_SECS);
-            }
-            return Err(EnrolError::Refused);
-        }
-        Ok(req.person_id.clone())
+        let good = !key.is_empty() && req.time.abs_diff(now()) <= MAX_SKEW_SECS && verify_message(&key, &message, &req.signature).is_ok();
+        if good { Ok(req.person_id.clone()) } else { Err(EnrolError::Refused) }
     }
 
     /// Let a new device in: by the proof of a join code, or by the person
@@ -240,17 +219,10 @@ impl Hub {
             }
             self.bump();
         }
-        // The keys go out once, in the answer that made the device. The same
-        // request sent again is answered without them: whoever repeats it
-        // need not hold the device's key. A device that never made a signed
-        // request may have lost the first answer, so it may fetch them once
-        // with `GET /v1/keys`, which only the holder of its key can sign.
-        let keys = if again {
-            self.keys_again(&device_id);
-            None
-        } else {
-            self.keys_take(&person_id, &device_id).ok()
-        };
+        // The keys are in the answer that made the device. The same request
+        // sent again is answered without them: whoever repeats it need not
+        // hold the device's key.
+        let keys = if again { None } else { self.keys_take(&person_id, &device_id, 1).ok() };
         Ok(EnrolResponse {
             box_id: self.box_id.clone(),
             person_id,
@@ -260,25 +232,16 @@ impl Hub {
         })
     }
 
-    /// Let a device that never made a signed request fetch its keys once more.
-    fn keys_again(&self, device_id: &str) {
-        if self.used.lock().unwrap_or_else(|e| e.into_inner()).contains_key(device_id) {
-            return;
-        }
-        let _ = self
-            .db()
-            .execute("UPDATE devices SET keys_given = 0 WHERE id = ?1 AND revoked = 0 AND last_used = 0", [device_id]);
-    }
-
-    fn keys_take(&self, person_id: &str, device_id: &str) -> std::result::Result<DeviceKeys, KeysError> {
+    /// `step` 1 is the answer to enrolment, 2 the device's own signed fetch.
+    fn keys_take(&self, person_id: &str, device_id: &str, step: i64) -> std::result::Result<DeviceKeys, KeysError> {
         let data_key = self.keys.lock().unwrap().get(person_id).copied().ok_or(KeysError::Locked)?;
         let household_key = self.household_key.lock().unwrap().ok_or(KeysError::Locked)?;
         let db = self.db();
         // One statement: of two requests at once, one gets the keys.
         let taken = db
             .execute(
-                "UPDATE devices SET keys_given = 1 WHERE id = ?1 AND revoked = 0 AND keys_given = 0",
-                [device_id],
+                "UPDATE devices SET keys_given = ?2 WHERE id = ?1 AND revoked = 0 AND keys_given < ?2",
+                params![device_id, step],
             )
             .map_err(|_| KeysError::Given)?;
         if taken == 0 {
@@ -293,7 +256,7 @@ impl Hub {
     /// The keys for a device that came in while the data was locked: once,
     /// and only after one of the person's other devices has opened it.
     pub fn keys_once(&self, device: &Device) -> std::result::Result<DeviceKeys, KeysError> {
-        self.keys_take(&device.person_id, &device.device_id)
+        self.keys_take(&device.person_id, &device.device_id, 2)
     }
 
     fn device_announce(&self, person_id: &str, store: &crate::store::Store, device_id: &str, name: &str, how: &str) {

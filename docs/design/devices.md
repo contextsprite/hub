@@ -10,9 +10,12 @@ Changed after review of the built code (2026-12-24):
   was for, so "five wrong tries end it" could only be charged to every live
   code, and anyone on the network could then end them all. 60 bits and ten
   minutes make guessing hopeless without a count.
-- Bad person-key signatures pause that way in per person, not for the box.
-- A repeated enrolment request gets the same device but no keys; a device
-  that never made a signed request may fetch them once, signed with its key.
+- Bad person-key signatures are refused and not counted: a signature cannot
+  be guessed, and a pause only lets someone who knows a person's id lock
+  that person out.
+- A repeated enrolment request gets the same device but no keys. A device
+  gets the keys at most twice, counted in `box.db`: in the answer that made
+  it, and once by its own signed `GET /v1/keys`.
 Written 2026-12-24 against hub `5e9d731` and apps `fade241`.
 
 The ask: iCloud carries a person's Sprite to every device they own, so a new
