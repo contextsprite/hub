@@ -82,7 +82,7 @@ The model's own `show` call stays in the conversation, as tool calls do now. For
 
 ## What this does not cover
 
-Mail text, documents and files (the answer is in prose, which a query cannot summarise), browser tasks (the page is the data), workflow steps and morning rounds (no person is there to look at a card), and anything asking why, whether, or what to do. Those keep reading as today, or ask first under privacy mode.
+Mail text, documents and files (the answer is in prose, which a query cannot summarise), browser tasks (the page is the data), and anything asking why, whether, or what to do. Those keep reading as today, or ask first under privacy mode.
 
 ## With masking and with a local model
 
@@ -100,11 +100,9 @@ From the masking experiment's lookup count, three figures decide this:
 
 A fair trial: two weeks with the owner, privacy mode on, `show` offered. Count for each question whether it was shown, fell back with a yes, fell back with a no, or was shown wrongly (the owner marks these). Worth building if at least half of lookups are shown rightly first time and wrong answers stay under one in ten. A wrong card is worse here than in chat today, because the model cannot notice it.
 
-## Open questions for the owner
+## Owner decisions
 
-- Is the category list an acceptable leak, or should value lists be off until masking is in?
-- Should privacy mode be per conversation, per source, or a setting for the whole box?
-- Is "nothing matched" worth its one bit? Without it the model cannot retry a blind `LIKE`.
+On 2026-12-24 the owner chose per-source privacy. Short category lists and the “nothing matched” signal remain part of the trial.
 
 ## Step 2 protocol and unattended reads
 

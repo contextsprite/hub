@@ -74,7 +74,7 @@ fn awake(rounds: &Rounds, hour: u32) -> bool {
 /// Whether a round is due now, and what for: the time, or news.
 fn due(store: &Store) -> Option<&'static str> {
     let rounds = settings(store);
-    if !rounds.on || !crate::model::has(store) {
+    if !rounds.on || !crate::model::has(store) || crate::privacy::restricted(store) {
         return None;
     }
     // The first look: from here on, not everything the box ever took in.

@@ -397,5 +397,41 @@ async fn private_reads_wait_for_one_signed_answer() {
         assert_eq!(format!("{log:?}").contains("Hidden Plaza"), send);
         log.clear();
     }
+
+    let wf: WorkflowInfo = phone
+        .post(
+            "/v1/workflows",
+            json!({
+            "name":"Private visit","events":{"ARRIVE":{"item":"location","judge":"A visit?"}},
+            "start":{"on":["ARRIVE"]},"initial":"VISIT","states":{"VISIT":{"entry":[{"tell":"Visit"}],"always":[{"target":"END"}]},"END":{"final":true}}
+            }),
+        )
+        .await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(
+        phone
+            .send(
+                "POST",
+                &format!("{path}/items"),
+                Some(json!({"kind":"location","items":[{"id":"second","at":now,"title":"Hidden Plaza","fields":{"arrived":"Plaza"}}]}))
+            )
+            .await
+            .0,
+        200
+    );
+    let mut failed = false;
+    for _ in 0..100 {
+        let state: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", wf.id)).await;
+        if state
+            .recent
+            .iter()
+            .any(|r| r.outcome == "failed" && r.steps.iter().any(|s| s.text.contains("source privacy")))
+        {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(failed && sent.lock().unwrap().is_empty());
     assert_eq!(phone.get::<Value>("/v1/model/privacy-trial").await, json!({"asked":4,"send":1,"show":3}));
 }

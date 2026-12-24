@@ -615,16 +615,18 @@ impl SpriteMcp {
         caller.store.ask_sql(sql, &kinds, &caller.readable())
     }
 
-    fn query(&self, caller: &Caller, args: &Map<String, Value>, sources: &mut Vec<String>) -> ToolResult {
+    fn query(&self, caller: &Caller, args: &Map<String, Value>, sources: Option<&mut Vec<String>>) -> ToolResult {
         let sql = arg_str(args, "sql")?;
         let answer = self.asked(caller, sql).map_err(|e| {
-            if e.is::<crate::store::WhileRunning>() {
+            if sources.is_some() && crate::privacy::restricted(&caller.store) && e.is::<crate::store::WhileRunning>() {
                 crate::show::FAILED.into()
             } else {
                 e.to_string()
             }
         })?;
-        *sources = answer.sources;
+        if let Some(sources) = sources {
+            *sources = answer.sources;
+        }
         let mut out = json!({ "columns": answer.columns, "rows": answer.rows });
         if answer.more {
             out["note"] = json!(format!(
@@ -1310,7 +1312,7 @@ impl SpriteMcp {
             "save" => self.save(caller, args),
             "update" => self.update(caller, args),
             "sources" => self.sources(caller),
-            "query" => self.query(caller, args, &mut Vec::new()),
+            "query" => self.query(caller, args, None),
             "table_define" => self.table_define(caller, args),
             "table_put" => self.table_put(caller, args),
             "refresh" => self.refresh(caller, args),
@@ -1830,7 +1832,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 let read = tokio::task::spawn_blocking(move || {
                     let mut ids = Vec::new();
                     let value = match tool.as_str() {
-                        "query" => reader.query(&user, &input, &mut ids)?,
+                        "query" => reader.query(&user, &input, Some(&mut ids))?,
                         "search" => reader.search(&user, &input, &mut ids)?,
                         _ => {
                             let v = reader.get(&user, &input)?;

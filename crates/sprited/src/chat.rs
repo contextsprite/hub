@@ -237,16 +237,25 @@ pub fn card(args: &serde_json::Map<String, Value>) -> Result<Value, String> {
 
 /// The cards an answer's tools laid out, in order.
 fn cards(steps: &[Step]) -> Vec<sprite_proto::ChatCard> {
+    let mut ordinary = 0;
     steps
         .iter()
         .filter(|s| s.ok)
+        .filter(|s| {
+            if s.card.is_some() && matches!(s.tool.as_str(), "query" | "search" | "get") {
+                return true;
+            }
+            if s.card.is_some() || s.tool == "card_show" {
+                ordinary += 1;
+            }
+            ordinary <= MOST_CARDS
+        })
         .filter_map(|s| match &s.card {
             // One the box filled itself: the model was not given it.
             Some(card) => Some(card.clone()),
             None if s.tool == "card_show" => serde_json::from_value(serde_json::from_str::<Value>(&s.gave).ok()?["card"].clone()).ok(),
             None => None,
         })
-        .take(MOST_CARDS)
         .collect()
 }
 
@@ -285,6 +294,9 @@ fn fetched_words(files: &[sprite_proto::ChatFile]) -> String {
 fn card_words(card: &sprite_proto::ChatCard) -> String {
     // One the box filled from a query: the model never saw its lines and
     // is not shown them now. It recalls what it asked for.
+    if serde_json::from_str::<Value>(&card.asked).is_ok_and(|v| v.get("tool").is_some()) {
+        return format!("[The person chose to see the rows themselves. Your call was: {}]", card.asked);
+    }
     if !card.asked.is_empty() {
         return format!(
             "[You showed a card with `show`; the box filled it and you were told only `shown`, not what is on it. Your call was: {}]",

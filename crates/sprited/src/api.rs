@@ -702,14 +702,16 @@ async fn source_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, meth
     {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such source"));
     }
+    let restart = change.privacy.is_none() || change.refresh || change.room.is_some() || change.paused.is_some();
     // The person allows it more room, after an update that asks for more.
     if let Some(room) = change.room
         && !store.source_room(&id, &serde_json::to_string(&room).unwrap_or_default())?
     {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such source"));
     }
-    // Either way the connector starts afresh, or stops.
-    hub.source_restart(&device.person_id, &id);
+    if restart {
+        hub.source_restart(&device.person_id, &id);
+    }
     hub.bump();
     let row = store.source(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
     Ok(Json(hub.source_info(&store, &row, true)))
