@@ -100,6 +100,7 @@ pub struct Connectors {
     shipped: PathBuf,
     /// For tests against a local stand-in: connect without TLS.
     plain: bool,
+    wasm_cache: Option<PathBuf>,
     runtime: OnceLock<std::result::Result<Runtime, String>>,
     loaded: Mutex<Compiled>,
     /// One at a time: what is checked about the plugin folders just before
@@ -114,6 +115,7 @@ impl Connectors {
             dir,
             shipped,
             plain,
+            wasm_cache: None,
             runtime: OnceLock::new(),
             loaded: Mutex::new(Compiled::default()),
             publishing: Mutex::new(()),
@@ -421,10 +423,16 @@ impl Connectors {
         self.plain
     }
 
+    /// Use a trusted host-owned folder to cache compiled components (tests only).
+    pub fn with_wasm_cache(mut self, dir: Option<PathBuf>) -> Self {
+        self.wasm_cache = dir;
+        self
+    }
+
     /// A runtime to try a downloaded plugin in before it is kept.
     pub(crate) fn runtime(&self) -> Result<Runtime> {
         self.runtime
-            .get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
+            .get_or_init(|| Runtime::with_cache(self.wasm_cache.clone()).map_err(|e| e.to_string()))
             .clone()
             .map_err(|e| anyhow!(e))
     }
@@ -1326,13 +1334,20 @@ impl Hub {
 
 /// Keep connectors matched to what should run, for as long as the box is up.
 pub fn spawn(hub: Arc<Hub>) {
+    let poll = Duration::from_millis(
+        std::env::var("SPRITE_TEST_SOURCES_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms >= 10)
+            .unwrap_or(10_000),
+    );
     tokio::spawn(async move {
         loop {
             hub.imports().await;
             hub.reconcile();
             tokio::select! {
                 _ = hub.sources_kick.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = tokio::time::sleep(poll) => {}
             }
         }
     });
@@ -1341,6 +1356,10 @@ pub fn spawn(hub: Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_wasm_cache() -> Option<PathBuf> {
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/wasm-cache"))
+    }
 
     fn built(file: &str) -> Vec<u8> {
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
@@ -1358,7 +1377,7 @@ mod tests {
         manifest["id"] = "own-weather".into();
         std::fs::write(folder.join(OWN_MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
-        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false).with_wasm_cache(test_wasm_cache());
 
         // Removed while it compiled: the load fails, and nothing is kept.
         let mut compiles = 0;
@@ -1412,7 +1431,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(folder.join(OWN_COMPONENT), built("weather.wasm")).unwrap();
-        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false);
+        let connectors = Connectors::new(dir.path().to_path_buf(), dir.path().join("none"), false).with_wasm_cache(test_wasm_cache());
 
         // What the caller went by: the manifest that reaches old.example.
         let asked = connectors.info("own-weather").unwrap();

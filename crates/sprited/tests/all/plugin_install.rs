@@ -135,7 +135,7 @@ async fn the_person_is_told_once_when_a_plugin_has_a_newer_version() {
         ("SPRITE_CONNECTORS", dir.path().join("none").to_str().unwrap().to_string()),
         ("SPRITE_PLUGIN_INDEX", format!("http://{addr}/index.json")),
         ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
-        ("SPRITE_UPDATE_EVERY", "1".to_string()),
+        ("SPRITE_TEST_UPDATE_MS", "200".to_string()),
     ];
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
@@ -146,7 +146,7 @@ async fn the_person_is_told_once_when_a_plugin_has_a_newer_version() {
     };
 
     // Only what is installed counts: the index offering a plugin is no update.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(about_plugins().await.is_empty());
 
     assert_eq!(phone.send("POST", "/v1/plugins/weather", Some(json!({}))).await.0, 200);
@@ -163,6 +163,6 @@ async fn the_person_is_told_once_when_a_plugin_has_a_newer_version() {
     assert_eq!(told[0]["text"], "Weather 9.0.0. Start it under Box, Updates.");
 
     // Later looks say nothing more about the same version.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(about_plugins().await.len(), 1);
 }

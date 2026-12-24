@@ -156,7 +156,8 @@ impl Hub {
                 },
                 config.connectors.clone(),
                 config.plain_connections,
-            ),
+            )
+            .with_wasm_cache(config.wasm_cache.clone()),
             plugin_index: config.plugin_index.trim().to_string(),
             plugin_index_seen: Mutex::new(None),
             runners: Mutex::new(Default::default()),

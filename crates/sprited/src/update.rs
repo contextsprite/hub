@@ -214,15 +214,29 @@ impl Hub {
 /// plugins, for as long as the box is up. A box that does not update
 /// itself still looks for its plugins'.
 pub fn spawn(hub: Arc<Hub>) {
-    let every = std::env::var("SPRITE_UPDATE_EVERY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(LOOK_EVERY_SECS)
-        .max(1);
+    let test_ms = std::env::var("SPRITE_TEST_UPDATE_MS").ok().and_then(|s| s.parse::<u64>().ok());
+    let (every, first, tell_again) = match test_ms {
+        Some(ms) => {
+            let d = Duration::from_millis(ms.max(50));
+            (d, d, d)
+        }
+        None => {
+            let secs = std::env::var("SPRITE_UPDATE_EVERY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(LOOK_EVERY_SECS)
+                .max(1);
+            (
+                Duration::from_secs(secs),
+                Duration::from_secs(secs.min(FIRST_LOOK_SECS)),
+                Duration::from_secs(secs.min(TELL_AGAIN_SECS)),
+            )
+        }
+    };
     tokio::spawn(async move {
-        let mut wait = every.min(FIRST_LOOK_SECS);
+        let mut wait = first;
         loop {
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            tokio::time::sleep(wait).await;
             wait = every;
             let plugins = hub.plugin_updates().await;
             if !plugins.is_empty() {
@@ -235,7 +249,7 @@ pub fn spawn(hub: Arc<Hub>) {
             match hub.update_check().await {
                 Ok(Some(version)) => {
                     while !hub.update_tell(&version).await {
-                        tokio::time::sleep(Duration::from_secs(every.min(TELL_AGAIN_SECS))).await;
+                        tokio::time::sleep(tell_again).await;
                         if hub.available.lock().unwrap().as_ref().map(|m| &m.version) != Some(&version) {
                             break;
                         }

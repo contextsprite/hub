@@ -372,7 +372,7 @@ async fn the_box_looks_for_updates_itself_and_tells_its_admin_once() {
     let env = [
         ("SPRITE_UPDATE_URL", releases.serve().await),
         ("SPRITE_RELEASE_KEYS", keys_file.to_str().unwrap().to_string()),
-        ("SPRITE_UPDATE_EVERY", "1".to_string()),
+        ("SPRITE_TEST_UPDATE_MS", "200".to_string()),
     ];
     let socket = test_listener();
     let addr = socket.local_addr().unwrap();
@@ -394,7 +394,7 @@ async fn the_box_looks_for_updates_itself_and_tells_its_admin_once() {
     assert_eq!(update_state(&phone).await.unwrap().available.as_deref(), Some("0.1.1-test"));
 
     // It keeps looking, and says it once.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(told().await, 1);
     sprite.stop();
 }

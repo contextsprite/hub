@@ -67,6 +67,9 @@ pub struct Config {
     pub plugin_index: String,
     /// For tests against a local stand-in: connectors connect without TLS.
     pub plain_connections: bool,
+    /// Optional disk cache for compiled WebAssembly components (tests only).
+    /// Must be owned by the host/test runner and never writable via the API.
+    pub wasm_cache: Option<PathBuf>,
 }
 
 impl Config {
@@ -85,6 +88,7 @@ impl Config {
             plugins: PathBuf::new(),
             plugin_index: String::new(),
             plain_connections: false,
+            wasm_cache: None,
         }
     }
 
@@ -108,6 +112,10 @@ impl Config {
             plugins: PathBuf::from(var("SPRITE_PLUGINS", "")),
             plugin_index: var("SPRITE_PLUGIN_INDEX", plugins::DEFAULT_INDEX),
             plain_connections: var("SPRITE_TEST_PLAIN_CONNECTIONS", "") == "1",
+            wasm_cache: match var("SPRITE_TEST_WASM_CACHE", "") {
+                s if s.is_empty() => None,
+                s => Some(PathBuf::from(s)),
+            },
         })
     }
 }
@@ -242,7 +250,11 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
                 _ = term.recv() => {}
             }
             println!("sprited: stopping");
-            handle.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+            let shutdown_ms = std::env::var("SPRITE_TEST_SHUTDOWN_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5_000);
+            handle.graceful_shutdown(Some(std::time::Duration::from_millis(shutdown_ms)));
         }
     });
     match (config.public_listen, hub.public_url.is_empty()) {

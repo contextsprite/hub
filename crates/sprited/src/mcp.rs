@@ -665,6 +665,9 @@ impl SpriteMcp {
             return Err("at most 500 rows a call".into());
         }
         let (added, changed) = put_rows(&caller.store, &table, rows)?;
+        if added > 0 || changed > 0 {
+            self.hub.bump();
+        }
         Ok(json!({ "table": name, "added": added, "changed": changed, "rows": caller.store.table(name).ok().flatten().map_or(0, |t| t.rows) }))
     }
 

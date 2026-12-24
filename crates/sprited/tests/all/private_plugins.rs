@@ -611,6 +611,7 @@ async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approv
     let mut config = sprited::Config::new(dir.path(), addr);
     config.connectors = dir.path().join("none");
     config.plain_connections = true;
+    config.wasm_cache = Some(wasm_cache(SPRITED));
     let hub = sprited::hub::Hub::open(&config, None).unwrap();
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await

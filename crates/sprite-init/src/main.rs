@@ -383,7 +383,13 @@ impl Init {
                 return Err(());
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(READY_SECS);
+        let ready_timeout = std::env::var("SPRITE_TEST_READY_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms >= 100)
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(READY_SECS));
+        let deadline = Instant::now() + ready_timeout;
         match self.pump(&mut new_running, Some(deadline), counter) {
             Event::Ready => {
                 let (current, previous) = (self.updates.join("current"), self.updates.join("previous"));

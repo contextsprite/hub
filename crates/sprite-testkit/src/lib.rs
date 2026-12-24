@@ -41,9 +41,9 @@ impl BoxProc {
     /// side by side in the build folder.
     pub async fn start_init(sprited: &str, dir: &Path, socket: &TcpListener, env: &[(&str, String)]) -> Self {
         let init = sibling(sprited, "sprite-init");
-        let mut env = env.to_vec();
-        env.push(("SPRITE_SPRITED", sprited.to_string()));
-        Self::start_on(init.to_str().unwrap(), dir, socket, None, &env).await
+        let mut full = vec![("SPRITE_SPRITED", sprited.to_string()), ("SPRITE_TEST_READY_MS", "2000".to_string())];
+        full.extend_from_slice(env);
+        Self::start_on(init.to_str().unwrap(), dir, socket, None, &full).await
     }
 
     /// Start on a chosen address, so a restart comes back where it was.
@@ -62,6 +62,10 @@ impl BoxProc {
             .env("SPRITE_ADDR", addr.to_string())
             // Tests never read the real index of plugins.
             .env("SPRITE_PLUGIN_INDEX", "")
+            // Share compiled wasm components across tests and keep test-only waits short.
+            .env("SPRITE_TEST_WASM_CACHE", wasm_cache(program))
+            .env("SPRITE_TEST_SOURCES_MS", "100")
+            .env("SPRITE_TEST_SHUTDOWN_MS", "200")
             .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
             .stdout(Stdio::null())
             .spawn()
@@ -128,6 +132,16 @@ fn inherit(command: &mut Command, name: &str, socket: &TcpListener) {
             Ok(())
         });
     }
+}
+
+/// Shared disk cache for compiled WebAssembly components inside the build
+/// folder (`target/wasm-cache`), reused across tests and runs.
+pub fn wasm_cache(program: &str) -> PathBuf {
+    Path::new(program)
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| Path::new("target"))
+        .join("wasm-cache")
 }
 
 /// Another binary of this workspace, next to `sprited` in the build folder.

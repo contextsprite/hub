@@ -288,7 +288,7 @@ async fn a_run_remembers_waits_and_takes_answers() {
     let off: WorkflowInfo = phone.post(&one, json!({ "enabled": false })).await;
     assert_eq!((off.enabled, off.active, off.recent[0].outcome.as_str()), (false, 0, "stopped"));
     feed("fix-13", now(), "Arrived at Gym", json!({ "arrived": "Gym" })).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(phone.get::<WorkflowInfo>(&one).await.runs, 4);
 
     // ---- removed ----

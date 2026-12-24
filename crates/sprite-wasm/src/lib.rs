@@ -7,12 +7,15 @@
 pub mod standin;
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::BytesMut;
+use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::component::{
     Accessor, Component, Destination, HasData, Linker, ResourceTable, Source, StreamConsumer, StreamProducer, StreamReader, StreamResult,
@@ -102,6 +105,27 @@ impl WasiView for Ctx {
 pub struct Runtime {
     engine: Engine,
     linker: Arc<Linker<Ctx>>,
+    cache_dir: Option<PathBuf>,
+    engine_key: String,
+}
+
+struct Sha256Hasher(sha2::Sha256);
+
+impl Hasher for Sha256Hasher {
+    fn finish(&self) -> u64 {
+        0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+fn engine_key(engine: &Engine) -> String {
+    let mut hasher = Sha256Hasher(sha2::Sha256::new());
+    engine.precompile_compatibility_hash().hash(&mut hasher);
+    let digest = hex::encode(hasher.0.finalize());
+    digest[..16].to_string()
 }
 
 /// A compiled connector, ready to run any number of times.
@@ -122,6 +146,15 @@ impl HasData for SpriteHost {
 
 impl Runtime {
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_cache(None)
+    }
+
+    /// Create a runtime that optionally caches compiled components on disk.
+    ///
+    /// `cache_dir`, when set, must be a directory owned by the host or test
+    /// runner that neither plugins nor API callers can write to: cached files
+    /// are loaded with [`Component::deserialize_file`].
+    pub fn with_cache(cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         // Connectors mostly wait. Keep what each one reserves small.
@@ -129,6 +162,7 @@ impl Runtime {
         config.memory_guard_size(64 << 10);
         config.memory_reservation_for_growth(1 << 20);
         let engine = Engine::new(&config).map_err(trap)?;
+        let engine_key = engine_key(&engine);
         let mut linker: Linker<Ctx> = Linker::new(&engine);
         // Rust's standard library asks for the WASI 0.2 basics (clocks,
         // random, an exit). The context they get has no files, no
@@ -146,11 +180,44 @@ impl Runtime {
         Ok(Runtime {
             engine,
             linker: Arc::new(linker),
+            cache_dir,
+            engine_key,
         })
     }
 
     /// Compile a component. This is the slow part; do it once.
     pub fn load(&self, wasm: &[u8]) -> anyhow::Result<Loaded> {
+        if let Some(dir) = &self.cache_dir {
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let wasm_hash = hex::encode(sha2::Sha256::digest(wasm));
+            let key = format!("{}-{wasm_hash}", self.engine_key);
+            let path = dir.join(format!("{key}.cwasm"));
+            if path.is_file() {
+                // SAFETY: `cache_dir` is a trusted directory owned by the host
+                // or test runner (never writable by plugins or through the API).
+                // The filename binds both wasmtime's engine compatibility hash
+                // and the SHA-256 of the source wasm bytes, and wasmtime checks
+                // its own artifact header on load.
+                if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &path) } {
+                    return Ok(Loaded { component });
+                }
+            }
+            let component = Component::new(&self.engine, wasm).map_err(trap)?;
+            if let Ok(bytes) = component.serialize()
+                && std::fs::create_dir_all(dir).is_ok()
+            {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            return Ok(Loaded { component });
+        }
         Ok(Loaded {
             component: Component::new(&self.engine, wasm).map_err(trap)?,
         })
@@ -773,5 +840,30 @@ mod home_tests {
         assert!(names_vpn("# made by a VPN\nnameserver 100.100.100.100\nsearch example.ts.net\n"));
         assert!(names_vpn("nameserver fd7a:115c:a1e0::53\n"));
         assert!(!names_vpn("nameserver 192.168.1.1\n# nameserver 100.100.100.100\n"));
+    }
+
+    #[test]
+    fn compiled_component_cache_reuses_and_recovers() {
+        // Minimal empty WebAssembly component: magic + component version/layer.
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        let dir = std::env::temp_dir().join(format!("sprite-wasm-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = super::Runtime::with_cache(Some(dir.clone())).unwrap();
+        // First load compiles and writes one .cwasm entry.
+        rt.load(EMPTY_COMPONENT).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "cwasm"))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let cached = entries[0].path();
+        // Second load hits the cache.
+        rt.load(EMPTY_COMPONENT).unwrap();
+        // A corrupt cache entry falls back to compiling and overwrites it.
+        std::fs::write(&cached, b"not a cwasm").unwrap();
+        rt.load(EMPTY_COMPONENT).unwrap();
+        assert!(std::fs::metadata(&cached).unwrap().len() > 11);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
