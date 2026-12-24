@@ -100,6 +100,7 @@ pub struct Connectors {
     shipped: PathBuf,
     /// For tests against a local stand-in: connect without TLS.
     plain: bool,
+    #[cfg(feature = "test-hooks")]
     wasm_cache: Option<PathBuf>,
     runtime: OnceLock<std::result::Result<Runtime, String>>,
     loaded: Mutex<Compiled>,
@@ -115,6 +116,7 @@ impl Connectors {
             dir,
             shipped,
             plain,
+            #[cfg(feature = "test-hooks")]
             wasm_cache: None,
             runtime: OnceLock::new(),
             loaded: Mutex::new(Compiled::default()),
@@ -424,15 +426,28 @@ impl Connectors {
     }
 
     /// Use a trusted host-owned folder to cache compiled components (tests only).
+    #[cfg(feature = "test-hooks")]
     pub fn with_wasm_cache(mut self, dir: Option<PathBuf>) -> Self {
         self.wasm_cache = dir;
+        self
+    }
+
+    /// No-op when `test-hooks` is not enabled.
+    #[cfg(not(feature = "test-hooks"))]
+    pub fn with_wasm_cache(self, _dir: Option<PathBuf>) -> Self {
         self
     }
 
     /// A runtime to try a downloaded plugin in before it is kept.
     pub(crate) fn runtime(&self) -> Result<Runtime> {
         self.runtime
-            .get_or_init(|| Runtime::with_cache(self.wasm_cache.clone()).map_err(|e| e.to_string()))
+            .get_or_init(|| {
+                #[cfg(feature = "test-hooks")]
+                let rt = Runtime::with_cache(self.wasm_cache.clone());
+                #[cfg(not(feature = "test-hooks"))]
+                let rt = Runtime::new();
+                rt.map_err(|e| e.to_string())
+            })
             .clone()
             .map_err(|e| anyhow!(e))
     }
@@ -1332,15 +1347,21 @@ impl Hub {
     }
 }
 
+fn sources_poll_interval() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SPRITE_TEST_SOURCES_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms >= 10)
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_millis(10_000)
+}
+
 /// Keep connectors matched to what should run, for as long as the box is up.
 pub fn spawn(hub: Arc<Hub>) {
-    let poll = Duration::from_millis(
-        std::env::var("SPRITE_TEST_SOURCES_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&ms| ms >= 10)
-            .unwrap_or(10_000),
-    );
+    let poll = sources_poll_interval();
     tokio::spawn(async move {
         loop {
             hub.imports().await;

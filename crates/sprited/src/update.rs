@@ -210,29 +210,29 @@ impl Hub {
     }
 }
 
+fn update_schedule() -> (Duration, Duration, Duration) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SPRITE_TEST_UPDATE_MS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        let d = Duration::from_millis(ms.max(50));
+        return (d, d, d);
+    }
+    let secs = std::env::var("SPRITE_UPDATE_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(LOOK_EVERY_SECS)
+        .max(1);
+    (
+        Duration::from_secs(secs),
+        Duration::from_secs(secs.min(FIRST_LOOK_SECS)),
+        Duration::from_secs(secs.min(TELL_AGAIN_SECS)),
+    )
+}
+
 /// Keep looking for a newer release, and for newer versions of its
 /// plugins, for as long as the box is up. A box that does not update
 /// itself still looks for its plugins'.
 pub fn spawn(hub: Arc<Hub>) {
-    let test_ms = std::env::var("SPRITE_TEST_UPDATE_MS").ok().and_then(|s| s.parse::<u64>().ok());
-    let (every, first, tell_again) = match test_ms {
-        Some(ms) => {
-            let d = Duration::from_millis(ms.max(50));
-            (d, d, d)
-        }
-        None => {
-            let secs = std::env::var("SPRITE_UPDATE_EVERY")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(LOOK_EVERY_SECS)
-                .max(1);
-            (
-                Duration::from_secs(secs),
-                Duration::from_secs(secs.min(FIRST_LOOK_SECS)),
-                Duration::from_secs(secs.min(TELL_AGAIN_SECS)),
-            )
-        }
-    };
+    let (every, first, tell_again) = update_schedule();
     tokio::spawn(async move {
         let mut wait = first;
         loop {

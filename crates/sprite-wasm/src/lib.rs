@@ -7,7 +7,9 @@
 pub mod standin;
 
 use std::collections::HashMap;
+#[cfg(feature = "test-hooks")]
 use std::hash::{Hash, Hasher};
+#[cfg(feature = "test-hooks")]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::BytesMut;
+#[cfg(feature = "test-hooks")]
 use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasmtime::component::{
@@ -105,12 +108,16 @@ impl WasiView for Ctx {
 pub struct Runtime {
     engine: Engine,
     linker: Arc<Linker<Ctx>>,
+    #[cfg(feature = "test-hooks")]
     cache_dir: Option<PathBuf>,
+    #[cfg(feature = "test-hooks")]
     engine_key: String,
 }
 
+#[cfg(feature = "test-hooks")]
 struct Sha256Hasher(sha2::Sha256);
 
+#[cfg(feature = "test-hooks")]
 impl Hasher for Sha256Hasher {
     fn finish(&self) -> u64 {
         0
@@ -121,6 +128,7 @@ impl Hasher for Sha256Hasher {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 fn engine_key(engine: &Engine) -> String {
     let mut hasher = Sha256Hasher(sha2::Sha256::new());
     engine.precompile_compatibility_hash().hash(&mut hasher);
@@ -144,10 +152,12 @@ impl HasData for SpriteHost {
     type Data<'a> = &'a mut Ctx;
 }
 
+#[cfg(feature = "test-hooks")]
 const CACHE_MAGIC: &[u8; 4] = b"SCW1";
+#[cfg(feature = "test-hooks")]
 const CACHE_HEADER_LEN: usize = CACHE_MAGIC.len() + 32;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-hooks"))]
 fn current_euid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
@@ -156,6 +166,7 @@ fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
+#[cfg(feature = "test-hooks")]
 fn ensure_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
@@ -198,6 +209,7 @@ fn ensure_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 fn cache_entry_digest(key: &str, payload: &[u8]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
     hasher.update(CACHE_MAGIC);
@@ -207,6 +219,7 @@ fn cache_entry_digest(key: &str, payload: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(feature = "test-hooks")]
 fn read_verified_cache(path: &std::path::Path, key: &str) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
@@ -231,6 +244,7 @@ fn read_verified_cache(path: &std::path::Path, key: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[cfg(feature = "test-hooks")]
 fn write_cache_entry(dir: &std::path::Path, path: &std::path::Path, key: &str, payload: &[u8]) {
     use std::io::Write;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -256,20 +270,7 @@ fn write_cache_entry(dir: &std::path::Path, path: &std::path::Path, key: &str, p
 }
 
 impl Runtime {
-    pub fn new() -> anyhow::Result<Self> {
-        Self::with_cache(None)
-    }
-
-    /// Create a runtime that optionally caches compiled components on disk.
-    ///
-    /// `cache_dir`, when set, must be a private owner-only directory (`0700`
-    /// on Unix) owned by the host or test runner that neither plugins nor API
-    /// callers can write to: cached bytes are verified against a key-bound
-    /// digest and loaded with [`Component::deserialize`].
-    pub fn with_cache(cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
-        if let Some(dir) = &cache_dir {
-            ensure_private_dir(dir)?;
-        }
+    fn build_engine_and_linker() -> anyhow::Result<(Engine, Arc<Linker<Ctx>>)> {
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         // Connectors mostly wait. Keep what each one reserves small.
@@ -277,7 +278,6 @@ impl Runtime {
         config.memory_guard_size(64 << 10);
         config.memory_reservation_for_growth(1 << 20);
         let engine = Engine::new(&config).map_err(trap)?;
-        let engine_key = engine_key(&engine);
         let mut linker: Linker<Ctx> = Linker::new(&engine);
         // Rust's standard library asks for the WASI 0.2 basics (clocks,
         // random, an exit). The context they get has no files, no
@@ -292,9 +292,37 @@ impl Runtime {
         state::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         log::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
         plugins::add_to_linker::<_, SpriteHost>(&mut linker, |ctx| ctx).map_err(trap)?;
+        Ok((engine, Arc::new(linker)))
+    }
+
+    pub fn new() -> anyhow::Result<Self> {
+        #[cfg(feature = "test-hooks")]
+        {
+            Self::with_cache(None)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let (engine, linker) = Self::build_engine_and_linker()?;
+            Ok(Runtime { engine, linker })
+        }
+    }
+
+    /// Create a runtime that optionally caches compiled components on disk.
+    ///
+    /// `cache_dir`, when set, must be a private owner-only directory (`0700`
+    /// on Unix) owned by the host or test runner that neither plugins nor API
+    /// callers can write to: cached bytes are verified against a key-bound
+    /// digest and loaded with [`Component::deserialize`].
+    #[cfg(feature = "test-hooks")]
+    pub fn with_cache(cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
+        if let Some(dir) = &cache_dir {
+            ensure_private_dir(dir)?;
+        }
+        let (engine, linker) = Self::build_engine_and_linker()?;
+        let engine_key = engine_key(&engine);
         Ok(Runtime {
             engine,
-            linker: Arc::new(linker),
+            linker,
             cache_dir,
             engine_key,
         })
@@ -302,6 +330,7 @@ impl Runtime {
 
     /// Compile a component. This is the slow part; do it once.
     pub fn load(&self, wasm: &[u8]) -> anyhow::Result<Loaded> {
+        #[cfg(feature = "test-hooks")]
         if let Some(dir) = &self.cache_dir {
             ensure_private_dir(dir)?;
             let wasm_hash = hex::encode(sha2::Sha256::digest(wasm));

@@ -22,9 +22,11 @@ base64 = { workspace = true, optional = true }
 [features]
 # A stand-in mail server for tests, here and in the box.
 standin = ["dep:base64", "tokio/rt-multi-thread"]
+# Compiled-component disk cache and unsafe deserialize, for tests only.
+test-hooks = []
 
 [dev-dependencies]
-sprite-wasm = { path = ".", features = ["standin"] }
+sprite-wasm = { path = ".", features = ["standin", "test-hooks"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 serde_json.workspace = true
 mail-parser = "1"

@@ -36,7 +36,7 @@ const MAX_QUICK_DEATHS: u32 = 5;
 /// after starting is put aside for the version before it.
 const RELEASE_QUICK_DEATHS: u32 = 3;
 /// How long a new release has to report ready before it is rolled back.
-const READY_SECS: u64 = 20;
+use sprite_init::{READY_SECS, ready_timeout};
 /// How long `sprited` has to stop when asked.
 const STOP_SECS: u64 = 10;
 
@@ -383,12 +383,7 @@ impl Init {
                 return Err(());
             }
         };
-        let ready_timeout = std::env::var("SPRITE_TEST_READY_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&ms| ms >= 100)
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(READY_SECS));
+        let ready_timeout = ready_timeout();
         let deadline = Instant::now() + ready_timeout;
         match self.pump(&mut new_running, Some(deadline), counter) {
             Event::Ready => {

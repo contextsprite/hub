@@ -41,7 +41,7 @@ impl BoxProc {
     /// side by side in the build folder.
     pub async fn start_init(sprited: &str, dir: &Path, socket: &TcpListener, env: &[(&str, String)]) -> Self {
         let init = sibling(sprited, "sprite-init");
-        let mut full = vec![("SPRITE_SPRITED", sprited.to_string()), ("SPRITE_TEST_READY_MS", "2000".to_string())];
+        let mut full = vec![("SPRITE_SPRITED", sprited.to_string()), (sprite_init::TEST_READY_MS_ENV, "2000".to_string())];
         full.extend_from_slice(env);
         Self::start_on(init.to_str().unwrap(), dir, socket, None, &full).await
     }

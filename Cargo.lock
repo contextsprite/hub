@@ -3642,6 +3642,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sprite-init",
  "sprite-notes",
  "sprite-proto",
  "sprited",

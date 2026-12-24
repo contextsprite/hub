@@ -47,6 +47,12 @@ jobs:
       # Plugins are WebAssembly components from their own repos; the host's
       # tests run the pinned releases.
       - run: scripts/fetch-plugins.sh
+      # Verify the box binaries built with default features do not enable test-hooks or read SPRITE_TEST_*.
+      - run: |
+          cargo build --locked -p sprited -p sprite-init
+          ! cargo tree -p sprited -p sprite-init -e features,no-dev | grep -q test-hooks
+          ! strings target/debug/sprited target/debug/sprite-init | grep -q SPRITE_TEST_
+          cargo test --locked -p sprite-init --lib
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Includes the zero-connector run: a fresh box with no connector and no

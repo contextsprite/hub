@@ -115,16 +115,24 @@ impl Config {
             connectors: PathBuf::from(var("SPRITE_CONNECTORS", sources::DEFAULT_CONNECTORS)),
             plugins: PathBuf::from(var("SPRITE_PLUGINS", "")),
             plugin_index: var("SPRITE_PLUGIN_INDEX", plugins::DEFAULT_INDEX),
+            #[cfg(feature = "test-hooks")]
             plain_connections: var("SPRITE_TEST_PLAIN_CONNECTIONS", "") == "1",
+            #[cfg(not(feature = "test-hooks"))]
+            plain_connections: false,
+            #[cfg(feature = "test-hooks")]
             wasm_cache: match var("SPRITE_TEST_WASM_CACHE", "") {
                 s if s.is_empty() => None,
                 s => Some(PathBuf::from(s)),
             },
+            #[cfg(not(feature = "test-hooks"))]
+            wasm_cache: None,
+            #[cfg(feature = "test-hooks")]
             in_use_secs: match var("SPRITE_TEST_IN_USE_SECS", "").as_str() {
                 "" => presence::IN_USE_SECS,
                 secs => secs.parse().context("SPRITE_TEST_IN_USE_SECS must be a number of seconds")?,
             },
-            },
+            #[cfg(not(feature = "test-hooks"))]
+            in_use_secs: presence::IN_USE_SECS,
         })
     }
 }
@@ -259,11 +267,7 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
                 _ = term.recv() => {}
             }
             println!("sprited: stopping");
-            let shutdown_ms = std::env::var("SPRITE_TEST_SHUTDOWN_MS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(5_000);
-            handle.graceful_shutdown(Some(std::time::Duration::from_millis(shutdown_ms)));
+            handle.graceful_shutdown(Some(std::time::Duration::from_millis(shutdown_grace_ms())));
         }
     });
     match (config.public_listen, hub.public_url.is_empty()) {
@@ -306,6 +310,14 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     .await
     .context("serve")?;
     Ok(())
+}
+
+fn shutdown_grace_ms() -> u64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SPRITE_TEST_SHUTDOWN_MS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        return ms;
+    }
+    5_000
 }
 
 /// Said to the model wherever it writes something a person will read:
