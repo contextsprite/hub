@@ -444,3 +444,74 @@ async fn with_the_switch_off_a_device_comes_in_as_before() {
         404
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_device_and_its_question_outlive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = test_listener();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let person = DeviceKey::generate();
+    let key = json!({ "public_key": person.public_b64() });
+    assert_eq!(phone.send("PUT", "/v1/person/key", Some(key)).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
+    let addr = sprite.addr;
+    let join = async |name: &str| {
+        Phone::join_with_person_key(addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name)
+            .await
+            .unwrap()
+    };
+    let unlock = json!({ "data_key": phone.data_key, "household_key": phone.household_key });
+
+    // Two are asked about while the data is open, one while it is locked.
+    let mut mac = join("Mac").await;
+    let pad = join("Pad").await;
+    assert!(question(&phone, &mac.device_id).await.is_some());
+    assert_eq!(phone.send("POST", "/v1/lock", Some(json!({}))).await.0, 200);
+    let late = join("Late").await;
+
+    sprite.stop();
+    let sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[]).await;
+    assert_eq!(phone.get::<Status>("/v1/status").await.state, BoxState::Locked);
+    // All three still wait and are listed so. One is allowed before the
+    // data is open.
+    assert!(waits(&mac.send("GET", "/v1/status", None).await));
+    assert!(waits(&late.send("GET", "/v1/status", None).await));
+    assert_eq!(phone.get::<Vec<DeviceInfo>>("/v1/devices").await.iter().filter(|d| d.waiting).count(), 3);
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", pad.device_id), Some(json!({}))).await.0,
+        200
+    );
+
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock.clone())).await.0, 200);
+    // The question that was kept can be answered; the one already answered
+    // is gone with the usual notice in its place; the one never written is
+    // asked now, without the name that was only in memory.
+    assert!(question(&phone, &pad.device_id).await.is_none());
+    assert!(phone.get::<Value>("/v1/notices").await.to_string().contains("Pad was added through iCloud"));
+    let asked = question(&phone, &late.device_id).await.expect("asked on opening");
+    assert!(asked.text.contains("A new device asks to join"), "{asked:?}");
+    assert_eq!(asked.choices, ["allow", "refuse"]);
+    let asked = question(&phone, &mac.device_id).await.expect("still asked");
+    assert_eq!(asked.choices, ["allow", "refuse"]);
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", mac.device_id), Some(json!({}))).await.0,
+        200
+    );
+    mac.fetch_keys().await.expect("the keys");
+    assert_eq!(mac.data_key, phone.data_key);
+
+    // One whose time runs out while the data is locked: its question goes
+    // when the data is opened.
+    sprite.stop();
+    let _sprite = BoxProc::start_on(SPRITED, dir.path(), &socket, None, &[("SPRITE_TEST_ASK_SECS", "1".into())]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(late.send("GET", "/v1/status", None).await.0, 401, "gone, not waiting");
+    assert_eq!(phone.send("POST", "/v1/unlock", Some(unlock)).await.0, 200);
+    assert!(question(&phone, &late.device_id).await.is_none());
+    assert_eq!(
+        phone.send("POST", &format!("/v1/devices/{}/allow", late.device_id), Some(json!({}))).await.0,
+        404
+    );
+}

@@ -2247,6 +2247,15 @@ impl Store {
         Ok(())
     }
 
+    /// The names, each once, under which a question that starts with
+    /// `prefix` is still before the person.
+    pub fn notices_asking(&self, prefix: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT DISTINCT run FROM notices WHERE done = 0 AND choices != '' AND substr(run, 1, ?2) = ?1")?;
+        let rows = stmt.query_map(rusqlite::params![prefix, prefix.len() as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The person answered a run, or it ended: what it said before is
     /// done with, all of it or only what asked for an answer. `keep`
     /// are the notices it has only just sent.

@@ -136,14 +136,12 @@ impl Hub {
         }
         // Boxes made before a person could ask to be asked first.
         if db.prepare("SELECT waiting FROM devices LIMIT 0").is_err() {
-            db.execute_batch(
-                "ALTER TABLE devices ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0;",
-            )?;
+            db.execute_batch("ALTER TABLE devices ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0")?;
         }
-        // A device that waited for a yes when the box stopped asks again:
-        // its name and the question about it were kept in memory only.
-        db.execute("DELETE FROM devices WHERE waiting = 1", [])?;
+        // Looked at by itself: a box stopped between the two has only the first.
+        if db.prepare("SELECT ask_first FROM people LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 0")?;
+        }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
             None => {
