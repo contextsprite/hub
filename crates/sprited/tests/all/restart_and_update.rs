@@ -20,6 +20,29 @@ use sprite_testkit::*;
 
 const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
 
+#[tokio::test]
+async fn concurrent_boxes_keep_distinct_ports() {
+    const COUNT: usize = 12;
+    let ready = Arc::new(tokio::sync::Barrier::new(COUNT));
+    let mut starts = tokio::task::JoinSet::new();
+    for _ in 0..COUNT {
+        let ready = ready.clone();
+        let dir = tempfile::tempdir().unwrap();
+        starts.spawn(async move {
+            ready.wait().await;
+            let sprite = BoxProc::start_with(SPRITED, dir.path(), &[("TOKIO_WORKER_THREADS", "1".into())]).await;
+            (sprite, dir)
+        });
+    }
+
+    // Keep every daemon alive until all have answered the HTTPS readiness probe.
+    let boxes = starts.join_all().await;
+    let mut ports = std::collections::HashSet::new();
+    for (sprite, _) in &boxes {
+        assert!(ports.insert(sprite.addr.port()), "duplicate port at {}", sprite.addr);
+    }
+}
+
 /// A stand-in push relay: it records what boxes ask it to send, and says
 /// which network it saw them on.
 async fn push_relay() -> (String, Arc<Mutex<Vec<PushRequest>>>) {
