@@ -86,6 +86,10 @@ pub struct Hub {
     pub(crate) sources_kick: tokio::sync::Notify,
     /// Notices not yet announced on their person's phones: (person, number).
     pub(crate) news: Mutex<Vec<(String, u64)>>,
+    /// When each device was last used, as seen since this start.
+    pub(crate) used: Mutex<HashMap<String, crate::presence::Used>>,
+    /// How long after a request a device counts as in use.
+    pub(crate) in_use_secs: u64,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -116,6 +120,10 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS push_targets (device_id TEXT PRIMARY KEY, platform TEXT NOT NULL, token TEXT NOT NULL,
                environment TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);",
         )?;
+        // Boxes made before a device's last use was kept.
+        if db.prepare("SELECT last_used FROM devices LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0")?;
+        }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
             None => {
@@ -162,6 +170,8 @@ impl Hub {
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
             news: Mutex::new(Vec::new()),
+            used: Mutex::new(HashMap::new()),
+            in_use_secs: config.in_use_secs,
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),

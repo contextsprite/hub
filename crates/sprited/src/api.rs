@@ -56,6 +56,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/lease", get(lease_state).post(lease_make).delete(lease_drop))
         .route("/v1/lease/answer", post(lease_answer))
         .route("/v1/push", put(push_target))
+        .route("/v1/devices", get(devices))
         .route("/v1/update", get(update_state).post(update))
         .route("/v1/notes", get(notes))
         .route("/v1/notes/{id}/sync", post(note_sync))
@@ -142,6 +143,7 @@ fn authed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8
     let device = hub.device(device_id)?.ok_or_else(denied)?;
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
     verify_request(&device.public_key, method.as_str(), path, time, body, sig).map_err(|_| denied())?;
+    hub.device_used(&device.device_id);
     Ok(device)
 }
 
@@ -258,6 +260,20 @@ async fn lease_answer(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, hea
     let made = hub.lease_answer(&device, &req)?;
     println!("sprited: unlocked by a leased device.");
     Ok(Json(made))
+}
+
+/// The person's own devices and when each was last used. Names are in the
+/// person's store, so a locked box gives them empty.
+async fn devices(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<DeviceInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let mut devices = hub.devices_of(&device.person_id, &device.device_id);
+    if let Some(store) = hub.store(&device.person_id) {
+        let names = store.device_names()?;
+        for d in &mut devices {
+            d.name = names.get(&d.device_id).cloned().unwrap_or_default();
+        }
+    }
+    Ok(Json(devices))
 }
 
 async fn lease_drop(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {

@@ -372,6 +372,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn device_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT device_id, name FROM devices_info")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- notes ----
 
     fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(NoteSummary, Vec<u8>)> {

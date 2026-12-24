@@ -450,6 +450,27 @@ pub struct PushRequest {
     pub r#ref: Option<u64>,
 }
 
+/// `GET /v1/devices`: one of the person's own devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    /// The name it was given when paired. Empty while the box is locked.
+    #[serde(default)]
+    pub name: String,
+    /// When it was paired, in seconds since 1970.
+    pub created_at: u64,
+    /// When it last made a request, in seconds since 1970. 0 for never.
+    #[serde(default)]
+    pub last_used: u64,
+    /// Whether the box counts it as in use now. A notice is announced on
+    /// the device in use only, or on all of them when none is.
+    #[serde(default)]
+    pub in_use: bool,
+    /// Whether this is the device asking.
+    #[serde(default)]
+    pub this: bool,
+}
+
 /// The push relay's answer, also to `GET /v1/net`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSent {
