@@ -320,6 +320,12 @@ What works when:
   console code while the box stays open. If the data is locked at that
   moment, the answer says nothing on the box can open it any more.
 
+Names are not trusted with the terminal. A device chooses its own name,
+a waiting one too, so the console writes every control character, line
+break and text-direction mark in a device's or a person's name as
+`\u{..}` and doubles a backslash. Each device stays on its one line, and
+a name cannot hide "waiting" or draw a row that is not a device.
+
 What it adds for an attacker: nothing. Whoever can run these already has
 the box's account on its machine, so the data folder (they could mark a
 device revoked in `box.db` by hand) and, while data is open, the process

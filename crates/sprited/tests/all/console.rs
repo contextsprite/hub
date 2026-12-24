@@ -259,3 +259,36 @@ async fn a_data_folder_others_can_write_to_gets_no_console() {
     let (code, out, _) = console(dir.path(), &["join-code"]);
     assert_eq!((code, out.as_str()), (1, ""));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_with_line_breaks_or_terminal_controls_stays_on_its_own_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sprite, phone) = claimed(dir.path()).await;
+    let person = DeviceKey::generate();
+    assert_eq!(
+        phone.send("PUT", "/v1/person/key", Some(json!({ "public_key": person.public_b64() }))).await.0,
+        200
+    );
+    assert_eq!(phone.send("PUT", "/v1/person/ask", Some(json!({ "ask_first": true }))).await.0, 200);
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    // A waiting device picks a name that would wipe its own row and draw
+    // another in its place.
+    let name = "Mac\x1b[2K\r\n  d_0000  Phone  claimed the box\u{202e}";
+    let mac = Phone::join_with_person_key(sprite.addr, &info.cert_pem, &info.box_id, &phone.person_id, &person, name)
+        .await
+        .expect("kept as waiting");
+
+    let (code, out, _) = console(dir.path(), &["devices"]);
+    assert_eq!(code, 0);
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "a control reached the terminal: {out:?}");
+    assert!(!out.contains('\u{202e}'), "{out:?}");
+    // One heading and one line for each of the two devices, no more.
+    assert_eq!(out.lines().count(), 3, "{out:?}");
+    assert!(!out.lines().any(|l| l.trim_start().starts_with("d_0000")), "{out:?}");
+    let line = out
+        .lines()
+        .find(|l| l.contains(&mac.device_id))
+        .unwrap_or_else(|| panic!("not listed: {out:?}"));
+    assert!(line.contains("Mac\\u{1b}[2K\\u{d}\\u{a}"), "{line:?}");
+    assert!(line.ends_with("waiting to be allowed"), "{line:?}");
+}

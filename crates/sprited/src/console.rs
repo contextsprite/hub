@@ -156,9 +156,33 @@ fn name_of(hub: &Hub, person_id: &str) -> String {
     hub.store(person_id).and_then(|store| store.meta("name").ok().flatten()).unwrap_or_default()
 }
 
+/// A stored name made safe to print. A device chooses its own name, a
+/// waiting one too, so a name is not trusted with the terminal: a line
+/// break could start a row that was never a device, and a control or a
+/// text-direction mark could hide "waiting" or move the id. Each such
+/// character is written out as `\u{..}`, and a backslash is doubled so
+/// the written form cannot be faked either.
+fn plain(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let hidden = c.is_control()
+            || matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
+        if hidden {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// A person as the console shows them: `Name (id)`, or the id alone.
 fn shown(hub: &Hub, person_id: &str) -> String {
-    match name_of(hub, person_id).as_str() {
+    match plain(&name_of(hub, person_id)).as_str() {
         "" => person_id.to_string(),
         name => format!("{name} ({person_id})"),
     }
@@ -230,7 +254,7 @@ fn devices(hub: &Hub, person_id: &str) -> String {
             Some(names) => names.get(&d.device_id).cloned().unwrap_or_default(),
             None => String::new(),
         };
-        let name = if name.is_empty() { "-".to_string() } else { name };
+        let name = if name.is_empty() { "-".to_string() } else { plain(&name) };
         let how = match d.how.as_str() {
             "claim" => "claimed the box",
             "code" => "joined with a code",
@@ -369,6 +393,16 @@ pub fn command(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_cannot_break_out_of_its_line() {
+        assert_eq!(plain("Kitchen tablet (old) é 手机"), "Kitchen tablet (old) é 手机");
+        assert_eq!(plain("a\nb\r\tc"), "a\\u{a}b\\u{d}\\u{9}c");
+        assert_eq!(plain("\x1b[2K\x1b[1Agone\x07\u{9b}"), "\\u{1b}[2K\\u{1b}[1Agone\\u{7}\\u{9b}");
+        assert_eq!(plain("x\u{202e}y\u{2028}z\u{200b}"), "x\\u{202e}y\\u{2028}z\\u{200b}");
+        // What is written out cannot be typed in to look the same.
+        assert_eq!(plain("a\\u{a}b"), "a\\\\u{a}b");
+    }
 
     #[test]
     fn with_several_people_one_must_be_named() {
