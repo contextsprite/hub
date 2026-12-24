@@ -259,10 +259,10 @@ impl Note {
     fn block_map(&self, id: &str) -> Result<(usize, LoroMap)> {
         let list = self.blocks_list();
         for i in 0..list.len() {
-            if let Some(ValueOrContainer::Container(Container::Map(m))) = list.get(i) {
-                if map_str(&m, "id").as_deref() == Some(id) {
-                    return Ok((i, m));
-                }
+            if let Some(ValueOrContainer::Container(Container::Map(m))) = list.get(i)
+                && map_str(&m, "id").as_deref() == Some(id)
+            {
+                return Ok((i, m));
             }
         }
         Err(NoteError::NoBlock(id.to_string()))
@@ -578,13 +578,12 @@ impl Note {
         let pos = found.pos + usize::from(cursor.side == Side::Right && found.side == Side::Right);
         let list = self.blocks_list();
         for i in 0..list.len() {
-            if let Some(ValueOrContainer::Container(Container::Map(m))) = list.get(i) {
-                if let Some(t) = text_of(&m) {
-                    if t.id() == cursor.container {
-                        let offset = t.convert_pos(pos, PosType::Unicode, PosType::Utf16)?;
-                        return Some((map_str(&m, "id")?, offset));
-                    }
-                }
+            if let Some(ValueOrContainer::Container(Container::Map(m))) = list.get(i)
+                && let Some(t) = text_of(&m)
+                && t.id() == cursor.container
+            {
+                let offset = t.convert_pos(pos, PosType::Unicode, PosType::Utf16)?;
+                return Some((map_str(&m, "id")?, offset));
             }
         }
         None

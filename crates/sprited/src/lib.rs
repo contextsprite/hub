@@ -268,10 +268,11 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
         async move {
             // Tell sprite-init this version works: it is serving, and every
             // key kept across the swap still opens its data.
-            if handle.listening().await.is_some() && kept_ok {
-                if let Some(keeper) = &hub.keeper {
-                    keeper.ready();
-                }
+            if handle.listening().await.is_some()
+                && kept_ok
+                && let Some(keeper) = &hub.keeper
+            {
+                keeper.ready();
             }
         }
     });
@@ -286,6 +287,12 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     Ok(())
 }
 
+/// Said to the model wherever it writes something a person will read:
+/// what the box shows is in English, whatever language it came in.
+pub const IN_ENGLISH: &str = "Write everything you write in English, whatever language the mail, page or other thing you read is in: \
+    say in English what it says, also in titles, summaries and values you read out of it. \
+    Names of people, companies, products and places, and codes and numbers, stay exactly as written.";
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -298,9 +305,3 @@ mod tests {
         assert_eq!(super::iso(951_782_400), "2000-02-29T00:00:00Z");
     }
 }
-
-/// Said to the model wherever it writes something a person will read:
-/// what the box shows is in English, whatever language it came in.
-pub const IN_ENGLISH: &str = "Write everything you write in English, whatever language the mail, page or other thing you read is in: \
-    say in English what it says, also in titles, summaries and values you read out of it. \
-    Names of people, companies, products and places, and codes and numbers, stay exactly as written.";
