@@ -3,7 +3,9 @@
 //! device off again. See `sprite_proto::join` for the two proofs.
 //!
 //! Join codes live in memory only: a restart ends them, and nothing about
-//! them is written to `box.db`.
+//! them is written to `box.db`. A device that waits for a yes is a row there
+//! and outlives a restart; the question about it is in its person's data,
+//! and is put right when that is opened.
 //!
 //! A wrong proof of a join code is not counted. The proof does not say
 //! which code it was meant for, so a count could only be charged to every
@@ -187,7 +189,8 @@ impl Hub {
         self.waiting_sweep();
         // A join code is a yes from a device that is in; the person key
         // alone is not one for a person who asked to be asked first.
-        let ask = how == "icloud" && self.ask_first(&person_id);
+        // A setting that cannot be read lets nobody in.
+        let ask = how == "icloud" && self.ask_first(&person_id).map_err(other)?;
 
         let device_key = req.device_key.trim();
         let (device_id, again) = {
@@ -259,11 +262,9 @@ impl Hub {
 
     // ---- "Ask me on another device first" ----
 
-    pub fn ask_first(&self, person_id: &str) -> bool {
-        self.db()
-            .query_row("SELECT ask_first FROM people WHERE id = ?1", [person_id], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            != 0
+    pub fn ask_first(&self, person_id: &str) -> Result<bool> {
+        let on: i64 = self.db().query_row("SELECT ask_first FROM people WHERE id = ?1", [person_id], |r| r.get(0))?;
+        Ok(on != 0)
     }
 
     pub fn ask_first_set(&self, person_id: &str, on: bool) -> Result<()> {
@@ -438,6 +439,46 @@ impl Hub {
                 Some(false) => self.device_announce(person_id, &store, &w.device_id, &w.name, w.how),
                 None => {}
             }
+        }
+        self.asks_settle(person_id, &store);
+    }
+
+    /// Make the questions in the person's data fit the devices that wait.
+    /// They drift apart while the data is locked or the box is stopped: a
+    /// device is answered or dropped and its question stays, or a device
+    /// still waits and the question about it was never written.
+    fn asks_settle(&self, person_id: &str, store: &crate::store::Store) {
+        // device id -> whether it waits, for every device not taken off.
+        let live: HashMap<String, bool> = {
+            let db = self.db();
+            let Ok(mut stmt) = db.prepare("SELECT id, waiting FROM devices WHERE person_id = ?1 AND revoked = 0") else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([person_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) else {
+                return;
+            };
+            let Ok(live) = rows.collect::<rusqlite::Result<_>>() else { return };
+            live
+        };
+        let Ok(asked) = store.notices_asking(DEVICE_ASK_RUN) else { return };
+        let mut names = store.device_names().unwrap_or_default();
+        let mut name_of = |id: &str| names.remove(id).filter(|n| !n.is_empty()).unwrap_or_else(|| "A new device".to_string());
+        for run in &asked {
+            let device_id = &run[DEVICE_ASK_RUN.len()..];
+            match live.get(device_id) {
+                Some(true) => {}
+                // Allowed meanwhile: the usual notice stands in its place.
+                Some(false) => {
+                    let _ = store.notices_close(run);
+                    self.device_announce(person_id, store, device_id, &name_of(device_id), "icloud");
+                }
+                None => {
+                    let _ = store.notices_close(run);
+                }
+            }
+        }
+        for (device_id, _) in live.iter().filter(|(id, waits)| **waits && !asked.contains(&format!("{DEVICE_ASK_RUN}{id}"))) {
+            self.device_ask(person_id, store, device_id, &name_of(device_id));
         }
     }
 

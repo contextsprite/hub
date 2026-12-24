@@ -230,7 +230,14 @@ the notice carries Allow and Refuse. As built:
   key is not let back in.
 - A waiting device counts toward the 12, is listed by `GET /v1/devices`
   with `waiting: true`, and is dropped after ten minutes without an answer;
-  the same device may then ask again. A restart of the box drops it too.
+  the same device may then ask again. It outlives a restart of the box,
+  and the ten minutes run on from when it asked.
+- The question lives in the person's data, the waiting device in `box.db`.
+  Each time the data is opened the two are made to fit: a question whose
+  device was answered or dropped meanwhile is closed, and a device that
+  still waits without one is asked about (as "A new device" if its name
+  was only in memory when the box stopped).
+- A setting that cannot be read lets nobody in: the enrolment fails.
 - A join code is a yes from a device that is in: joining with one is never
   made to wait, also for a device that was waiting.
 

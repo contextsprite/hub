@@ -236,7 +236,7 @@ async fn status(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: 
         version: crate::update::running_version(),
         role: hub.role(&device.person_id),
         person_key: !hub.person_key(&device.person_id).is_empty(),
-        ask_first: hub.ask_first(&device.person_id),
+        ask_first: hub.ask_first(&device.person_id)?,
         person_id: device.person_id,
         person_name,
     }))
@@ -405,7 +405,7 @@ async fn person_key_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri,
 async fn ask_first(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<AskFirst> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(AskFirst {
-        ask_first: hub.ask_first(&device.person_id),
+        ask_first: hub.ask_first(&device.person_id)?,
     }))
 }
 
