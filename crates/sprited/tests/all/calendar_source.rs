@@ -51,14 +51,16 @@ fn calendar(with_dentist: bool) -> String {
 }
 
 async fn until<T, F: AsyncFnMut() -> T>(what: &str, mut ask: F, done: impl Fn(&T) -> bool) -> T {
-    for _ in 0..300 {
+    // Two minutes: the first look waits for the plugin to be compiled, and on a busy
+    // machine (CI, with the other tests compiling theirs) that alone has passed 30 seconds.
+    for _ in 0..1200 {
         let answer = ask().await;
         if done(&answer) {
             return answer;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("waited 30 seconds for {what}");
+    panic!("waited two minutes for {what}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
