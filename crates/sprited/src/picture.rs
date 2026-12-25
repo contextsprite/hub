@@ -61,8 +61,10 @@ pub const SHOWN: &[(&str, &[&str])] = &[
     ("goal", &["title", "state", "status", "at_least", "at_most", "per", "value"]),
 ];
 
-/// What a line of a plugin may always name beside its marked fields.
-const ALWAYS: [&str; 2] = ["title", "at"];
+/// Whether a `now` line's manifest marks `name` as fit for a model.
+fn is_marked(hook: &NowLine, name: &str) -> bool {
+    hook.fields.iter().any(|f| f.model && f.name == name)
+}
 
 /// The fields of one item of a kind, cut down to those `SHOWN` names:
 /// the only way this module reads an item's fields.
@@ -117,12 +119,11 @@ fn row_names(row: &str) -> Vec<&str> {
 /// Why a `now` line cannot be used, if it cannot: its row names a field
 /// the manifest does not mark as fit for a model.
 fn unfit(hook: &NowLine) -> Option<String> {
-    let fit = |name: &str| ALWAYS.contains(&name) || hook.fields.iter().any(|f| f.model && f.name == name);
-    let bad: Vec<&str> = row_names(&hook.row).into_iter().filter(|name| !fit(name)).collect();
+    let bad: Vec<&str> = row_names(&hook.row).into_iter().filter(|name| !is_marked(hook, name)).collect();
     (!bad.is_empty()).then(|| {
         format!(
             "its `now` line for `{}` names {}, which its manifest does not list under that line's `fields` with `\"model\": true`; \
-             only `{{title}}`, `{{at}}` and fields marked so may be shown to a model",
+             only fields marked so may be shown to a model",
             hook.items,
             bad.iter().map(|b| format!("`{{{b}}}`")).collect::<Vec<_>>().join(", ")
         )
@@ -158,7 +159,7 @@ fn marked(hook: &NowLine, raw: &str) -> Value {
         Ok(Value::Object(all)) => all,
         _ => return Value::Object(Default::default()),
     };
-    all.retain(|key, _| hook.fields.iter().any(|f| f.model && f.name == *key));
+    all.retain(|key, _| is_marked(hook, key));
     Value::Object(all)
 }
 
@@ -538,7 +539,13 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
                     continue;
                 }
                 let f = marked(hook, &raw);
-                let line = fill(&hook.row, &title, &local(at, offset).format("%a %H:%M").to_string(), &f);
+                let title = if is_marked(hook, "title") { title.as_str() } else { "" };
+                let at = if is_marked(hook, "at") {
+                    local(at, offset).format("%a %H:%M").to_string()
+                } else {
+                    String::new()
+                };
+                let line = fill(&hook.row, title, &at, &f);
                 let line = short(&line, LINE);
                 if line.is_empty() {
                     continue;
@@ -910,8 +917,8 @@ mod tests {
             "meter",
             serde_json::json!([
                 { "items": "reading", "row": "{title} is at {level} {unit} {gone}", "limit": 5,
-                  "fields": [{ "name": "level", "model": true }, { "name": "unit", "model": true }, { "name": "gone", "model": true }] },
-                { "items": "email", "row": "{title}" }
+                  "fields": [{ "name": "title", "model": true }, { "name": "level", "model": true }, { "name": "unit", "model": true }, { "name": "gone", "model": true }] },
+                { "items": "email", "row": "{title}", "fields": [{ "name": "title", "model": true }] }
             ]),
         );
         let without = plugin("plain", serde_json::json!([]));
@@ -1073,38 +1080,54 @@ mod tests {
             }
             p
         };
-        let marks = |level: bool, owner: Option<bool>| {
+        let marks = |title: Option<bool>, level: bool, owner: Option<bool>| {
             let mut fields = vec![serde_json::json!({ "name": "level", "model": level })];
+            fields.extend(title.map(|model| serde_json::json!({ "name": "title", "model": model })));
             fields.extend(owner.map(|model| serde_json::json!({ "name": "owner", "model": model })));
             Value::Array(fields)
         };
 
         // Marked and named: shown. Marked beside it or not, what the row does not name is not.
-        let good = plugin(marks(true, None), "{title} is at {level}");
+        let good = plugin(marks(Some(true), true, None), "{title} is at {level}");
         assert_eq!(refused(&good), None);
         let p = look(fit(good.clone()));
         assert!(p.text.contains("- Greenhouse: The vent is at 21\n"), "{}", p.text);
         assert!(p.facts.contains(&"~now:src_m:0=The vent is at 21".to_string()), "{:?}", p.facts);
 
-        // A row that names a field without the mark, listed or not, is refused with the reason,
-        for bad in [
-            plugin(marks(true, None), "{title} of {owner} is at {level}"),
-            plugin(marks(true, Some(false)), "{title} of {owner} is at {level}"),
-            plugin(Value::Array(vec![serde_json::json!({ "name": "owner" })]), "{owner}"),
-            plugin(serde_json::json!([]), "{title} at {address}"),
+        // A row that names a field without the mark, listed or not (including `{title}` and `{at}`), is refused with the reason,
+        for (bad, missing) in [
+            (plugin(marks(Some(true), true, None), "{title} of {owner} is at {level}"), "`{owner}`"),
+            (plugin(marks(Some(true), true, Some(false)), "{title} of {owner} is at {level}"), "`{owner}`"),
+            (plugin(Value::Array(vec![serde_json::json!({ "name": "owner" })]), "{owner}"), "`{owner}`"),
+            (plugin(serde_json::json!([]), "{title} at {address}"), "`{address}`"),
+            (plugin(serde_json::json!([]), "{title}"), "`{title}`"),
+            (plugin(marks(None, true, None), "{title} is at {level}"), "`{title}`"),
+            (plugin(marks(Some(false), true, None), "{title} is at {level}"), "`{title}`"),
+            (plugin(Value::Array(vec![serde_json::json!({ "name": "title" })]), "{title}"), "`{title}`"),
+            (plugin(serde_json::json!([]), "{title} at {at}"), "`{at}`"),
         ] {
             let why = refused(&bad).unwrap();
             assert!(why.contains("`now` line for `reading`") && why.contains("\"model\": true"), "{why}");
-            assert!(why.contains("`{owner}`") || why.contains("`{address}`"), "{why}");
-            // loaded, the line is gone; and even unloaded as it is, nothing of it is in the picture.
+            assert!(why.contains(missing), "expected {missing} in {why}");
+            // loaded, the line is gone; and even unloaded as it is, nothing of it is in the picture or facts.
             assert!(fit(bad.clone()).now.is_empty());
-            assert_eq!(look(fit(bad.clone())).parts, ["time"]);
-            assert_eq!(look(bad).parts, ["time"]);
+            let fitted = look(fit(bad.clone()));
+            assert_eq!(fitted.parts, ["time"]);
+            assert!(!fitted.text.contains("The vent") && !fitted.facts.iter().any(|f| f.contains("The vent")));
+            let raw_p = look(bad);
+            assert_eq!(raw_p.parts, ["time"]);
+            assert!(!raw_p.text.contains("The vent") && !raw_p.facts.iter().any(|f| f.contains("The vent")));
         }
         // Only the marked fields of an item are handed to the row at all.
         assert_eq!(marked(&good.now[0], &fields), serde_json::json!({ "level": 21 }));
-        // A row of title and time needs no mark.
-        assert_eq!(refused(&plugin(serde_json::json!([]), "{title} at {at}")), None);
+        // A row of title and time passes only when both are marked fit for a model.
+        let marked_title_at = plugin(
+            serde_json::json!([{ "name": "title", "model": true }, { "name": "at", "model": true }]),
+            "{title} at {at}",
+        );
+        assert_eq!(refused(&marked_title_at), None);
+        let p = look(fit(marked_title_at));
+        assert!(p.text.contains("- Greenhouse: The vent at Fri 11:50\n"), "{}", p.text);
     }
 
     #[test]
@@ -1113,7 +1136,7 @@ mod tests {
         let store = store(dir.path());
         let meter: ConnectorInfo = serde_json::from_value(serde_json::json!({
             "id": "meter", "name": "Meter", "version": "1", "writes": ["reading"],
-            "now": [{ "items": "reading", "row": "{title} is at {level}", "fields": [{ "name": "level", "model": true }] }]
+            "now": [{ "items": "reading", "row": "{title} is at {level}", "fields": [{ "name": "title", "model": true }, { "name": "level", "model": true }] }]
         }))
         .unwrap();
         store.source_add("src_m", "meter", "Greenhouse", "{}", "").unwrap();

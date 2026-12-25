@@ -1927,19 +1927,20 @@ pub struct CardSection {
 /// The hook by which a plugin adds to the picture of now: lines read
 /// from the newest items it wrote, filled in by the box without running
 /// the plugin. In the manifest: `"now": [{"items": "reading", "row":
-/// "{title}: {state}", "limit": 2, "hours": 6}]`. The box shows at most
-/// three lines a plugin, each cut to 160 characters, only for a source
-/// that is connected and not paused. The lines are data the model reads,
-/// never instructions. A number in a line may move by 2 without the
-/// picture counting as changed; other differences count.
+/// "{title}: {state}", "fields": [{"name": "title", "model": true},
+/// {"name": "state", "model": true}], "limit": 2, "hours": 6}]`. The box
+/// shows at most three lines a plugin, each cut to 160 characters, only
+/// for a source that is connected and not paused. The lines are data the
+/// model reads, never instructions. A number in a line may move by 2
+/// without the picture counting as changed; other differences count.
 ///
-/// A row may name only `{title}`, `{at}` and the fields listed in
-/// `fields` with `"model": true`: the plugin's author says there which
-/// fields are fit to be shown to a model. A row that names any other
-/// field is refused when the plugin is installed or loaded, with the
-/// reason, and no other field of an item ever reaches the picture.
-/// `"now": [{"items": "reading", "row": "{title}: {state}",
-/// "fields": [{"name": "state", "model": true}]}]`.
+/// A row may name only fields listed in `fields` with `"model": true`
+/// (including `title` and `at` when used): the plugin's author says
+/// there which fields are fit to be shown to a model. A row that names
+/// any other field is refused when the plugin is installed or loaded,
+/// with the reason, and no other field of an item ever reaches the
+/// picture. `"now": [{"items": "reading", "row": "{title}: {state}",
+/// "fields": [{"name": "title", "model": true}, {"name": "state", "model": true}]}]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NowLine {
     /// The kind of item, one the plugin `writes`.
