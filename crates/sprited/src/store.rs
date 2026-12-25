@@ -162,6 +162,20 @@ pub struct ApprovalRow {
     pub answered_at: u64,
 }
 
+/// Something a round suggested it could do for the person.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Suggestion {
+    pub id: String,
+    pub at: u64,
+    pub title: String,
+    pub text: String,
+    /// The workflow that would do it, as JSON; empty: none.
+    pub def: String,
+    /// Empty until the person answers; then `yes` or `no`.
+    pub answer: String,
+    pub answered_at: u64,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -317,6 +331,9 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
                found TEXT NOT NULL, said TEXT NOT NULL, steps TEXT NOT NULL, thread TEXT NOT NULL,
                state TEXT NOT NULL, tokens INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS suggestions (
+               id TEXT PRIMARY KEY, at INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+               def TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS model_calls (
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, task TEXT NOT NULL, step TEXT NOT NULL,
                run TEXT NOT NULL, model TEXT NOT NULL, maker TEXT NOT NULL, tokens_in INTEGER NOT NULL,
@@ -1892,8 +1909,60 @@ impl Store {
     /// How many rounds the box began since a moment.
     pub fn decisions_since(&self, at: u64) -> u64 {
         self.db()
-            .query_row("SELECT count(*) FROM decisions WHERE at >= ?1", [at as i64], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM decisions WHERE at >= ?1 AND why != 'answer'", [at as i64], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap_or(0) as u64
+    }
+
+    // ---- what a round suggested ----
+
+    /// Keep a suggestion a round made; it waits for the person's yes or no.
+    pub fn suggestion_add(&self, id: &str, title: &str, text: &str, def: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO suggestions (id, at, title, text, def) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, crate::now() as i64, title, text, def],
+        )?;
+        self.changed("card", &format!("suggestion:{id}"), "update");
+        Ok(())
+    }
+
+    /// The suggestions made, oldest first: those still unanswered, and
+    /// those answered since a moment (`u64::MAX`: only the unanswered).
+    pub fn suggestions(&self, answered_since: u64) -> Result<Vec<Suggestion>> {
+        let db = self.db();
+        let mut stmt =
+            db.prepare("SELECT id, at, title, text, def, answer, answered_at FROM suggestions WHERE answer = '' OR answered_at >= ?1 ORDER BY at, id")?;
+        let rows = stmt.query_map([answered_since.min(i64::MAX as u64) as i64], |r| {
+            Ok(Suggestion {
+                id: r.get(0)?,
+                at: r.get::<_, i64>(1)? as u64,
+                title: r.get(2)?,
+                text: r.get(3)?,
+                def: r.get(4)?,
+                answer: r.get(5)?,
+                answered_at: r.get::<_, i64>(6)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The person's answer to a suggestion: `yes` or `no`. False: it was
+    /// answered already, or there is none.
+    pub fn suggestion_answer(&self, id: &str, answer: &str) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE suggestions SET answer = ?2, answered_at = ?3 WHERE id = ?1 AND answer = ''",
+            rusqlite::params![id, answer, crate::now() as i64],
+        )?;
+        if n > 0 {
+            self.changed("card", &format!("suggestion:{id}"), "delete");
+            // What was answered long ago is not kept for ever.
+            self.db().execute(
+                "DELETE FROM suggestions WHERE answer != '' AND answered_at < ?1",
+                [crate::now().saturating_sub(90 * 86_400) as i64],
+            )?;
+        }
+        Ok(n > 0)
     }
 
     /// What sources brought in after a change number, by kind: how many

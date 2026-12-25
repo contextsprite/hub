@@ -28,6 +28,7 @@ pub mod push;
 pub mod rounds;
 pub mod sources;
 pub mod store;
+pub mod suggestions;
 pub mod update;
 pub mod views;
 pub mod workflows;

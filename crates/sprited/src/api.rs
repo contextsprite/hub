@@ -1261,6 +1261,12 @@ async fn run_reply(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let reply: RunReply = parse(&body)?;
+    // A suggestion the box made by itself is answered as a run's question is.
+    if crate::suggestions::is(&id) {
+        return Ok(Json(
+            crate::suggestions::answer(&hub, &device.person_id, &store, &id, &reply.word).map_err(ApiErr::bad)?,
+        ));
+    }
     Ok(Json(
         hub.workflow_reply(&device.person_id, &store, &id, &reply.word)
             .map_err(|e| ApiErr::bad(e.to_string()))?,
@@ -1270,7 +1276,12 @@ async fn run_reply(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
 /// What this person's workflows show on the dashboard now.
 async fn cards(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Card>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    Ok(Json(store_for(&hub, &device)?.cards()?))
+    let store = store_for(&hub, &device)?;
+    let mut cards = store.cards()?;
+    // What the box suggested by itself waits among them for a yes or no.
+    cards.extend(crate::suggestions::cards(&store));
+    cards.sort_by_key(|c| !c.urgent);
+    Ok(Json(cards))
 }
 
 /// The latest things the box told this person, newest first.

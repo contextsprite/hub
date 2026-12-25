@@ -1323,6 +1323,19 @@ pub struct Rounds {
     pub to_hour: u32,
     /// Kinds whose arrival starts a round soon, such as `email`.
     pub wake: Vec<String>,
+    /// Whether a round may leave a quiet suggestion, "I could do this for
+    /// you", that the person answers with yes or no. On unless switched
+    /// off. Left out when setting: it stays as it was, so an app that
+    /// does not know it changes nothing by saving the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggest: Option<bool>,
+}
+
+impl Rounds {
+    /// Whether rounds may suggest: yes unless switched off.
+    pub fn suggests(&self) -> bool {
+        self.suggest != Some(false)
+    }
 }
 
 impl Default for Rounds {
@@ -1334,6 +1347,7 @@ impl Default for Rounds {
             from_hour: 7,
             to_hour: 22,
             wake: vec!["email".into()],
+            suggest: Some(true),
         }
     }
 }
@@ -1372,7 +1386,9 @@ pub struct RoundsInfo {
 pub struct Decision {
     pub id: u64,
     pub at: u64,
-    /// What started it: `time`, `news` or `asked`.
+    /// What started it: `time`, `news` or `asked`. `answer`: not a
+    /// round but the person's yes or no to something a round suggested;
+    /// `found` then names the suggestion and `said` what came of it.
     pub why: String,
     /// What had come in, in a line.
     pub found: String,
