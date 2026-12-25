@@ -1091,7 +1091,15 @@ async fn thread_new(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, heade
 /// How the box works by itself, and where that stands today.
 async fn rounds(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<RoundsInfo> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    Ok(Json(crate::rounds::info(store_for(&hub, &device)?.as_ref())))
+    // Locked as any data call is, and saying so as a reason beside it.
+    let Some(store) = hub.store(&device.person_id) else {
+        let (reason, text) = crate::rounds::locked();
+        return Err(ApiErr(
+            StatusCode::LOCKED,
+            serde_json::json!({ "state": "locked", "reason": reason, "reason_text": text }),
+        ));
+    };
+    Ok(Json(crate::rounds::info(&store)))
 }
 
 async fn rounds_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<RoundsInfo> {
