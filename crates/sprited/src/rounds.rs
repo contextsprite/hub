@@ -3,9 +3,18 @@
 //! brought in since it last looked. It may read closer; it changes
 //! nothing; it tells the person only what is worth interrupting them
 //! for, in a thread they can answer in. Every round is kept for them to
-//! look back on, and rounds are counted so they cannot run off: so many
-//! a day, only while the person is awake, never two at once, and none at
-//! all when nothing came in.
+//! look back on, and rounds are counted so they cannot run off: only
+//! while the person is awake, never two at once, and none at all when
+//! nothing came in.
+//!
+//! The count, in one rule: `most_a_day` is the most rounds in 24 hours
+//! that news may bring about. Once that many were made, of any kind,
+//! news starts no more; the rounds made because of the time go on every
+//! `every_hours` within the hours, whatever news used up. So a day costs
+//! at most `most_a_day` and the timed rounds that fit in its hours.
+//!
+//! A round whose model call failed is made again over the same things,
+//! after a wait that grows; the third failure moves on and says so.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +27,18 @@ use crate::store::Store;
 const SETTINGS: &str = "rounds";
 const LOOKED: &str = "rounds_seq";
 const LAST: &str = "rounds_last_at";
-/// After a round, news waits this long before it starts another.
-const REST_SECS: u64 = 600;
+/// How often the round over what is new now has failed.
+const FAILS: &str = "rounds_fails";
+/// After a failed round, none before this moment.
+const RETRY: &str = "rounds_retry_at";
+/// After a round, news waits this long before it starts another: half
+/// an hour, so the mail of a morning is looked at together and the
+/// day's count lasts some hours and is not gone by breakfast.
+const NEWS_REST_SECS: u64 = 1800;
+/// A round is tried this often over the same things, then given up.
+const TRIES: u64 = 3;
+/// The wait after the first failure; four times as long after the next.
+const RETRY_SECS: u64 = 300;
 /// Titles shown to the model of each kind that came in.
 const TITLES: usize = 15;
 /// Kinds that arrive all day and say nothing by arriving.
@@ -53,13 +72,32 @@ fn number(store: &Store, key: &str) -> Option<u64> {
     store.meta(key).ok().flatten().and_then(|n| n.parse().ok())
 }
 
+fn offset_min(store: &Store) -> i64 {
+    store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0)
+}
+
 pub fn info(store: &Store) -> RoundsInfo {
+    let now = crate::now();
+    let stand = stand(store, now);
     RoundsInfo {
         rounds: settings(store),
-        today: store.decisions_since(crate::now().saturating_sub(86_400)),
+        today: store.decisions_since(now.saturating_sub(86_400)),
         last_at: number(store, LAST).unwrap_or(0),
         model: crate::model::has(store),
+        reason: stand.reason.into(),
+        reason_text: stand.text,
+        reason_until: stand.until,
+        next_at: stand.next_at,
     }
+}
+
+/// What `GET /v1/rounds` says beside "locked" while the data is locked:
+/// there is no store to read settings from, so only the reason.
+pub fn locked() -> (&'static str, &'static str) {
+    (
+        "locked",
+        "The data on this box is locked, so it cannot look; it looks again once one of your devices has opened it.",
+    )
 }
 
 /// Whether the person's own hour is one the box may work in.
@@ -71,6 +109,127 @@ fn awake(rounds: &Rounds, hour: u32) -> bool {
     }
 }
 
+fn hour_at(at: u64, offset: i64) -> u32 {
+    ((at as i64 + offset * 60).rem_euclid(86_400) / 3600) as u32
+}
+
+/// The first moment from `at` on that is within the hours; 0: there is none.
+fn opens(rounds: &Rounds, at: u64, offset: i64) -> u64 {
+    if awake(rounds, hour_at(at, offset)) {
+        return at;
+    }
+    let local = at as i64 + offset * 60;
+    (1..=24)
+        .map(|n| (local.div_euclid(3600) + n) * 3600 - offset * 60)
+        .find(|t| *t >= 0 && awake(rounds, hour_at(*t as u64, offset)))
+        .unwrap_or(0) as u64
+}
+
+/// A moment as the person's own clock shows it.
+fn clock(at: u64, offset: i64) -> String {
+    let local = (at as i64 + offset * 60).rem_euclid(86_400);
+    format!("{:02}:{:02}", local / 3600, local % 3600 / 60)
+}
+
+/// Where things stand at a moment: whether a round is due and what for,
+/// or why not, and when the next one made because of the time is.
+struct Stand {
+    /// `time` or `news` when a round is due.
+    due: Option<&'static str>,
+    /// Why none is due, in a word; empty when one is.
+    reason: &'static str,
+    /// The same in a sentence for the person.
+    text: String,
+    /// When the reason ends, where that is known; else 0.
+    until: u64,
+    /// When the next round because of the time is due; 0: never.
+    next_at: u64,
+}
+
+fn stand(store: &Store, now: u64) -> Stand {
+    let rounds = settings(store);
+    let not = |reason: &'static str, text: String, until: u64, next_at: u64| Stand {
+        due: None,
+        reason,
+        text,
+        until,
+        next_at,
+    };
+    if !rounds.on {
+        return not("off", "Looking on its own is switched off.".into(), 0, 0);
+    }
+    if !crate::model::has(store) {
+        return not("no_model", "This box has no model key yet, so it cannot look on its own.".into(), 0, 0);
+    }
+    let offset = offset_min(store);
+    // Before the first look the time counts from now.
+    let last = number(store, LAST).unwrap_or(now);
+    let retry = number(store, RETRY).unwrap_or(0);
+    let timed = (last + rounds.every_hours as u64 * 3600).max(retry);
+    let next_at = opens(&rounds, timed.max(now), offset);
+    if !awake(&rounds, hour_at(now, offset)) {
+        let until = opens(&rounds, now, offset);
+        let text = if until == 0 {
+            "The hours set for looking leave no time to look in.".to_string()
+        } else {
+            format!(
+                "It is outside the hours set for looking ({:02}:00 to {:02}:00); it looks again from {}.",
+                rounds.from_hour,
+                rounds.to_hour,
+                clock(until, offset)
+            )
+        };
+        return not("hours", text, until, next_at);
+    }
+    if now < retry {
+        let text = format!("The last look failed; it tries again at {}.", clock(retry, offset));
+        return not("retry", text, retry, next_at);
+    }
+    if now >= timed {
+        return Stand {
+            due: Some("time"),
+            reason: "",
+            text: "A look is due now.".into(),
+            until: 0,
+            next_at: now,
+        };
+    }
+    if store.decisions_since(now.saturating_sub(86_400)) >= rounds.most_a_day as u64 {
+        let text = format!(
+            "Today's {} looks that news may start are used up; it still looks every {} hours, next at {}.",
+            rounds.most_a_day,
+            rounds.every_hours,
+            clock(next_at, offset)
+        );
+        return not("used_up", text, 0, next_at);
+    }
+    let rested = last + NEWS_REST_SECS;
+    if now < rested {
+        let text = format!(
+            "It looked a short while ago and rests; news can start another look from {}.",
+            clock(rested, offset)
+        );
+        return not("resting", text, rested, next_at);
+    }
+    let woken = number(store, LOOKED)
+        .and_then(|looked| store.news_since(looked, 0).ok())
+        .is_some_and(|(news, _)| news.iter().any(|(kind, ..)| rounds.wake.contains(kind)));
+    if woken {
+        return Stand {
+            due: Some("news"),
+            reason: "",
+            text: "A look is due now.".into(),
+            until: 0,
+            next_at,
+        };
+    }
+    let text = format!(
+        "Nothing has come in that starts a look; the next one is at {}, or sooner when something does.",
+        clock(next_at, offset)
+    );
+    not("waiting", text, 0, next_at)
+}
+
 /// Whether a round is due now, and what for: the time, or news.
 fn due(store: &Store) -> Option<&'static str> {
     let rounds = settings(store);
@@ -78,28 +237,12 @@ fn due(store: &Store) -> Option<&'static str> {
         return None;
     }
     // The first look: from here on, not everything the box ever took in.
-    let Some(looked) = number(store, LOOKED) else {
+    if number(store, LOOKED).is_none() {
         let _ = store.set_meta(LOOKED, &store.last_seq().unwrap_or(0).to_string());
         let _ = store.set_meta(LAST, &crate::now().to_string());
         return None;
-    };
-    let now = crate::now();
-    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-    let hour = ((now as i64 + offset * 60).rem_euclid(86_400) / 3600) as u32;
-    if !awake(&rounds, hour) || store.decisions_since(now.saturating_sub(86_400)) >= rounds.most_a_day as u64 {
-        return None;
     }
-    let since = now.saturating_sub(number(store, LAST).unwrap_or(0));
-    if since >= rounds.every_hours as u64 * 3600 {
-        return Some("time");
-    }
-    if since >= REST_SECS {
-        let (news, _) = store.news_since(looked, 0).ok()?;
-        if news.iter().any(|(kind, ..)| rounds.wake.contains(kind)) {
-            return Some("news");
-        }
-    }
-    None
+    stand(store, crate::now()).due
 }
 
 /// Make one round. `None`: nothing had come in, so the model was not
@@ -121,16 +264,21 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     let looked = number(&store, LOOKED).unwrap_or(0);
     let (news, upto) = store.news_since(looked, TITLES).map_err(|e| e.to_string())?;
     let news: Vec<_> = news.into_iter().filter(|(kind, ..)| !QUIET.contains(&kind.as_str())).collect();
-    // Looked at from here on whatever comes of it: a round that fails is
-    // not made again and again over the same things.
-    let _ = store.set_meta(LOOKED, &upto.to_string());
-    let _ = store.set_meta(LAST, &crate::now().to_string());
+    // Looked at from here on, but only once the look has ended: the
+    // model answered, or there was nothing to show it.
+    let ended = || {
+        let _ = store.set_meta(LOOKED, &upto.to_string());
+        let _ = store.set_meta(LAST, &crate::now().to_string());
+        let _ = store.set_meta(FAILS, "0");
+        let _ = store.set_meta(RETRY, "0");
+    };
     let keep = |found: &str, said: &str, steps: &[String], thread: &str, state: &str, tokens: u64| {
         let id = store.decision_add(why, found, said, steps, thread, state, tokens).map_err(|e| e.to_string())?;
         hub.bump();
         Ok(store.decisions(20).unwrap_or_default().into_iter().find(|d| d.id == id))
     };
     if news.is_empty() {
+        ended();
         return if why == "asked" {
             keep(
                 "Nothing new",
@@ -160,8 +308,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     // find is shown beside the titles.
     if news.iter().any(|(kind, ..)| kind == "transaction") {
         let ids = store.news_ids("transaction", looked, upto).unwrap_or_default();
-        let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-        let today = chrono::DateTime::from_timestamp(crate::now() as i64 + offset * 60, 0)
+        let today = chrono::DateTime::from_timestamp(crate::now() as i64 + offset_min(&store) * 60, 0)
             .map(|t| t.date_naive())
             .unwrap_or_default();
         let warnings = crate::money::check(&store, &ids, today);
@@ -197,8 +344,36 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     let tokens = store.model_tokens_after("round", before);
     let thread = told.lock().unwrap().clone();
     match answer {
-        Ok((said, steps)) => keep(&found, &said, &crate::chat::names(&steps), &thread, "", tokens),
-        Err(why_not) => keep(&found, &why_not, &[], &thread, "failed", tokens),
+        Ok((said, steps)) => {
+            ended();
+            keep(&found, &said, &crate::chat::names(&steps), &thread, "", tokens)
+        }
+        // It had told them already: made again, it would tell them twice.
+        Err(why_not) if !thread.is_empty() => {
+            ended();
+            keep(&found, &why_not, &[], &thread, "failed", tokens)
+        }
+        // What is kept of a failure is how many of what came in and what
+        // the model's service said: nothing of the things themselves.
+        Err(why_not) => {
+            let why_not = why_not.chars().take(300).collect::<String>();
+            let why_not = why_not.trim_end_matches('.');
+            let fails = number(&store, FAILS).unwrap_or(0) + 1;
+            let said = if fails >= TRIES {
+                ended();
+                format!("I could not look at what came in, {TRIES} times over, so I have moved on without looking at it. The last time: {why_not}.")
+            } else {
+                // 5 minutes, then 20: a model that is down is not asked every tick.
+                let wait = RETRY_SECS * 4u64.pow(fails as u32 - 1);
+                let _ = store.set_meta(FAILS, &fails.to_string());
+                let _ = store.set_meta(RETRY, &(crate::now() + wait).to_string());
+                format!(
+                    "I could not look at what came in: {why_not}. I will look at the same things again in about {} minutes.",
+                    wait / 60
+                )
+            };
+            keep(&found, &said, &[], "", "failed", tokens)
+        }
     }
 }
 
@@ -247,6 +422,206 @@ mod tests {
         assert!(awake(&night, 23) && awake(&night, 1) && !awake(&night, 2) && !awake(&night, 12));
     }
 
+    /// A store of its own, with a model key and the place marked.
+    fn bare(dir: &std::path::Path) -> Store {
+        let store = Store::open(&dir.join("p.db"), &[7; 32], true).unwrap();
+        store.set_meta("model_key", "a-key").unwrap();
+        store.set_meta(LOOKED, "0").unwrap();
+        store
+    }
+
+    /// Midnight of some day, as the person's clock has it without an offset.
+    const DAY: u64 = 1_800_000_000 - 1_800_000_000 % 86_400;
+
+    #[test]
+    fn mail_all_day_leaves_the_timed_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = bare(dir.path());
+        // The last look was yesterday afternoon; mail comes every three minutes.
+        store.set_meta(LAST, &(DAY - 9 * 3600).to_string()).unwrap();
+        let mut looks: Vec<(u64, &str)> = Vec::new();
+        let mut noon = None;
+        for minute in 0..24 * 60 {
+            let now = DAY + minute * 60;
+            if minute % 3 == 0 {
+                store.item_put("src_mail", "", "email", &minute.to_string(), now, "A mail", "", "{}").unwrap();
+            }
+            if minute == 12 * 60 {
+                noon = Some(stand(&store, now));
+            }
+            if let Some(why) = stand(&store, now).due {
+                store
+                    .db()
+                    .execute(
+                        "INSERT INTO decisions (at, why, found, said, steps, thread, state, tokens) VALUES (?1, ?2, '', '', '[]', '', '', 0)",
+                        rusqlite::params![now as i64, why],
+                    )
+                    .unwrap();
+                store.set_meta(LOOKED, &store.last_seq().unwrap().to_string()).unwrap();
+                store.set_meta(LAST, &now.to_string()).unwrap();
+                looks.push((minute, why));
+            }
+        }
+        // 07:00 because of the time, then news every half hour until 8 were
+        // made; from there the 4-hourly looks go on to the end of the hours.
+        let at = |h: u64, m: u64| h * 60 + m;
+        let mut wanted = vec![(at(7, 0), "time")];
+        wanted.extend((1..=7).map(|n| (at(7, 0) + n * 30, "news")));
+        wanted.extend([(at(14, 30), "time"), (at(18, 30), "time")]);
+        assert_eq!(looks, wanted);
+        let noon = noon.unwrap();
+        assert_eq!((noon.reason, noon.until, noon.next_at), ("used_up", 0, DAY + at(14, 30) * 60));
+        assert_eq!(
+            noon.text,
+            "Today's 8 looks that news may start are used up; it still looks every 4 hours, next at 14:30."
+        );
+    }
+
+    #[test]
+    fn why_no_look_is_due_and_when_the_next_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = bare(dir.path());
+        let noon = DAY + 12 * 3600;
+        let says = |now: u64| {
+            let s = stand(&store, now);
+            (s.due, s.reason, s.until, s.next_at, s.text)
+        };
+
+        // Just after a look it rests; then it waits for news or the time.
+        store.set_meta(LAST, &(noon - 60).to_string()).unwrap();
+        let (rested, timed) = (noon - 60 + NEWS_REST_SECS, noon - 60 + 4 * 3600);
+        assert_eq!(
+            says(noon),
+            (
+                None,
+                "resting",
+                rested,
+                timed,
+                "It looked a short while ago and rests; news can start another look from 12:29.".to_string()
+            )
+        );
+        assert_eq!(
+            says(rested),
+            (
+                None,
+                "waiting",
+                0,
+                timed,
+                "Nothing has come in that starts a look; the next one is at 15:59, or sooner when something does.".to_string()
+            )
+        );
+        store.item_put("src_gps", "", "location", "1", 1, "Home", "", "{}").unwrap();
+        assert_eq!(says(rested).1, "waiting");
+        store.item_put("src_mail", "", "email", "2", 2, "A mail", "", "{}").unwrap();
+        assert_eq!(says(noon).1, "resting");
+        assert_eq!(says(rested), (Some("news"), "", 0, timed, "A look is due now.".to_string()));
+        assert_eq!(says(timed), (Some("time"), "", 0, timed, "A look is due now.".to_string()));
+
+        // After a failure it waits, whatever is due.
+        store.set_meta(RETRY, &(timed + 300).to_string()).unwrap();
+        assert_eq!(
+            says(timed),
+            (
+                None,
+                "retry",
+                timed + 300,
+                timed + 300,
+                "The last look failed; it tries again at 16:04.".to_string()
+            )
+        );
+        assert_eq!(says(timed + 300).0, Some("time"));
+        store.set_meta(RETRY, "0").unwrap();
+
+        // Outside the hours: until they begin, in the person's own time.
+        let late = DAY + 23 * 3600;
+        assert_eq!(
+            says(late),
+            (
+                None,
+                "hours",
+                DAY + 31 * 3600,
+                DAY + 31 * 3600,
+                "It is outside the hours set for looking (07:00 to 22:00); it looks again from 07:00.".to_string()
+            )
+        );
+        store.set_meta("utc_offset_min", "120").unwrap();
+        let (_, reason, until, next_at, text) = says(late);
+        assert_eq!((reason, until, next_at), ("hours", DAY + 29 * 3600, DAY + 29 * 3600));
+        assert!(text.ends_with("it looks again from 07:00."), "{text}");
+        // A timed look that falls in the night is made when the hours begin.
+        store.set_meta(LAST, &(DAY + 18 * 3600).to_string()).unwrap();
+        assert_eq!(says(DAY + 19 * 3600).3, DAY + 29 * 3600);
+        store.set_meta("utc_offset_min", "0").unwrap();
+        // Hours that leave no time say so, with no next time.
+        let rounds = Rounds {
+            from_hour: 9,
+            to_hour: 9,
+            ..Rounds::default()
+        };
+        set(&store, &rounds).unwrap();
+        assert_eq!(
+            says(noon),
+            (None, "hours", 0, 0, "The hours set for looking leave no time to look in.".to_string())
+        );
+
+        // Switched off, and without a model key.
+        set(
+            &store,
+            &Rounds {
+                on: false,
+                ..Rounds::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(says(noon), (None, "off", 0, 0, "Looking on its own is switched off.".to_string()));
+        set(&store, &Rounds::default()).unwrap();
+        store.set_meta("model_key", "").unwrap();
+        assert_eq!(
+            says(noon),
+            (
+                None,
+                "no_model",
+                0,
+                0,
+                "This box has no model key yet, so it cannot look on its own.".to_string()
+            )
+        );
+        let told = info(&store);
+        assert_eq!((told.reason.as_str(), told.next_at, told.model), ("no_model", 0, false));
+        assert_eq!(locked().0, "locked");
+    }
+
+    #[test]
+    fn settings_and_answers_from_before_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = bare(dir.path());
+        // As a box before this kept them.
+        let kept = r#"{"on":true,"every_hours":6,"most_a_day":5,"from_hour":8,"to_hour":20,"wake":["email","message"]}"#;
+        store.set_meta(SETTINGS, kept).unwrap();
+        let rounds = settings(&store);
+        assert_eq!(
+            rounds,
+            Rounds {
+                on: true,
+                every_hours: 6,
+                most_a_day: 5,
+                from_hour: 8,
+                to_hour: 20,
+                wake: vec!["email".into(), "message".into()],
+            }
+        );
+        // What is kept and sent has the fields it had, no more: the apps read and write these.
+        assert_eq!(serde_json::to_string(&rounds).unwrap(), kept);
+        // An app with the new fields reads a box without them.
+        let old: RoundsInfo = serde_json::from_str(&format!(r#"{{"rounds":{kept},"today":2,"last_at":7,"model":true}}"#)).unwrap();
+        assert_eq!((old.today, old.last_at, old.reason.as_str(), old.next_at), (2, 7, "", 0));
+        // And what this box answers still has every field from before.
+        let now = serde_json::to_value(info(&store)).unwrap();
+        for field in ["rounds", "today", "last_at", "model", "reason", "reason_text", "reason_until", "next_at"] {
+            assert!(now.get(field).is_some(), "{field}");
+        }
+    }
+
     use axum::{Json, Router, extract::State, routing::post};
     use serde_json::{Value, json};
     use sprite_proto::{ClaimRequest, DeviceKey};
@@ -254,27 +629,18 @@ mod tests {
     type Asked = Arc<Mutex<Vec<Value>>>;
 
     /// A model that tells the person when it is shown an overdue invoice,
-    /// and otherwise only says what it looked at.
+    /// and otherwise only says what it looked at. Shown "Model down", it
+    /// fails as a service that is down does.
     async fn model(asked: Asked) -> std::net::SocketAddr {
         let app = Router::new()
             .route(
                 "/v1/messages",
                 post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
                     asked.lock().unwrap().push(body.clone());
-                    let last = body["messages"].as_array().and_then(|m| m.last().cloned()).unwrap_or_default();
-                    let usage = json!({ "input_tokens": 100, "output_tokens": 20 });
-                    if last["content"][0]["type"] == "tool_result" {
-                        return Json(json!({ "stop_reason": "end_turn", "usage": usage,
-                            "content": [{ "type": "text", "text": "Two mails came in; the invoice is overdue, so I told them." }] }));
+                    if body["messages"][0]["content"].as_str().is_some_and(|shown| shown.contains("Model down")) {
+                        return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
                     }
-                    let shown = last["content"].as_str().unwrap_or("");
-                    if shown.contains("Invoice overdue") && body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "tell")) {
-                        return Json(
-                            json!({ "stop_reason": "tool_use", "usage": usage, "content": [{ "type": "tool_use", "id": "u1", "name": "tell",
-                            "input": { "title": "An invoice is overdue", "text": "The plumber's invoice was due last week." } }] }),
-                        );
-                    }
-                    Json(json!({ "stop_reason": "end_turn", "usage": usage, "content": [{ "type": "text", "text": "Pay it from the joint account." }] }))
+                    Ok(answer(body))
                 }),
             )
             .with_state(asked);
@@ -282,6 +648,24 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
+    }
+
+    /// What the model answers while it is up.
+    fn answer(body: Value) -> Json<Value> {
+        let last = body["messages"].as_array().and_then(|m| m.last().cloned()).unwrap_or_default();
+        let usage = json!({ "input_tokens": 100, "output_tokens": 20 });
+        if last["content"][0]["type"] == "tool_result" {
+            return Json(json!({ "stop_reason": "end_turn", "usage": usage,
+                "content": [{ "type": "text", "text": "Two mails came in; the invoice is overdue, so I told them." }] }));
+        }
+        let shown = last["content"].as_str().unwrap_or("");
+        if shown.contains("Invoice overdue") && body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["name"] == "tell")) {
+            return Json(
+                json!({ "stop_reason": "tool_use", "usage": usage, "content": [{ "type": "tool_use", "id": "u1", "name": "tell",
+                "input": { "title": "An invoice is overdue", "text": "The plumber's invoice was due last week." } }] }),
+            );
+        }
+        Json(json!({ "stop_reason": "end_turn", "usage": usage, "content": [{ "type": "text", "text": "Pay it from the joint account." }] }))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -327,7 +711,7 @@ mod tests {
         store.item_put("src_mail", "", "email", "2", 2, "Your receipt", "Thanks", "{}").unwrap();
         store.item_put("src_gps", "", "location", "3", 3, "Home", "", "{}").unwrap();
         assert_eq!(due(&store), None);
-        store.set_meta(LAST, &(crate::now() - REST_SECS - 1).to_string()).unwrap();
+        store.set_meta(LAST, &(crate::now() - NEWS_REST_SECS - 1).to_string()).unwrap();
         assert_eq!(due(&store), Some("news"));
         set(
             &store,
@@ -389,13 +773,30 @@ mod tests {
         );
         assert_eq!(asked.lock().unwrap().len(), calls);
 
-        // So many a day and no more.
+        // So many a day and news starts no more; the time still does.
         store.item_put("src_mail", "", "email", "4", 4, "Hello", "", "{}").unwrap();
         run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
-        store.set_meta(LAST, "1").unwrap();
         assert_eq!(store.decisions(10).unwrap().len(), 3);
+        set(
+            &store,
+            &Rounds {
+                from_hour: 0,
+                to_hour: 24,
+                most_a_day: 3,
+                ..Rounds::default()
+            },
+        )
+        .unwrap();
+        store.item_put("src_mail", "", "email", "5", 5, "Hello again", "", "{}").unwrap();
+        store.set_meta(LAST, &(crate::now() - NEWS_REST_SECS - 1).to_string()).unwrap();
         assert_eq!(due(&store), None);
-        assert_eq!(info(&store).today, 3);
+        let stands = info(&store);
+        assert_eq!((stands.today, stands.reason.as_str()), (3, "used_up"), "{stands:?}");
+        assert!(stands.reason_text.contains("still looks every 4 hours"), "{stands:?}");
+        store.set_meta(LAST, "1").unwrap();
+        assert_eq!(due(&store), Some("time"));
+        assert_eq!(info(&store).reason, "");
+        store.set_meta(LOOKED, &store.last_seq().unwrap().to_string()).unwrap();
 
         // The person answers in the thread: the model has what it told them before it.
         crate::chat::say(&hub, &person, &store, &made.thread, "How should I pay it?", &[]).unwrap();
@@ -462,6 +863,65 @@ mod tests {
         // The same warning is not given twice.
         assert!(crate::money::check(&store, &["t4".to_string()], chrono::NaiveDate::from_ymd_opt(2026, 11, 4).unwrap()).is_empty());
         assert!(store.view(crate::money::PAGE).unwrap().is_none());
+
+        // The model is down: the look is kept as failed, without what came
+        // in, the place is not moved, and it waits before it tries again.
+        store.set_meta(LOOKED, &store.last_seq().unwrap().to_string()).unwrap();
+        store.item_put("src_mail", "", "email", "6", 6, "Model down", "A private body", "{}").unwrap();
+        let place = number(&store, LOOKED).unwrap();
+        store.set_meta(LAST, "1").unwrap();
+        assert_eq!(due(&store), Some("time"));
+        let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!(
+            (failed.found.as_str(), failed.state.as_str(), failed.thread.as_str()),
+            ("1 email", "failed", "")
+        );
+        assert!(failed.said.starts_with("I could not look at what came in: "), "{failed:?}");
+        assert!(failed.said.ends_with("I will look at the same things again in about 5 minutes."), "{failed:?}");
+        assert!(!failed.said.contains("Model down") && !failed.said.contains("private"), "{failed:?}");
+        assert_eq!((number(&store, LOOKED), number(&store, LAST)), (Some(place), Some(1)));
+        let wait = number(&store, RETRY).unwrap() - crate::now();
+        assert!((RETRY_SECS - 5..=RETRY_SECS).contains(&wait), "{wait}");
+        assert_eq!(due(&store), None);
+        let stands = info(&store);
+        assert_eq!((stands.reason.as_str(), stands.reason_until), ("retry", number(&store, RETRY).unwrap()));
+        assert!(stands.reason_text.starts_with("The last look failed; it tries again at "), "{stands:?}");
+
+        // The second try is shown the same things, with what came since; the wait grows.
+        store.item_put("src_mail", "", "email", "7", 7, "Later mail", "", "{}").unwrap();
+        store.set_meta(RETRY, "0").unwrap();
+        assert_eq!(due(&store), Some("time"));
+        let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!((failed.found.as_str(), failed.state.as_str()), ("2 email", "failed"));
+        assert!(failed.said.ends_with("again in about 20 minutes."), "{failed:?}");
+        let shown = asked.lock().unwrap().last().cloned().unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(shown.contains("- Model down") && shown.contains("- Later mail"), "{shown}");
+        assert_eq!(number(&store, LOOKED), Some(place));
+        let wait = number(&store, RETRY).unwrap() - crate::now();
+        assert!((RETRY_SECS * 4 - 5..=RETRY_SECS * 4).contains(&wait), "{wait}");
+
+        // The third failure moves on, and says so in plain words.
+        store.set_meta(RETRY, "0").unwrap();
+        let calls = asked.lock().unwrap().len();
+        let given_up = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!((given_up.found.as_str(), given_up.state.as_str()), ("2 email", "failed"));
+        assert!(
+            given_up
+                .said
+                .starts_with("I could not look at what came in, 3 times over, so I have moved on without looking at it."),
+            "{given_up:?}"
+        );
+        assert!(!given_up.said.contains("Model down"), "{given_up:?}");
+        assert_eq!(asked.lock().unwrap().len(), calls + 1);
+        assert_eq!(number(&store, LOOKED), Some(store.last_seq().unwrap()));
+        assert_eq!((number(&store, FAILS), number(&store, RETRY)), (Some(0), Some(0)));
+        assert!(number(&store, LAST).unwrap() > 1);
+        store.set_meta(LAST, "1").unwrap();
+        assert!(run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().is_none());
+        assert_eq!(asked.lock().unwrap().len(), calls + 1);
 
         // Read, it is no longer unread; forgotten, the thread is gone.
         store.thread_seen(&made.thread).unwrap();

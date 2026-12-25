@@ -319,6 +319,10 @@ async fn fresh_box_phone_note_agent_edit_merge_restart() {
     // "Lock now" from the phone.
     let _: Locked = phone.post("/v1/lock", json!({})).await;
     assert_eq!(phone.send("GET", "/v1/notes", None).await.0, 423);
+    // Locked, the box does not look by itself, and says that is why.
+    let (code, why) = phone.send("GET", "/v1/rounds", None).await;
+    assert_eq!((code, why["state"].as_str(), why["reason"].as_str()), (423, Some("locked"), Some("locked")));
+    assert!(why["reason_text"].as_str().unwrap().starts_with("The data on this box is locked"), "{why}");
 
     // Nothing readable is on disk: the database is not SQLite to anyone
     // without the key, and no note text appears in any file.

@@ -435,6 +435,9 @@ async fn a_person_talks_with_their_box() {
     // a round asked for when nothing came in says so and is kept.
     let rounds: RoundsInfo = phone.get("/v1/rounds").await;
     assert!(rounds.rounds.on && rounds.model && rounds.today == 0);
+    // Why no look is due now, in a word and a sentence, and when the next timed one is.
+    assert!(["waiting", "resting", "hours"].contains(&rounds.reason.as_str()), "{rounds:?}");
+    assert!(!rounds.reason_text.is_empty() && rounds.next_at > 0, "{rounds:?}");
     let mut quieter = rounds.rounds.clone();
     quieter.most_a_day = 2;
     let (status, set) = phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await;

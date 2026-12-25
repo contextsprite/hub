@@ -1314,7 +1314,9 @@ pub struct Rounds {
     pub on: bool,
     /// A round at least this often, in hours, while awake.
     pub every_hours: u32,
-    /// No more rounds than this in a day.
+    /// The most rounds in a day that news may bring about: once so many
+    /// were made, of any kind, news starts no more. The rounds every
+    /// `every_hours` go on regardless.
     pub most_a_day: u32,
     /// Awake from this hour until that one, in the person's own time.
     pub from_hour: u32,
@@ -1346,6 +1348,23 @@ pub struct RoundsInfo {
     pub last_at: u64,
     /// Whether the box has a model key: without one there are no rounds.
     pub model: bool,
+    /// Why no round is due now, in a word: `off`, `no_model`, `hours`
+    /// (outside them), `used_up` (the day's rounds that news may start),
+    /// `resting` (just after a round), `retry` (after one that failed),
+    /// `waiting` (nothing holds it back, nothing came in). Empty: one is
+    /// due. While the data is locked the call answers 423 and its body
+    /// carries `reason` `locked` with `reason_text`.
+    #[serde(default)]
+    pub reason: String,
+    /// The same in one plain sentence, to show as it is.
+    #[serde(default)]
+    pub reason_text: String,
+    /// When the reason ends, where that is a time; else 0.
+    #[serde(default)]
+    pub reason_until: u64,
+    /// When the next round made because of the time is due; 0: never.
+    #[serde(default)]
+    pub next_at: u64,
 }
 
 /// One round the box made by itself, for the person to look back on.
