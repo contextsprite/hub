@@ -800,6 +800,28 @@ impl Room {
     }
 }
 
+/// A named input binding is a capability checked against the plugin and
+/// action. It is never a template over the person's items or secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    pub action: String,
+    pub input: String,
+    pub fresh_minutes: u32,
+    pub fields: Vec<ReadingField>,
+}
+
+/// A scalar path in the answer. Unmarked fields never become text or facts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingField {
+    #[serde(flatten)]
+    pub field: NowField,
+    /// Exact by default. See docs/readings.md for drift, positive and display.
+    #[serde(default)]
+    pub fact: String,
+}
+
 /// A connector this box can run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorInfo {
@@ -852,6 +874,9 @@ pub struct ConnectorInfo {
     /// (see [`NowLine`]). A plugin without it adds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub now: Vec<NowLine>,
+    /// One on-demand observation for a look, taken by the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
     /// True for a plugin of the person's own, installed from their files
     /// and not checked against the index. Its id starts with `own-`, as
     /// no other plugin's does. The box sets this when it lists them, from
@@ -1310,6 +1335,16 @@ pub struct ViewPage {
     pub page: String,
 }
 
+/// The saved car route is an encoded polyline, as accepted by traffic-nl.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadingSettings {
+    pub home: bool,
+    pub station: String,
+    pub line: String,
+    pub precision: Option<u8>,
+}
+
 /// How the box works by itself: it looks at what came in, from time to
 /// time and when something of the kinds in `wake` arrives, and tells the
 /// person only what matters. Rounds cost model use, so they are counted.
@@ -1354,6 +1389,9 @@ pub struct Rounds {
     /// nothing by saving the rest; an empty list puts every source in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave_out: Option<Vec<String>>,
+    /// Saved inputs for looks. Omission preserves an older client's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readings: Option<ReadingSettings>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -1415,6 +1453,7 @@ impl Default for Rounds {
             wake: vec!["email".into()],
             suggest: Some(true),
             leave_out: None,
+            readings: None,
         }
     }
 }
