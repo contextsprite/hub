@@ -432,7 +432,7 @@ async fn a_person_talks_with_their_box() {
     assert!(phone.get::<Vec<ChatThread>>("/v1/threads").await.is_empty());
 
     // How the box works by itself can be read and set, within reason;
-    // a round asked for when nothing came in says so and is kept.
+    // a round asked for is kept, also when nothing had changed.
     let rounds: RoundsInfo = phone.get("/v1/rounds").await;
     assert!(rounds.rounds.on && rounds.model && rounds.today == 0);
     // Why no look is due now, in a word and a sentence, and when the next timed one is.
@@ -442,11 +442,22 @@ async fn a_person_talks_with_their_box() {
     quieter.most_a_day = 2;
     let (status, set) = phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await;
     assert_eq!((status, set["rounds"]["most_a_day"].as_u64()), (200, Some(2)));
-    quieter.every_hours = 0;
-    assert_eq!(phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await.0, 400);
+    // Every 15 to 60 minutes; an app that knows only hours cannot set none.
+    assert_eq!(
+        (set["rounds"]["every_minutes"].as_u64(), set["tokens_limit"].as_u64()),
+        (Some(20), Some(300_000))
+    );
+    for (minutes, hours) in [(5, 1), (0, 0)] {
+        (quieter.every_minutes, quieter.every_hours) = (minutes, hours);
+        assert_eq!(phone.send("PUT", "/v1/rounds", Some(serde_json::to_value(&quieter).unwrap())).await.0, 400);
+    }
+    // The first look is over a picture the model never saw; asked again
+    // with nothing changed, it says so without asking the model.
     let made: Decision = phone.post("/v1/rounds/now", json!({})).await;
-    assert_eq!((made.why.as_str(), made.found.as_str()), ("asked", "Nothing new"));
-    assert_eq!(phone.get::<Vec<Decision>>("/v1/decisions").await.len(), 1);
+    assert_eq!((made.why.as_str(), made.found.as_str()), ("asked", "nothing new; saw: time"));
+    let made: Decision = phone.post("/v1/rounds/now", json!({})).await;
+    assert_eq!((made.why.as_str(), made.found.as_str(), made.tokens), ("asked", "Nothing new", 0));
+    assert_eq!(phone.get::<Vec<Decision>>("/v1/decisions").await.len(), 2);
 
     // Older messages can be asked for, and the conversation forgotten.
     let before: Chat = phone.get("/v1/chat").await;
