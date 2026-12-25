@@ -94,6 +94,13 @@ pub fn set(store: &Store, rounds: &Rounds) -> Result<Rounds, String> {
     kept.wake.truncate(20);
     // Not said: suggestions stay as they were.
     kept.suggest = Some(rounds.suggest.unwrap_or_else(|| settings(store).suggests()));
+    if let Some(inputs) = &kept.readings {
+        if inputs.station.len() > 120 || inputs.line.len() > 100_000 || inputs.precision.is_some_and(|p| !(1..=7).contains(&p)) {
+            return Err("check the saved station, route and precision for looks".into());
+        }
+    } else {
+        kept.readings = was.readings.clone();
+    }
     // Not said: the sources left out stay as they were. Said: those, each once.
     kept.leave_out = match &rounds.leave_out {
         None => was.leave_out.clone(),
@@ -366,8 +373,11 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     } else {
         Vec::new()
     };
-    let picture = crate::picture::build(
-        &hub.connectors.list(),
+    let plugins = hub.connectors.list();
+    let readings = crate::readings::take(&hub, &store, &plugins).await;
+    let picture = crate::picture::with_readings(
+        &readings,
+        &plugins,
         &store,
         &news,
         &warnings,
@@ -760,6 +770,7 @@ mod tests {
                 suggest: None,
                 // Not kept then: every source is in.
                 leave_out: None,
+                readings: None,
             }
         );
         assert!(rounds.suggests());

@@ -30,6 +30,7 @@ mod plugin_install;
 mod presence;
 mod private_plugins;
 mod problems;
+mod readings;
 mod restart_and_update;
 mod tables;
 mod traffic_nl_source;

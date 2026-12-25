@@ -130,13 +130,12 @@ fn unfit(hook: &NowLine) -> Option<String> {
     })
 }
 
-/// Why a plugin's manifest is refused, if it is: one of its `now` lines
-/// names a field not marked as fit for a model. Said when it is installed.
+/// Installation refuses unsafe readings and unmarked fields in now lines.
 pub fn refused(plugin: &ConnectorInfo) -> Option<String> {
-    plugin.now.iter().find_map(unfit)
+    crate::readings::refused(plugin).or_else(|| plugin.now.iter().find_map(unfit))
 }
 
-/// A plugin as it is loaded: a `now` line that is refused is taken off,
+/// Loading also strips refused readings and now lines,
 /// and the reason is written to the box's log once for each plugin.
 pub fn fit(mut plugin: ConnectorInfo) -> ConnectorInfo {
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -146,6 +145,9 @@ pub fn fit(mut plugin: ConnectorInfo) -> ConnectorInfo {
         if !said.contains(&once) {
             eprintln!("sprited: the plugin {} adds nothing to what Sprite looks at by itself: {why}", plugin.id);
             said.push(once);
+        }
+        if crate::readings::refused(&plugin).is_some() {
+            plugin.reading = None;
         }
         plugin.now.retain(|hook| unfit(hook).is_none());
     }
@@ -259,6 +261,20 @@ fn ago(secs: u64) -> String {
 /// `warnings` what the money rules found in it, `last` when it last looked.
 /// With `suggests`, what it suggested before is part of the picture.
 pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnings: &[String], now: u64, last: u64, suggests: bool) -> Picture {
+    with_readings(&[], plugins, store, news, warnings, now, last, suggests)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_readings(
+    readings: &[crate::readings::Row],
+    plugins: &[ConnectorInfo],
+    store: &Store,
+    news: &[NewsKind],
+    warnings: &[String],
+    now: u64,
+    last: u64,
+    suggests: bool,
+) -> Picture {
     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
     let here = local(now, offset);
     let today = here.date();
@@ -326,11 +342,19 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         facts.push(format!("place={}", short(&name, 60)));
     }
 
+    for row in readings {
+        if !without.contains(&row.source) && (row.plugin != "home-assistant" || rounds.readings.as_ref().is_some_and(|r| r.home)) {
+            part(row.part(), &row.plugin, vec![row.line.clone()]);
+            facts.extend(row.facts.iter().cloned());
+        }
+    }
+
     // Weather: what a workflow named Weather last showed, while fresh.
     let cards = store.cards().unwrap_or_default();
-    if let Some(card) = cards
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case("weather") && c.at + WEATHER_FRESH_SECS >= now)
+    if !plugins.iter().any(|p| p.id == "weather" && p.reading.is_some())
+        && let Some(card) = cards
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("weather") && c.at + WEATHER_FRESH_SECS >= now)
     {
         let lines: Vec<String> = [&card.headline, &card.text]
             .into_iter()
@@ -718,6 +742,22 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    #[test]
+    fn weather_card_only_when_the_plugin_has_no_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        card(&store, "weather", "Weather", "Old forecast", false);
+        let mut weather: ConnectorInfo = serde_json::from_value(serde_json::json!({
+            "id":"weather","name":"Weather","actions":[{"name":"forecast","approval":"never","about":"Stub"}],
+            "reading":{"action":"forecast","input":"place","fresh_minutes":60,"fields":[{"name":"now.temp_c","model":true}]}
+        }))
+        .unwrap();
+        let look = |plugin: &ConnectorInfo| build(std::slice::from_ref(plugin), &store, &[], &[], NOON, 0, false);
+        assert!(!look(&weather).text.contains("Old forecast"));
+        weather.reading = None;
+        assert!(look(&weather).text.contains("Old forecast"));
     }
 
     #[test]
