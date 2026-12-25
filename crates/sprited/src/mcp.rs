@@ -338,12 +338,6 @@ impl Caller {
         Ok(rows)
     }
 
-    /// Whether what has this id may be read as far as its source goes:
-    /// not when a source left out for this caller brought it in.
-    fn reads(&self, id: &str) -> bool {
-        self.without.is_empty() || !matches!(self.store.item(id), Ok(Some((_, _, _, source, _))) if self.without.contains(&source))
-    }
-
     fn granted(&self, kind: &str, write: bool) -> bool {
         if self.own {
             return !write || self.writes;
@@ -547,7 +541,7 @@ impl SpriteMcp {
             })
             .collect();
         let mut types = types;
-        let item_counts = caller.store.item_counts().map_err(|e| e.to_string())?;
+        let item_counts = caller.store.item_counts_without(&caller.without).map_err(|e| e.to_string())?;
         let sources = caller.sources()?;
         let mut connected = Vec::new();
         for info in self.hub.connectors.list() {
@@ -593,10 +587,17 @@ impl SpriteMcp {
                     .collect()
             } else {
                 let mut all = vec!["id".to_string(), "title".into(), "at".into()];
-                all.extend(caller.store.kind_columns(&kind).unwrap_or_default().into_iter().map(|c| match c.kind.as_str() {
-                    "" => c.name,
-                    kind => format!("{} ({kind})", c.name),
-                }));
+                all.extend(
+                    caller
+                        .store
+                        .kind_columns_without(&kind, &caller.without)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| match c.kind.as_str() {
+                            "" => c.name,
+                            kind => format!("{} ({kind})", c.name),
+                        }),
+                );
                 all
             };
             entry["columns"] = json!(columns);
@@ -720,10 +721,9 @@ impl SpriteMcp {
         hits.extend(
             caller
                 .store
-                .items_search(query, &wanted_items, since, until, limit)
+                .items_search_without(query, &wanted_items, since, until, limit, &caller.without)
                 .map_err(|e| e.to_string())?,
         );
-        hits.retain(|h| caller.reads(&h.id));
         if until > 0 {
             // A stretch of days was asked for: only dated items, soonest first.
             hits.retain(|h| item_kinds.contains(&h.kind));

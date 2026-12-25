@@ -1355,22 +1355,28 @@ mod tests {
         store.source_add("src_work", "diary", "Work calendar", "{}", "").unwrap();
         store.source_add("src_home", "diary", "Home calendar", "{}", "").unwrap();
         let soon = crate::now() + 600;
-        let event = |source: &str, id: &str, title: &str| {
-            let fields = r#"{"location":"Harbour Road 12"}"#;
-            store.item_put(source, "", "event", id, soon, title, "", fields).unwrap().unwrap()
+        let event = |source: &str, id: &str, title: &str, at: u64, extra: &str| {
+            let fields = if extra.is_empty() {
+                r#"{"location":"Harbour Road 12"}"#.to_string()
+            } else {
+                format!(r#"{{"location":"Harbour Road 12",{extra}}}"#)
+            };
+            store.item_put(source, "", "event", id, at, title, "meeting", &fields).unwrap().unwrap()
         };
-        let work = event("src_work", "w1", "Budget review");
-        event("src_home", "h1", "Choir practice");
+        let work = event("src_work", "w1", "Budget review", soon + 120, r#""budget_code":"B1""#);
+        event("src_home", "h1", "Choir practice", soon, "");
 
         // What the model does in each look: it reads closer with every reading tool.
         let reads = || {
             let call = |id: &str, name: &str, input: Value| json!({ "type": "tool_use", "id": id, "name": name, "input": input });
             json!([
                 call("t1", "search", json!({ "query": "review" })),
-                call("t2", "search", json!({ "types": ["event"] })),
-                call("t3", "query", json!({ "sql": "SELECT title FROM event" })),
+                call("t2", "search", json!({ "types": ["event"], "limit": 1 })),
+                call("t3", "query", json!({ "sql": "SELECT * FROM event" })),
                 call("t4", "sources", json!({})),
                 call("t5", "get", json!({ "id": work })),
+                call("t6", "schema", json!({})),
+                call("t7", "search", json!({ "query": "meeting", "types": ["event"], "limit": 1 })),
             ])
         };
         let look = || async {
@@ -1390,19 +1396,21 @@ mod tests {
         // Unless said, a source is in: the picture has it and the tools read it.
         assert_eq!(info(&store).rounds.left_out(), [] as [String; 0]);
         let (made, first, read) = look().await;
-        assert_eq!(made.steps, ["search", "search", "query", "sources", "get"]);
+        assert_eq!(made.steps, ["search", "search", "query", "sources", "get", "schema", "search"]);
         let shown = first["messages"][0]["content"].as_str().unwrap().to_string();
         assert!(
             shown.contains(": Budget review, has a place\n") && shown.contains(": Choir practice, has a place\n"),
             "{shown}"
         );
+        assert!(read[0].contains("Budget review") && read[1].contains("Budget review"), "{read:?}");
         assert!(
-            read[0].contains("Budget review") && read[1].contains("Budget review") && read[1].contains("Choir practice"),
+            read[2].contains("Budget review") && read[2].contains("Choir practice") && read[2].contains("budget_code"),
             "{read:?}"
         );
-        assert!(read[2].contains("Budget review") && read[2].contains("Choir practice"), "{read:?}");
         assert!(read[3].contains("Work calendar") && read[3].contains("Home calendar"), "{read:?}");
         assert!(read[4].contains("Budget review") && !read[4].contains("is_error\":true"), "{read:?}");
+        assert!(read[5].contains("budget_code") && read[5].contains(r#"\"count\": 2"#), "{read:?}");
+        assert!(read[6].contains("Budget review"), "{read:?}");
         assert!(first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "about"));
 
         // The log of the look holds exactly what was sent: the system text
@@ -1439,7 +1447,7 @@ mod tests {
         );
 
         // What it brings in now starts no look and is in none.
-        event("src_work", "w2", "Salary talk");
+        event("src_work", "w2", "Salary talk", soon + 180, r#""budget_code":"B2""#);
         store.set_meta(LAST, &(crate::now() - NEWS_REST_SECS - 1).to_string()).unwrap();
         set(
             &store,
@@ -1450,23 +1458,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(due(&store), None);
-        event("src_home", "h2", "Dentist");
+        event("src_home", "h2", "Dentist", soon + 60, "");
         assert_eq!(due(&store), Some("news"));
         let (made, first, read) = look().await;
         assert_eq!(made.found, "1 event; saw: time, calendar, new");
         let sent = first.to_string();
         assert!(sent.contains("Dentist") && sent.contains("Choir practice"), "{sent}");
         let all = format!("{sent}{}", read.join(""));
-        for gone in ["Budget review", "Salary talk", "Work calendar", "src_work"] {
+        for gone in ["Budget review", "Salary talk", "Work calendar", "src_work", "budget_code"] {
             assert!(!all.contains(gone), "{gone}: {all}");
         }
         assert!(read[0].contains("results") && !read[0].contains("title"), "{read:?}");
+        // Left-out sources have newer events, yet limit=1 still finds the included one.
+        assert!(read[1].contains("Dentist"), "{read:?}");
         assert!(
-            read[1].contains("Choir practice") && read[2].contains("Choir practice") && read[3].contains("Home calendar"),
+            read[2].contains("Choir practice") && read[2].contains("Dentist") && read[3].contains("Home calendar"),
             "{read:?}"
         );
         // By its id it is as if it were not there.
         assert!(read[4].contains("no item with id") && read[4].contains("\"is_error\":true"), "{read:?}");
+        // Schema counts only the included source's events (2, not 4) and omits the left-out source's columns.
+        assert!(read[5].contains(r#"\"count\": 2"#) && !read[5].contains(r#"\"count\": 4"#), "{read:?}");
+        // Same for full-text search with limit=1 when left-out sources match ahead of included ones.
+        assert!(read[6].contains("Dentist"), "{read:?}");
         // What the box knows about someone is drawn from every source at once: not offered meanwhile.
         assert!(!first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "about"));
 
