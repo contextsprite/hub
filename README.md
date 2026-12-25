@@ -44,14 +44,32 @@ device. They talk to the running box over a socket in its data folder
 (`console.sock`, for the box's account only); none of it is on the network.
 
 ```sh
-podman exec sprite /usr/lib/sprite/sprited devices               # the person's devices and their ids
-podman exec sprite /usr/lib/sprite/sprited remove-device <id>    # take a lost one off: it can do nothing more
-podman exec sprite /usr/lib/sprite/sprited join-code             # a code and link that let one new device in
+podman exec sprite sprited devices               # the person's devices and their ids
+podman exec sprite sprited remove-device <id>    # take a lost one off: it can do nothing more
+podman exec sprite sprited join-code             # a code and link that let one new device in
+podman exec sprite sprited --version             # which sprited that is; it starts nothing
 ```
 
-The same with `docker exec`. The image must itself be of a version that has
-these commands: a box that updated itself still has its old `sprited` at
-that path in the image, and an older one does not know them. Outside a container, run `sprited` with the
+With Docker it is `docker exec <container> sprited join-code`, and so on.
+The command runs inside the container: there is no `sprited` on the host.
+It runs the release the box runs, also after the box has updated itself.
+
+An image from 0.2.13 or before has no `sprited` on its path, and an update
+from the app does not add one: it swaps only the box's own program. Until
+the image is replaced, name the installed release by its place in the data
+folder:
+
+```sh
+podman exec sprite /data/updates/current/sprited join-code
+docker exec <container> /data/updates/current/sprited join-code
+```
+
+A box that has never updated has no such file; there the image's own is
+`/usr/lib/sprite/sprited`, which knows these commands from 0.2.12 on. Do
+not run one older than that with anything after its name: it does not know
+the commands and tries to start a second box.
+
+Outside a container, run `sprited` with the
 same `SPRITE_DATA` and as the same account as the box. With several people
 on the box, name the one meant by id: `sprited devices <person-id>` (run
 it without one to see the ids).
