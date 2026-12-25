@@ -300,6 +300,7 @@ mod tests {
                 person_name: "Person".into(),
                 device_name: "Phone".into(),
                 device_key: DeviceKey::generate().public_b64(),
+                person_key: String::new(),
             })
             .unwrap();
         let (person, store) = (claim.person_id.clone(), hub.store(&claim.person_id).unwrap());

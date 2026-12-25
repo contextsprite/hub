@@ -90,6 +90,8 @@ pub struct Hub {
     pub(crate) used: Mutex<HashMap<String, crate::presence::Used>>,
     /// How long after a request a device counts as in use.
     pub(crate) in_use_secs: u64,
+    /// Join codes and devices waiting for their person's data to be open.
+    pub(crate) joins: Mutex<crate::devices::Joins>,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -123,6 +125,28 @@ impl Hub {
         // Boxes made before a device's last use was kept.
         if db.prepare("SELECT last_used FROM devices LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE devices ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Boxes made before a person could have more than one device.
+        if db.prepare("SELECT how FROM devices LIMIT 0").is_err() {
+            db.execute_batch(
+                "ALTER TABLE devices ADD COLUMN how TEXT NOT NULL DEFAULT 'claim';
+                 ALTER TABLE devices ADD COLUMN keys_given INTEGER NOT NULL DEFAULT 2;
+                 ALTER TABLE people ADD COLUMN person_key TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        // Boxes made before a person could ask to be asked first.
+        if db.prepare("SELECT waiting FROM devices LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // Looked at by itself: a box stopped between the two has only the first.
+        if db.prepare("SELECT ask_first FROM people LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first INTEGER NOT NULL DEFAULT 1")?;
+        }
+        // Tracks whether a person explicitly chose ask_first, so an untouched
+        // person (including one from the earlier DEFAULT 0 build) reads the
+        // current default (on) while an explicit off stays off.
+        if db.prepare("SELECT ask_first_set FROM people LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE people ADD COLUMN ask_first_set INTEGER NOT NULL DEFAULT 0")?;
         }
         let box_id = match meta_get(&db, "box_id")? {
             Some(id) => id,
@@ -180,6 +204,7 @@ impl Hub {
             news: Mutex::new(Vec::new()),
             used: Mutex::new(used),
             in_use_secs: config.in_use_secs,
+            joins: Mutex::new(Default::default()),
             box_db: Mutex::new(db),
             open: Mutex::new(HashMap::new()),
             household: Mutex::new(None),
@@ -254,6 +279,10 @@ impl Hub {
         if req.person_name.trim().is_empty() {
             return Err(ClaimError::Bad("person_name is empty".into()));
         }
+        let person_key = req.person_key.trim();
+        if !person_key.is_empty() && unb64(person_key).map(|k| k.len()).unwrap_or(0) != 32 {
+            return Err(ClaimError::Bad("person_key must be a 32-byte Ed25519 public key".into()));
+        }
         let other = |e: anyhow::Error| ClaimError::Other(e);
         let db = self.db();
         if db.query_row("SELECT count(*) FROM people", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0 {
@@ -290,8 +319,8 @@ impl Hub {
 
         (|| -> Result<()> {
             db.execute(
-                "INSERT INTO people (id, role, created_at) VALUES (?1, 'admin', ?2)",
-                params![person_id, now() as i64],
+                "INSERT INTO people (id, role, created_at, person_key, ask_first, ask_first_set) VALUES (?1, 'admin', ?2, ?3, 1, 0)",
+                params![person_id, now() as i64, person_key],
             )?;
             db.execute(
                 "INSERT INTO devices (id, person_id, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -322,7 +351,7 @@ impl Hub {
         Ok(self
             .db()
             .query_row(
-                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0",
+                "SELECT id, person_id, public_key FROM devices WHERE id = ?1 AND revoked = 0 AND waiting = 0",
                 [device_id],
                 |r| {
                     Ok(Device {
@@ -355,6 +384,16 @@ impl Hub {
         }
     }
 
+    /// Everyone on the box, oldest first.
+    pub fn people(&self) -> Vec<String> {
+        let db = self.db();
+        let Ok(mut stmt) = db.prepare("SELECT id FROM people ORDER BY created_at, rowid") else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| r.get(0));
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Everyone whose data is open now.
     pub(crate) fn open_people(&self) -> Vec<(String, Arc<Store>)> {
         self.open.lock().unwrap().iter().map(|(p, s)| (p.clone(), s.clone())).collect()
@@ -382,6 +421,7 @@ impl Hub {
             kept_household = Some(key);
         }
         self.keep(person_id, &data_key, kept_household.as_ref());
+        self.devices_opened(person_id);
         self.sources_kick.notify_one();
         self.bump();
         Ok(())
@@ -425,6 +465,11 @@ impl Hub {
     /// and delete their leases, so no phone brings it back unasked.
     pub fn lock(&self, person_id: &str) {
         self.sources_stop(person_id);
+        self.lock_keys(person_id);
+        self.console_codes_drop(person_id);
+    }
+
+    fn lock_keys(&self, person_id: &str) {
         let mut open = self.open.lock().unwrap();
         open.remove(person_id);
         self.keys.lock().unwrap().remove(person_id);

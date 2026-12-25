@@ -6,7 +6,9 @@ pub mod browse;
 pub mod browser;
 pub mod calendar;
 pub mod chat;
+pub mod console;
 pub mod day;
+pub mod devices;
 pub mod files;
 pub mod goals;
 pub mod graph;
@@ -248,6 +250,11 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
             n => println!("sprited: {n} person's data stayed open across the restart of sprited."),
         }
     }
+    let console = console::listen(hub.clone(), &config.data_dir);
+    match &console {
+        Ok(listening) => println!("sprited: console commands are taken at {}", listening.path.display()),
+        Err(e) => eprintln!("sprited: no console commands (`sprited devices` and the like) on this box: {e:#}"),
+    }
     push::spawn(hub.clone());
     sources::spawn(hub.clone());
     workflows::spawn(hub.clone());
@@ -301,14 +308,17 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
             }
         }
     });
-    match socket {
+    let served = match socket {
         Some(socket) => axum_server::from_tcp_rustls(socket, tls)?,
         None => axum_server::bind_rustls(config.listen, tls),
     }
     .handle(handle)
     .serve(app(hub).into_make_service())
-    .await
-    .context("serve")?;
+    .await;
+    if let Ok(listening) = &console {
+        listening.close();
+    }
+    served.context("serve")?;
     Ok(())
 }
 

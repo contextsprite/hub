@@ -27,6 +27,14 @@ impl ApiErr {
     fn bad(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, msg)
     }
+    /// For a device that waits for one of its person's other devices to
+    /// allow it: not "removed", which is 401.
+    fn waiting() -> Self {
+        ApiErr(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "state": STATE_WAITING, "error": "this device waits for one of your other devices to allow it" }),
+        )
+    }
     fn locked() -> Self {
         ApiErr(StatusCode::LOCKED, serde_json::json!({ "state": "locked" }))
     }
@@ -57,6 +65,14 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/lease/answer", post(lease_answer))
         .route("/v1/push", put(push_target))
         .route("/v1/devices", get(devices))
+        .route("/v1/devices/join", post(device_join))
+        .route("/v1/devices/{id}", put(device_rename).delete(device_remove))
+        .route("/v1/devices/{id}/allow", post(device_allow))
+        .route("/v1/devices/{id}/refuse", post(device_refuse))
+        .route("/v1/enrol", post(enrol))
+        .route("/v1/keys", get(keys_once))
+        .route("/v1/person/key", put(person_key_set).delete(person_key_clear))
+        .route("/v1/person/ask", get(ask_first).put(ask_first_set))
         .route("/v1/update", get(update_state).post(update))
         .route("/v1/notes", get(notes))
         .route("/v1/notes/{id}/sync", post(note_sync))
@@ -150,8 +166,15 @@ fn signed(hub: &Hub, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8
     if time.abs_diff(now()) > MAX_SKEW_SECS {
         return Err(ApiErr::new(StatusCode::UNAUTHORIZED, "the request's time is too far from the box's clock"));
     }
-    let device = hub.device(device_id)?.ok_or_else(denied)?;
+    hub.waiting_sweep();
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+    let Some(device) = hub.device(device_id)? else {
+        // A device that waits for a yes is told so, once it has shown the
+        // request is its own. Nothing it asks for is done.
+        let waiting = hub.device_waiting(device_id).ok_or_else(denied)?;
+        verify_request(&waiting.public_key, method.as_str(), path, time, body, sig).map_err(|_| denied())?;
+        return Err(ApiErr::waiting());
+    };
     verify_request(&device.public_key, method.as_str(), path, time, body, sig).map_err(|_| denied())?;
     Ok(device)
 }
@@ -212,6 +235,8 @@ async fn status(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: 
         box_id: hub.box_id.clone(),
         version: crate::update::running_version(),
         role: hub.role(&device.person_id),
+        person_key: !hub.person_key(&device.person_id).is_empty(),
+        ask_first: hub.ask_first(&device.person_id)?,
         person_id: device.person_id,
         person_name,
     }))
@@ -283,6 +308,140 @@ async fn devices(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers:
         }
     }
     Ok(Json(devices))
+}
+
+/// A code for one more device of this person, made by a device already in.
+async fn device_join(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<JoinCode> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.join_code(&device)
+        .map(Json)
+        .ok_or_else(|| ApiErr::new(StatusCode::UNAUTHORIZED, "this request is not signed by a paired device"))
+}
+
+/// Let a new device in. Not signed by a device: the proof of a join code,
+/// or the person key's signature, is what counts.
+async fn enrol(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<EnrolResponse> {
+    use crate::devices::EnrolError;
+    let req: EnrolRequest = parse(&body)?;
+    match hub.enrol(&req) {
+        Ok(done) => Ok(Json(done)),
+        Err(EnrolError::Refused) => Err(ApiErr::new(StatusCode::FORBIDDEN, "that does not let a device in")),
+        Err(EnrolError::Full) => Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "this person has as many devices as Sprite allows; remove one first",
+        )),
+        Err(EnrolError::Bad(msg)) => Err(ApiErr::bad(msg)),
+        Err(EnrolError::Other(e)) => Err(ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+/// The keys for a device that came in while the data was locked. Once.
+async fn keys_once(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<DeviceKeys> {
+    use crate::devices::KeysError;
+    let device = signed(&hub, &method, &uri, &headers, b"")?;
+    match hub.keys_once(&device) {
+        Ok(keys) => Ok(Json(keys)),
+        Err(KeysError::Locked) => Err(ApiErr::locked()),
+        Err(KeysError::Given) => Err(ApiErr::new(StatusCode::GONE, "this device was given its keys already")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RemoveQuery {
+    #[serde(default)]
+    lost: Option<String>,
+}
+
+async fn device_remove(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveQuery>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.device_remove(&device, &id, q.lost.as_deref() == Some("1"))
+        .map_err(|e| ApiErr::new(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({})))
+}
+
+async fn device_rename(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    store_for(&hub, &device)?;
+    let req: DeviceRename = parse(&body)?;
+    hub.device_rename(&device, &id, &req.name)?;
+    Ok(Json(serde_json::json!({})))
+}
+
+/// Set the person key, so the person's other devices can join through
+/// their synced keychain.
+async fn person_key_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let req: PersonKey = parse(&body)?;
+    if req.public_key.trim().is_empty() {
+        return Err(ApiErr::bad("public_key is empty"));
+    }
+    hub.person_key_set(&device.person_id, &req.public_key)?;
+    Ok(Json(serde_json::json!({})))
+}
+
+async fn person_key_clear(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.person_key_set(&device.person_id, "")?;
+    Ok(Json(serde_json::json!({})))
+}
+
+/// Whether a device that joins through the person key waits for another
+/// device's yes.
+async fn ask_first(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<AskFirst> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(AskFirst {
+        ask_first: hub.ask_first(&device.person_id)?,
+    }))
+}
+
+async fn ask_first_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<AskFirst> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let req: AskFirst = parse(&body)?;
+    hub.ask_first_set(&device.person_id, req.ask_first)?;
+    Ok(Json(req))
+}
+
+/// Yes to a device that waits: it is a device like any other from now.
+async fn device_allow(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.device_allow(&device, &id).map_err(|e| ApiErr::new(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({})))
+}
+
+/// No to a device that waits: it is taken off.
+async fn device_refuse(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    hub.device_refuse(&device, &id).map_err(|e| ApiErr::new(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({})))
 }
 
 async fn lease_drop(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {

@@ -210,6 +210,7 @@ impl Phone {
             person_name: person.into(),
             device_name: "Test phone".into(),
             device_key: key.public_b64(),
+            person_key: String::new(),
         };
         let resp = http.post(format!("{base}/v1/claim")).json(&req).send().await.unwrap();
         assert_eq!(resp.status(), 200, "claim");
@@ -224,6 +225,88 @@ impl Phone {
             household_key: done.household_key,
             lease_keys: Vec::new(),
         }
+    }
+
+    /// One more device, joining with a code typed in beside the box's
+    /// address: it has no certificate hash, so the code proves the box. The
+    /// status and the box's answer when it is refused.
+    pub async fn join(addr: SocketAddr, code: &str, name: &str) -> Result<Self, (u16, Value)> {
+        let probe = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let info: Info = probe.get(format!("https://{addr}/v1/info")).send().await.unwrap().json().await.unwrap();
+        let fingerprint = sha256_hex(&sprited::hub::pem_to_der(&info.cert_pem).unwrap());
+        let key = DeviceKey::generate();
+        let req = EnrolRequest {
+            device_key: key.public_b64(),
+            device_name: name.into(),
+            proof: join_proof(code, "device", &fingerprint, &key.public_b64()),
+            ..Default::default()
+        };
+        let (phone, done) = Self::enrolled(addr, &info.cert_pem, key, &req).await?;
+        assert!(
+            join_proof_is(code, "box", &fingerprint, &phone.key.public_b64(), &done.proof),
+            "the box proves it holds the code before its certificate is trusted"
+        );
+        Ok(phone)
+    }
+
+    /// One more device, let in by the person key from a synced keychain.
+    pub async fn join_with_person_key(
+        addr: SocketAddr,
+        cert_pem: &str,
+        box_id: &str,
+        person_id: &str,
+        person_key: &DeviceKey,
+        name: &str,
+    ) -> Result<Self, (u16, Value)> {
+        let key = DeviceKey::generate();
+        let time = sprited::now();
+        let req = EnrolRequest {
+            device_key: key.public_b64(),
+            device_name: name.into(),
+            person_id: person_id.into(),
+            time,
+            signature: person_key.sign_message(&enrol_message(box_id, person_id, &key.public_b64(), name, time)),
+            ..Default::default()
+        };
+        Ok(Self::enrolled(addr, cert_pem, key, &req).await?.0)
+    }
+
+    async fn enrolled(addr: SocketAddr, cert_pem: &str, key: DeviceKey, req: &EnrolRequest) -> Result<(Self, EnrolResponse), (u16, Value)> {
+        let http = pinned_client(addr, cert_pem);
+        let base = format!("https://{TLS_NAME}:{}", addr.port());
+        let resp = http.post(format!("{base}/v1/enrol")).json(req).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if status != 200 {
+            return Err((status, body));
+        }
+        let done: EnrolResponse = serde_json::from_value(body).unwrap();
+        let keys = done.keys.clone();
+        let phone = Phone {
+            http,
+            base,
+            key,
+            device_id: done.device_id.clone(),
+            person_id: done.person_id.clone(),
+            data_key: keys.as_ref().map(|k| k.data_key.clone()).unwrap_or_default(),
+            household_key: keys.map(|k| k.household_key).unwrap_or_default(),
+            lease_keys: Vec::new(),
+        };
+        Ok((phone, done))
+    }
+
+    /// Fetch the keys the box did not hand over when this device joined:
+    /// its data was locked then, or the device waited to be allowed. The
+    /// answer's status when the box does not give them.
+    pub async fn fetch_keys(&mut self) -> Result<(), (u16, Value)> {
+        let (status, body) = self.send("GET", "/v1/keys", None).await;
+        if status != 200 {
+            return Err((status, body));
+        }
+        let keys: DeviceKeys = serde_json::from_value(body).unwrap();
+        self.data_key = keys.data_key;
+        self.household_key = keys.household_key;
+        Ok(())
     }
 
     /// The same phone, talking to the box at the address it restarted on.

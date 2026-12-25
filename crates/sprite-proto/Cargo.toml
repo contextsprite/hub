@@ -18,3 +18,4 @@ getrandom.workspace = true
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = "0.11"
 hkdf = "0.13"
+hmac = "0.13"

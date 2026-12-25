@@ -37,6 +37,37 @@ podman logs sprite              # claim code, box key, link and QR code
 `deploy/compose.yaml` and `deploy/sprite.container` (Podman Quadlet) are the
 two supported ways to keep it running.
 
+## A lost device, or every device lost
+
+Three commands on the box's own machine help a person who has lost a
+device. They talk to the running box over a socket in its data folder
+(`console.sock`, for the box's account only); none of it is on the network.
+
+```sh
+podman exec sprite /usr/lib/sprite/sprited devices               # the person's devices and their ids
+podman exec sprite /usr/lib/sprite/sprited remove-device <id>    # take a lost one off: it can do nothing more
+podman exec sprite /usr/lib/sprite/sprited join-code             # a code and link that let one new device in
+```
+
+The same with `docker exec`. The image must itself be of a version that has
+these commands: a box that updated itself still has its old `sprited` at
+that path in the image, and an older one does not know them. Outside a container, run `sprited` with the
+same `SPRITE_DATA` and as the same account as the box. With several people
+on the box, name the one meant by id: `sprited devices <person-id>` (run
+it without one to see the ids).
+
+- The list and removal work whether the person's data is open or locked.
+- A join code is printed only while that person's data is open, since only
+  then does the box have the keys a new device needs. It is good for one
+  device and ten minutes. Locked, the command says so and prints nothing.
+- So with every device lost, do not restart the box: print a join code
+  while it is still open and join a new device with it. Then remove the
+  lost ones. Once the data is locked and no device is left, nothing opens it.
+- The box runs without these commands, and says so when it starts, if its
+  data folder belongs to another account or others can write to it.
+
+Design and reasons: `docs/design/devices.md`, "The box's console".
+
 ## Things at home, firewalls and VPNs
 
 A plugin for something in the home, such as Home Assistant, reaches only
