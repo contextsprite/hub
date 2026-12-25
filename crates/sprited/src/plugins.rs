@@ -186,6 +186,9 @@ impl Hub {
         if info.id != id {
             bail!("that file is the plugin {}, not {id}", info.id);
         }
+        if let Some(why) = crate::picture::refused(&info) {
+            bail!("{id} was not installed: {why}");
+        }
         self.plugin_try(id, &wasm).await?;
         {
             let _one = self.connectors.publishing();
@@ -222,6 +225,9 @@ impl Hub {
         let info: ConnectorInfo = serde_json::from_slice(&manifest).with_context(|| format!("{id}'s manifest is not readable"))?;
         if info.id != id {
             bail!("that file is the plugin {}, not {id}", info.id);
+        }
+        if let Some(why) = crate::picture::refused(&info) {
+            bail!("{id} was not installed: {why}");
         }
         let place = self.connectors.own().join(name);
         let taken = || anyhow!("{id} is already installed; nothing was changed. Remove it first, then install this one");

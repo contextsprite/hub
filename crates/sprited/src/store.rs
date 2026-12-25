@@ -757,6 +757,11 @@ impl Store {
     /// Items dated from `since` up to, not including, `until` (0: no end).
     /// With an end the soonest come first; without, the latest.
     pub fn items_search(&self, query: &str, kinds: &[String], since: u64, until: u64, limit: usize) -> Result<Vec<SearchHit>> {
+        self.items_search_without(query, kinds, since, until, limit, &[])
+    }
+
+    /// The same, without what the sources in `without` brought in.
+    pub fn items_search_without(&self, query: &str, kinds: &[String], since: u64, until: u64, limit: usize, without: &[String]) -> Result<Vec<SearchHit>> {
         if kinds.is_empty() {
             return Ok(Vec::new());
         }
@@ -769,14 +774,16 @@ impl Store {
         let sql = if terms.is_empty() {
             format!(
                 "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at FROM items i
-                 WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
+                 WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks})
+                 AND i.source NOT IN (SELECT value FROM json_each(?)) ORDER BY i.occurred_at {order} LIMIT ?"
             )
         } else {
             values.push(Box::new(terms.join(" ")));
             format!(
                 "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at
                  FROM items_fts JOIN items i ON i.id = items_fts.id
-                 WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks}) ORDER BY i.occurred_at {order} LIMIT ?"
+                 WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks})
+                 AND i.source NOT IN (SELECT value FROM json_each(?)) ORDER BY i.occurred_at {order} LIMIT ?"
             )
         };
         values.push(Box::new(since as i64));
@@ -784,6 +791,7 @@ impl Store {
         for kind in kinds {
             values.push(Box::new(kind.clone()));
         }
+        values.push(Box::new(serde_json::to_string(without)?));
         values.push(Box::new(limit as i64));
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| v.as_ref())), |r| {
@@ -877,13 +885,25 @@ impl Store {
     /// The items of a kind whose own time lies in a window, the earliest
     /// first: title, time, fields.
     pub fn items_between(&self, kind: &str, from: u64, to: u64, limit: usize) -> Result<Vec<(String, u64, String)>> {
+        self.items_between_without(kind, from, to, limit, &[])
+    }
+
+    /// The same, without what the sources in `without` brought in.
+    pub fn items_between_without(&self, kind: &str, from: u64, to: u64, limit: usize, without: &[String]) -> Result<Vec<(String, u64, String)>> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at < ?3
+             AND source NOT IN (SELECT value FROM json_each(?5))
              ORDER BY occurred_at, ingested_at LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            rusqlite::params![kind, from.min(i64::MAX as u64) as i64, to.min(i64::MAX as u64) as i64, limit as i64],
+            rusqlite::params![
+                kind,
+                from.min(i64::MAX as u64) as i64,
+                to.min(i64::MAX as u64) as i64,
+                limit as i64,
+                serde_json::to_string(without)?
+            ],
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -911,9 +931,14 @@ impl Store {
 
     /// How many items of each type the sources brought in.
     pub fn item_counts(&self) -> Result<Vec<(String, u64)>> {
+        self.item_counts_without(&[])
+    }
+
+    /// The same, without what the sources in `without` brought in.
+    pub fn item_counts_without(&self, without: &[String]) -> Result<Vec<(String, u64)>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT type, count(*) FROM items WHERE deleted = 0 GROUP BY type")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+        let mut stmt = db.prepare("SELECT type, count(*) FROM items WHERE deleted = 0 AND source NOT IN (SELECT value FROM json_each(?1)) GROUP BY type")?;
+        let rows = stmt.query_map([serde_json::to_string(without)?], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1150,13 +1175,18 @@ impl Store {
     /// `id`, `title` and `at`: those its table names, and the fields its
     /// latest items carry.
     pub fn kind_columns(&self, kind: &str) -> Result<Vec<TableColumn>> {
+        self.kind_columns_without(kind, &[])
+    }
+
+    /// The same, without what the sources in `without` brought in.
+    pub fn kind_columns_without(&self, kind: &str, without: &[String]) -> Result<Vec<TableColumn>> {
         let mut all = self.table(kind)?.map(|t| t.columns).unwrap_or_default();
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT DISTINCT f.key FROM (SELECT payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY ingested_at DESC LIMIT 200) i,
+            "SELECT DISTINCT f.key FROM (SELECT payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?2)) ORDER BY ingested_at DESC LIMIT 200) i,
              json_each(i.payload) f WHERE f.type NOT IN ('object', 'array') ORDER BY f.key",
         )?;
-        let found = stmt.query_map([kind], |r| r.get::<_, String>(0))?;
+        let found = stmt.query_map(rusqlite::params![kind, serde_json::to_string(without)?], |r| r.get::<_, String>(0))?;
         for name in found.flatten().filter(|n| column_name(n) && !["id", "title", "at"].contains(&n.as_str())) {
             if !all.iter().any(|c| c.name == name) {
                 all.push(TableColumn { name, kind: String::new() });
@@ -1171,17 +1201,24 @@ impl Store {
     /// can be read, nothing can be written, and a question that takes
     /// too long is stopped. At most `MOST_ROWS` rows come back.
     pub fn ask_sql(&self, sql: &str, kinds: &[String], own: &[String]) -> Result<SqlAnswer> {
+        self.ask_sql_without(sql, kinds, own, &[])
+    }
+
+    /// The same, where the rows the sources in `without` brought in are
+    /// not there to be read.
+    pub fn ask_sql_without(&self, sql: &str, kinds: &[String], own: &[String], without: &[String]) -> Result<SqlAnswer> {
+        let not: String = without.iter().map(|id| format!(" AND source <> '{}'", id.replace('\'', "''"))).collect();
         let mut views: Vec<(String, String)> = Vec::new();
         for kind in kinds.iter().filter(|k| column_name(k)) {
             let mut select = "SELECT id, title, CASE WHEN occurred_at > 0 THEN datetime(occurred_at, 'unixepoch') END AS at".to_string();
-            for column in self.kind_columns(kind)? {
+            for column in self.kind_columns_without(kind, without)? {
                 let field = format!("json_extract(payload, '$.\"{}\"')", column.name);
                 select.push_str(&match column.kind.as_str() {
                     "number" => format!(", CAST({field} AS REAL) AS \"{}\"", column.name),
                     _ => format!(", {field} AS \"{}\"", column.name),
                 });
             }
-            views.push((kind.clone(), format!("{select} FROM items WHERE type = '{kind}' AND deleted = 0")));
+            views.push((kind.clone(), format!("{select} FROM items WHERE type = '{kind}' AND deleted = 0{not}")));
         }
         for kind in own.iter().filter(|k| column_name(k)) {
             views.push((
@@ -1623,13 +1660,16 @@ impl Store {
 
     /// The external ids of the items of a kind that sources brought in
     /// between two change numbers.
-    pub fn news_ids(&self, kind: &str, after: u64, upto: u64) -> Result<Vec<String>> {
+    pub fn news_ids(&self, kind: &str, after: u64, upto: u64, without: &[String]) -> Result<Vec<String>> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT i.external_id FROM changes c JOIN items i ON i.id = c.id
-             WHERE c.seq > ?2 AND c.seq <= ?3 AND c.type = ?1 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0",
+             WHERE c.seq > ?2 AND c.seq <= ?3 AND c.type = ?1 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0
+             AND i.source NOT IN (SELECT value FROM json_each(?4))",
         )?;
-        let rows = stmt.query_map(rusqlite::params![kind, after as i64, upto as i64], |r| r.get(0))?;
+        let rows = stmt.query_map(rusqlite::params![kind, after as i64, upto as i64, serde_json::to_string(without)?], |r| {
+            r.get(0)
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1847,10 +1887,17 @@ impl Store {
     /// The newest items of a kind, whatever source brought them: title,
     /// when, and fields.
     pub fn items_latest(&self, kind: &str, limit: usize) -> Result<Vec<(String, u64, String)>> {
+        self.items_latest_without(kind, limit, &[])
+    }
+
+    /// The same, without what the sources in `without` brought in.
+    pub fn items_latest_without(&self, kind: &str, limit: usize, without: &[String]) -> Result<Vec<(String, u64, String)>> {
         let db = self.db();
-        let mut stmt =
-            db.prepare("SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?2")?;
-        let rows = stmt.query_map(rusqlite::params![kind, limit as i64], |r| {
+        let mut stmt = db.prepare(
+            "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?3))
+             ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![kind, limit as i64, serde_json::to_string(without)?], |r| {
             Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2062,15 +2109,18 @@ impl Store {
     /// What sources brought in after a change number, by kind: how many
     /// and the titles of the latest few. Returns the number to look from
     /// next time.
-    pub fn news_since(&self, seq: u64, titles: usize) -> Result<(Vec<NewsKind>, u64)> {
+    pub fn news_since(&self, seq: u64, titles: usize, without: &[String]) -> Result<(Vec<NewsKind>, u64)> {
         let db = self.db();
         let last = last_seq(&db)?;
         let mut stmt = db.prepare(
             "SELECT c.type, i.title FROM changes c JOIN items i ON i.id = c.id
              WHERE c.seq > ?1 AND c.seq <= ?2 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0
+             AND i.source NOT IN (SELECT value FROM json_each(?3))
              ORDER BY c.seq DESC LIMIT 2000",
         )?;
-        let rows = stmt.query_map([seq as i64, last as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map(rusqlite::params![seq as i64, last as i64, serde_json::to_string(without)?], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         let mut out: Vec<(String, u64, Vec<String>)> = Vec::new();
         for row in rows {
             let (kind, title) = row?;

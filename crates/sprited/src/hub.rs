@@ -410,6 +410,8 @@ impl Hub {
         let mut kept_household = None;
         if self.store(person_id).is_none() {
             let store = Store::open(&self.person_path(person_id), &data_key, false)?;
+            // Once: what earlier pictures left behind of fields no longer shown.
+            crate::picture::forget(&store);
             self.open.lock().unwrap().insert(person_id.to_string(), Arc::new(store));
         }
         if let Some(key) = household_key {

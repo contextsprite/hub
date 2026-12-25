@@ -324,9 +324,20 @@ struct Caller {
     /// unless it is in conversation with the person: then it also writes
     /// for them. What leaves the box still waits for their yes.
     writes: bool,
+    /// Sources whose items and tools are not there for this caller: the
+    /// ones the person left out of what Sprite looks at by itself, while
+    /// it looks by itself. Empty for everyone else.
+    without: Vec<String>,
 }
 
 impl Caller {
+    /// The person's sources, less those left out for this caller.
+    fn sources(&self) -> Result<Vec<crate::store::SourceRow>, String> {
+        let mut rows = self.store.sources().map_err(|e| e.to_string())?;
+        rows.retain(|row| !self.without.contains(&row.id));
+        Ok(rows)
+    }
+
     fn granted(&self, kind: &str, write: bool) -> bool {
         if self.own {
             return !write || self.writes;
@@ -362,7 +373,7 @@ impl Caller {
     /// something. Those wait for the person's yes, always or when the
     /// plugin says so.
     fn plugin_tools(&self) -> Vec<(String, sprite_proto::ConnectorInfo, sprite_proto::ActionInfo, crate::store::SourceRow)> {
-        let sources = self.store.sources().unwrap_or_default();
+        let sources = self.sources().unwrap_or_default();
         let mut out = Vec::new();
         for plugin in self.plugins.iter().filter(|p| self.can_plugin(p, false)) {
             let Some(source) = sources.iter().find(|s| s.connector == plugin.id && !s.paused) else {
@@ -530,8 +541,8 @@ impl SpriteMcp {
             })
             .collect();
         let mut types = types;
-        let item_counts = caller.store.item_counts().map_err(|e| e.to_string())?;
-        let sources = caller.store.sources().map_err(|e| e.to_string())?;
+        let item_counts = caller.store.item_counts_without(&caller.without).map_err(|e| e.to_string())?;
+        let sources = caller.sources()?;
         let mut connected = Vec::new();
         for info in self.hub.connectors.list() {
             let mine: Vec<&crate::store::SourceRow> = sources.iter().filter(|s| s.connector == info.id).collect();
@@ -576,10 +587,17 @@ impl SpriteMcp {
                     .collect()
             } else {
                 let mut all = vec!["id".to_string(), "title".into(), "at".into()];
-                all.extend(caller.store.kind_columns(&kind).unwrap_or_default().into_iter().map(|c| match c.kind.as_str() {
-                    "" => c.name,
-                    kind => format!("{} ({kind})", c.name),
-                }));
+                all.extend(
+                    caller
+                        .store
+                        .kind_columns_without(&kind, &caller.without)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| match c.kind.as_str() {
+                            "" => c.name,
+                            kind => format!("{} ({kind})", c.name),
+                        }),
+                );
                 all
             };
             entry["columns"] = json!(columns);
@@ -612,7 +630,10 @@ impl SpriteMcp {
         kinds.extend(caller.tables().into_iter().map(|t| t.kind));
         kinds.sort();
         kinds.dedup();
-        let answer = caller.store.ask_sql(sql, &kinds, &caller.readable()).map_err(|e| e.to_string())?;
+        let answer = caller
+            .store
+            .ask_sql_without(sql, &kinds, &caller.readable(), &caller.without)
+            .map_err(|e| e.to_string())?;
         let mut out = json!({ "columns": answer.columns, "rows": answer.rows });
         if answer.more {
             out["note"] = json!(format!(
@@ -700,7 +721,7 @@ impl SpriteMcp {
         hits.extend(
             caller
                 .store
-                .items_search(query, &wanted_items, since, until, limit)
+                .items_search_without(query, &wanted_items, since, until, limit, &caller.without)
                 .map_err(|e| e.to_string())?,
         );
         if until > 0 {
@@ -728,7 +749,11 @@ impl SpriteMcp {
         if let Some(view) = view {
             return Ok(note_json(&view));
         }
-        let item = caller.store.item(id).map_err(|e| e.to_string())?.filter(|(kind, ..)| caller.can(kind, false));
+        let item = caller
+            .store
+            .item(id)
+            .map_err(|e| e.to_string())?
+            .filter(|(kind, _, _, source, _)| caller.can(kind, false) && !caller.without.contains(source));
         // The same answer for "no such item" and "not yours to read".
         let (kind, title, at, source, payload) = item.ok_or_else(|| format!("no item with id {id}"))?;
         let mut out = json!({ "id": id, "type": kind, "title": title, "at": iso(at), "source": source });
@@ -742,7 +767,7 @@ impl SpriteMcp {
 
     /// The sources whose items this agent may read.
     fn my_sources(&self, caller: &Caller) -> Result<Vec<(crate::store::SourceRow, sprite_proto::ConnectorInfo)>, String> {
-        let rows = caller.store.sources().map_err(|e| e.to_string())?;
+        let rows = caller.sources()?;
         Ok(rows
             .into_iter()
             .filter_map(|row| self.hub.connectors.info(&row.connector).map(|info| (row, info)))
@@ -754,7 +779,7 @@ impl SpriteMcp {
         // Also the sources that bring nothing in and only answer when
         // asked, such as a home hub: they are connected all the same.
         let tools = caller.plugin_tools();
-        let rows = caller.store.sources().map_err(|e| e.to_string())?;
+        let rows = caller.sources()?;
         let sources: Vec<Value> = rows
             .into_iter()
             .filter_map(|row| self.hub.connectors.info(&row.connector).map(|info| (row, info)))
@@ -904,7 +929,7 @@ impl SpriteMcp {
         };
         Self::may_see(caller, def)?;
         let w = self.hub.workflow_read(&caller.store, def).map_err(|e| e.to_string())?;
-        let sources = caller.store.sources().map_err(|e| e.to_string())?;
+        let sources = caller.sources()?;
         // Records are brought in by the person's own workflows, not by a source.
         let kept: Vec<String> = caller
             .store
@@ -1117,6 +1142,7 @@ impl SpriteMcp {
             store,
             own: false,
             writes: false,
+            without: Vec::new(),
         })
     }
 }
@@ -1204,6 +1230,7 @@ impl ServerHandler for SpriteMcp {
             store,
             own: false,
             writes: false,
+            without: Vec::new(),
         };
         if !built_in {
             // A tool from one of the person's plugins: the connector answers.
@@ -1418,6 +1445,7 @@ pub(crate) fn own_sql(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, sql: 
         store: store.clone(),
         own: true,
         writes: false,
+        without: Vec::new(),
     };
     let mut kinds = caller.readable_items(hub);
     kinds.extend(caller.tables().into_iter().map(|t| t.kind));
@@ -1450,6 +1478,9 @@ struct Talk<'a> {
     /// given a title, the words and perhaps a workflow. Offered as the
     /// tool `suggest`.
     suggest: Option<SuggestFn<'a>>,
+    /// Sources left out of this talk: nothing of them is read in it.
+    /// Only a look the box makes by itself has any.
+    without: Vec<String>,
 }
 
 type SeenFn<'a> = &'a (dyn Fn(&[Step], &str) + Send + Sync);
@@ -1499,6 +1530,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         store: store.clone(),
         own: true,
         writes: talk.writes,
+        without: talk.without.clone(),
     };
     let own: Vec<String> = tools()
         .into_iter()
@@ -1582,7 +1614,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     // What came in since is in the graph before it is asked.
     // Only where the person talks with the box or the box looks around by
     // itself: a question asked for a workflow keeps its short, fixed list.
-    let graph = talk.writes || talk.tell.is_some();
+    // `about` is drawn from all sources together and cannot leave one out:
+    // while a source is left out of the box's own looks, a look has no `about`.
+    let graph = (talk.writes || talk.tell.is_some()) && talk.without.is_empty();
     if graph {
         let _ = crate::graph::grow(&store, 2000);
     }
@@ -1894,6 +1928,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         seen: None,
         tell: None,
         suggest: None,
+        without: Vec::new(),
     };
     talk(hub, person_id, store, asked).await.map(|(text, _)| text)
 }
@@ -1964,6 +1999,7 @@ pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[spr
         seen: None,
         tell: None,
         suggest: None,
+        without: Vec::new(),
     };
     let (text, _) = talk(hub, person_id, store, asked).await?;
     Ok(fill_read(&text))
@@ -2117,6 +2153,7 @@ pub async fn chat(
         seen: Some(&seen),
         tell: None,
         suggest: None,
+        without: Vec::new(),
     };
     talk(hub, person_id, store, asked).await
 }
@@ -2140,6 +2177,7 @@ pub fn propose(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, def: &Value,
         store: store.clone(),
         own: true,
         writes: true,
+        without: Vec::new(),
     };
     // Beside whatever else waits: the person just asked for this one.
     let args = json!({ "workflow": def, "separate": true });
@@ -2194,6 +2232,9 @@ pub async fn round(
          Their local time now is {} (written as if UTC).",
         local_now(&store)
     );
+    // Logged as it is sent, to the byte: the system text with its
+    // closing sentence, then the picture.
+    let system = format!("{system} {}", crate::IN_ENGLISH);
     let _ = store.log_access(
         "model",
         &hub.model_name(&store),
@@ -2204,7 +2245,7 @@ pub async fn round(
     );
     let asked = Talk {
         by: "round",
-        system: format!("{system} {}", crate::IN_ENGLISH),
+        system,
         messages: vec![json!({ "role": "user", "content": found })],
         only: Some(&ROUND_TOOLS),
         writes: false,
@@ -2214,6 +2255,7 @@ pub async fn round(
         seen: None,
         tell: Some(&tell),
         suggest,
+        without: crate::rounds::settings(&store).left_out().to_vec(),
     };
     talk(hub, person_id, store, asked).await
 }

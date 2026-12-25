@@ -9,13 +9,20 @@
 //! here says whether anyone is home or asleep: a place is a name, and the
 //! household has more than one person.
 //!
+//! What does go in is a stated list of fields for each kind of item,
+//! `SHOWN`, and nothing else of an item is read here: see `only`. A
+//! calendar event's place is never its address: see `event_place`. A
+//! plugin's line may use only the fields its manifest marks as fit for a
+//! model: see `marked` and `refused`. A source the person left out of
+//! what Sprite looks at by itself (`Rounds::leave_out`) is in no part.
+//!
 //! The limit: `LIMIT` characters for the whole picture, about 2,000
 //! tokens. Each part lists the nearest in time or the newest first; over
 //! the limit, lines are taken from the end of the longest part and the
 //! part says how many it left out.
 
 use serde_json::Value;
-use sprite_proto::ConnectorInfo;
+use sprite_proto::{ConnectorInfo, NowLine};
 
 use crate::store::{NewsKind, Store};
 
@@ -33,6 +40,156 @@ const PLUGIN_LINES: usize = 3;
 /// room is kept for them, those that wait first, then the newest.
 const SUGGESTIONS: usize = 12;
 const WEATHER_FRESH_SECS: u64 = 3 * 3600;
+
+/// The fields of an item the picture may show, by kind of item: these
+/// and no others. `title` and `at` are the item's own title and time;
+/// the rest are fields of what the source or the person wrote. Anything
+/// not named here never reaches the model through the picture, whatever
+/// a source stores beside it.
+///
+/// An event's `location` is not in the list. Of it the picture says only
+/// "has a place", or the name of one of the person's own named places
+/// when it is that place (`event_place`), never the address.
+///
+/// A plugin's `now` line has no fixed list: its manifest names the
+/// fields and marks each that is fit for a model (`marked`).
+pub const SHOWN: &[(&str, &[&str])] = &[
+    ("location", &["title", "at", "place"]),
+    ("event", &["title", "at", "all_day"]),
+    ("bill", &["title", "at", "paid", "status", "amount", "currency", "collected"]),
+    ("parcel", &["title", "at", "status", "delivered", "carrier"]),
+    ("goal", &["title", "state", "status", "at_least", "at_most", "per", "value"]),
+];
+
+/// Whether a `now` line's manifest marks `name` as fit for a model.
+fn is_marked(hook: &NowLine, name: &str) -> bool {
+    hook.fields.iter().any(|f| f.model && f.name == name)
+}
+
+/// The fields of one item of a kind, cut down to those `SHOWN` names:
+/// the only way this module reads an item's fields.
+fn only(kind: &str, raw: &str) -> Value {
+    let shown = SHOWN.iter().find(|(k, _)| *k == kind).map(|(_, f)| *f).unwrap_or(&[]);
+    let mut all = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(all)) => all,
+        _ => return Value::Object(Default::default()),
+    };
+    all.retain(|key, _| shown.contains(&key.as_str()));
+    Value::Object(all)
+}
+
+/// Words as they are compared: lower case, letters and digits only.
+fn plain(text: &str) -> String {
+    let words: String = text.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the picture says of where an event is: nothing when it has no
+/// place, the name the person saved when its `location` is one of their
+/// named places (the name itself, or the address saved with it), and
+/// otherwise only that it has one. The address is compared here and goes
+/// no further. `places`: the named places, each a title and its fields.
+fn event_place(raw: &str, places: &[(String, String)]) -> Option<String> {
+    let all = serde_json::from_str::<Value>(raw).unwrap_or_default();
+    let location = plain(all["location"].as_str().unwrap_or(""));
+    if location.is_empty() {
+        return None;
+    }
+    let saved = places.iter().find(|(name, fields)| {
+        let address = serde_json::from_str::<Value>(fields).unwrap_or_default();
+        plain(name) == location || address["address"].as_str().is_some_and(|a| plain(a) == location)
+    });
+    Some(match saved {
+        Some((name, _)) => format!("at “{}”", short(name, 60)),
+        None => "has a place".to_string(),
+    })
+}
+
+/// The names a row template uses: what stands between `{` and `}`.
+fn row_names(row: &str) -> Vec<&str> {
+    let (mut names, mut rest) = (Vec::new(), row);
+    while let Some(start) = rest.find('{') {
+        let Some(end) = rest[start..].find('}') else { break };
+        names.push(&rest[start + 1..start + end]);
+        rest = &rest[start + end + 1..];
+    }
+    names
+}
+
+/// Why a `now` line cannot be used, if it cannot: its row names a field
+/// the manifest does not mark as fit for a model.
+fn unfit(hook: &NowLine) -> Option<String> {
+    let bad: Vec<&str> = row_names(&hook.row).into_iter().filter(|name| !is_marked(hook, name)).collect();
+    (!bad.is_empty()).then(|| {
+        format!(
+            "its `now` line for `{}` names {}, which its manifest does not list under that line's `fields` with `\"model\": true`; \
+             only fields marked so may be shown to a model",
+            hook.items,
+            bad.iter().map(|b| format!("`{{{b}}}`")).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Why a plugin's manifest is refused, if it is: one of its `now` lines
+/// names a field not marked as fit for a model. Said when it is installed.
+pub fn refused(plugin: &ConnectorInfo) -> Option<String> {
+    plugin.now.iter().find_map(unfit)
+}
+
+/// A plugin as it is loaded: a `now` line that is refused is taken off,
+/// and the reason is written to the box's log once for each plugin.
+pub fn fit(mut plugin: ConnectorInfo) -> ConnectorInfo {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if let Some(why) = refused(&plugin) {
+        let mut said = SAID.lock().unwrap();
+        let once = format!("{} {}", plugin.id, plugin.version);
+        if !said.contains(&once) {
+            eprintln!("sprited: the plugin {} adds nothing to what Sprite looks at by itself: {why}", plugin.id);
+            said.push(once);
+        }
+        plugin.now.retain(|hook| unfit(hook).is_none());
+    }
+    plugin
+}
+
+/// The fields of a plugin's item that its `now` line marks as fit for a
+/// model: what `fill` is given, and nothing else of the item.
+fn marked(hook: &NowLine, raw: &str) -> Value {
+    let mut all = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(all)) => all,
+        _ => return Value::Object(Default::default()),
+    };
+    all.retain(|key, _| is_marked(hook, key));
+    Value::Object(all)
+}
+
+/// Which pass of `forget` a store has had.
+const FORGOT: &str = "picture_fields";
+
+/// Once for a store, at start: what was kept from pictures made before
+/// the list of fields, and may hold a field no longer shown, is removed.
+/// That is the remembered facts of a plugin's lines (`~plugin:`), which
+/// held the line as the plugin's row made it from any field. Returns how
+/// many were removed.
+pub fn forget(store: &Store) -> usize {
+    if store.meta(FORGOT).ok().flatten().is_some() {
+        return 0;
+    }
+    let facts: Vec<String> = store
+        .meta(crate::rounds::FACTS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let kept: Vec<&String> = facts.iter().filter(|f| !f.starts_with("~plugin:")).collect();
+    let removed = facts.len() - kept.len();
+    if removed > 0 {
+        let _ = store.set_meta(crate::rounds::FACTS, &serde_json::to_string(&kept).unwrap_or_default());
+    }
+    let _ = store.set_meta(FORGOT, "1");
+    println!("sprited: removed {removed} remembered facts of earlier pictures that held fields no longer shown");
+    removed
+}
 
 pub struct Picture {
     pub text: String,
@@ -117,7 +274,9 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
             });
         }
     };
-    let fields = |raw: &str| serde_json::from_str::<Value>(raw).unwrap_or_default();
+    // Sources the person left out of what Sprite looks at by itself.
+    let rounds = crate::rounds::settings(store);
+    let without = rounds.left_out();
 
     // Now: the day and time on their clock. A new day is a change; the clock is not.
     let mut line = format!("{} (their clock)", here.format("%A %Y-%m-%d %H:%M"));
@@ -127,10 +286,10 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     part("time", "Now", vec![line]);
 
     // Place: the name the person gave it, and since when. Never a position.
-    let trail = store.items_latest("location", 60).unwrap_or_default();
+    let trail = store.items_latest_without("location", 60, without).unwrap_or_default();
     if let Some((title, at, raw)) = trail.first() {
         let named = |title: &str, raw: &str| {
-            let place = fields(raw)["place"].as_str().unwrap_or("").trim().to_string();
+            let place = only("location", raw)["place"].as_str().unwrap_or("").trim().to_string();
             // A title that is a position, not a name, names no place.
             let title = title.trim();
             let position = title.chars().all(|c| c.is_ascii_digit() || " .,-+°".contains(c));
@@ -188,13 +347,19 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     // the start of its day and stays for the whole of it.
     let midnight = now.saturating_sub(here.and_utc().timestamp().rem_euclid(86_400) as u64);
     let until = midnight + 2 * 86_400;
-    let mut events: Vec<(u64, String)> = store
-        .items_between("event", midnight, until, 200)
+    let places: Vec<(String, String)> = store
+        .items_latest_without("place", 100, without)
         .unwrap_or_default()
         .into_iter()
-        .map(|(title, at, raw)| (title, at, fields(&raw)))
-        .filter(|(_, at, f)| f["all_day"] == true || *at + 3600 >= now)
-        .map(|(title, at, f)| {
+        .map(|(name, _, fields)| (name, fields))
+        .collect();
+    let mut events: Vec<(u64, String)> = store
+        .items_between_without("event", midnight, until, 200, without)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(title, at, raw)| (title, at, only("event", &raw), event_place(&raw, &places)))
+        .filter(|(_, at, f, _)| f["all_day"] == true || *at + 3600 >= now)
+        .map(|(title, at, f, place)| {
             let when = local(at, offset);
             let day = if when.date() == today { "today" } else { "tomorrow" };
             let time = if f["all_day"] == true {
@@ -202,9 +367,8 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
             } else {
                 when.format("%H:%M").to_string()
             };
-            let place = f["location"].as_str().map(|p| short(p, 60)).filter(|p| !p.is_empty());
             facts.push(format!("event={}@{at}", short(&title, 60)));
-            let place = place.map(|p| format!(", at {p}")).unwrap_or_default();
+            let place = place.map(|p| format!(", {p}")).unwrap_or_default();
             (at, format!("{day} {time}: {}{place}", short(&title, 100)))
         })
         .collect();
@@ -287,7 +451,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     // Goals that are behind or over.
     let mut lines = Vec::new();
     for (_, title, _, raw) in store.notes_of("goal").unwrap_or_default() {
-        let f = fields(&raw);
+        let f = only("goal", &raw);
         let state = f["state"].as_str().unwrap_or("");
         if f["status"] == "done" || !["behind", "over"].contains(&state) {
             continue;
@@ -311,10 +475,10 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     // the other out of the part.
     let mut lines = Vec::new();
     for (title, at, raw) in store
-        .items_between("bill", now.saturating_sub(60 * 86_400), i64::MAX as u64, 200)
+        .items_between_without("bill", now.saturating_sub(60 * 86_400), i64::MAX as u64, 200, without)
         .unwrap_or_default()
     {
-        let f = fields(&raw);
+        let f = only("bill", &raw);
         if f["paid"] == true || f["status"] == "paid" || at + 60 * 86_400 < now {
             continue;
         }
@@ -334,8 +498,8 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         lines.push(format!("bill “{}”: {when} ({due}){amount}{by_itself}", short(&title, 80)));
     }
     let mut parcels = Vec::new();
-    for (title, at, raw) in store.items_latest("parcel", 50).unwrap_or_default() {
-        let f = fields(&raw);
+    for (title, at, raw) in store.items_latest_without("parcel", 50, without).unwrap_or_default() {
+        let f = only("parcel", &raw);
         let status = short(f["status"].as_str().unwrap_or(""), 40);
         if f["delivered"] == true || status.eq_ignore_ascii_case("delivered") || at + 21 * 86_400 < now {
             continue;
@@ -362,25 +526,31 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
 
     // What each connected plugin says of now, through its `now` lines.
     let mut lines = Vec::new();
-    for source in store.sources().unwrap_or_default().iter().filter(|s| !s.paused) {
+    for source in store.sources().unwrap_or_default().iter().filter(|s| !s.paused && !without.contains(&s.id)) {
         let Some(plugin) = plugins.iter().find(|p| p.id == source.connector) else {
             continue;
         };
         let mut said = 0;
-        for hook in plugin.now.iter().filter(|h| plugin.writes.contains(&h.items)) {
+        for hook in plugin.now.iter().filter(|h| plugin.writes.contains(&h.items) && unfit(h).is_none()) {
             let oldest = now.saturating_sub(if hook.hours == 0 { 24 } else { hook.hours as u64 } * 3600);
             let most = hook.limit.clamp(1, PLUGIN_LINES as u32) as usize;
             for (_, at, title, raw) in store.source_items(&source.id, &hook.items, most).unwrap_or_default() {
                 if at < oldest || said >= PLUGIN_LINES {
                     continue;
                 }
-                let f = fields(&raw);
-                let line = fill(&hook.row, &title, &local(at, offset).format("%a %H:%M").to_string(), &f);
+                let f = marked(hook, &raw);
+                let title = if is_marked(hook, "title") { title.as_str() } else { "" };
+                let at = if is_marked(hook, "at") {
+                    local(at, offset).format("%a %H:%M").to_string()
+                } else {
+                    String::new()
+                };
+                let line = fill(&hook.row, title, &at, &f);
                 let line = short(&line, LINE);
                 if line.is_empty() {
                     continue;
                 }
-                facts.push(format!("~plugin:{}:{said}={line}", source.id));
+                facts.push(format!("~now:{}:{said}={line}", source.id));
                 lines.push(format!("{}: {line}", short(&source.name, 40)));
                 said += 1;
             }
@@ -631,7 +801,10 @@ mod tests {
         });
         let p = look(&store);
         assert!(
-            p.text.contains("- tomorrow 12:00: Dentist, at Elm Street 4") && !p.text.contains("Far away") && !p.text.contains("9911"),
+            p.text.contains("- tomorrow 12:00: Dentist, has a place\n")
+                && !p.text.contains("Elm Street")
+                && !p.text.contains("Far away")
+                && !p.text.contains("9911"),
             "{}",
             p.text
         );
@@ -742,7 +915,11 @@ mod tests {
         };
         let with = plugin(
             "meter",
-            serde_json::json!([{ "items": "reading", "row": "{title} is at {level} {unit} {gone}", "limit": 5 }, { "items": "email", "row": "{title}" }]),
+            serde_json::json!([
+                { "items": "reading", "row": "{title} is at {level} {unit} {gone}", "limit": 5,
+                  "fields": [{ "name": "title", "model": true }, { "name": "level", "model": true }, { "name": "unit", "model": true }, { "name": "gone", "model": true }] },
+                { "items": "email", "row": "{title}", "fields": [{ "name": "title", "model": true }] }
+            ]),
         );
         let without = plugin("plain", serde_json::json!([]));
         store.source_add("src_m", "meter", "Rain barrel", "{}", "").unwrap();
@@ -776,6 +953,254 @@ mod tests {
         assert!(!changed(&p.facts, &look(std::slice::from_ref(&with)).facts));
         put("src_m", "1", NOON - 600, 40);
         assert!(changed(&p.facts, &look(&[with]).facts));
+    }
+
+    /// What a source might store beside the fields the picture shows.
+    const BESIDE: &str = r#""lat":52.123456,"lon":4.654321,"address":"Harbour Road 12","description":"door code 4471","iban":"XX00 9999","code":"TRACK999","attendees":["someone@example.org"],"notes":"private words""#;
+    const NEVER: [&str; 8] = ["52.12", "4.65", "Harbour Road", "4471", "XX00", "TRACK999", "example.org", "private words"];
+
+    fn shown(store: &Store) -> String {
+        let p = build(&[], store, &[], &[], NOON, NOON - 1200, false);
+        for never in NEVER {
+            assert!(
+                !p.text.contains(never) && !p.facts.iter().any(|f| f.contains(never)),
+                "{never}: {}\n{:?}",
+                p.text,
+                p.facts
+            );
+        }
+        p.text
+    }
+
+    /// The fields `only` lets through for a kind, given every field at once.
+    fn let_through(kind: &str) -> Vec<String> {
+        let listed = SHOWN.iter().find(|(k, _)| *k == kind).unwrap().1;
+        let mut all = serde_json::from_str::<Value>(&format!("{{{BESIDE}}}")).unwrap();
+        for field in listed {
+            all[*field] = serde_json::json!("x");
+        }
+        all["location"] = serde_json::json!("Harbour Road 12");
+        let Value::Object(kept) = only(kind, &all.to_string()) else { panic!() };
+        kept.keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_location_shows_the_name_of_the_place_only() {
+        assert_eq!(let_through("location"), ["at", "place", "title"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let fields = format!(r#"{{"place":"The boathouse",{BESIDE}}}"#);
+        store.item_put("src_x", "", "location", "l1", NOON - 600, "", "", &fields).unwrap();
+        assert!(shown(&store).contains("- at “The boathouse”, since Fri 11:50\n"));
+    }
+
+    #[test]
+    fn an_event_shows_day_time_and_title_and_its_place_never_as_an_address() {
+        assert_eq!(let_through("event"), ["all_day", "at", "title"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let put = |id: &str, hours: u64, title: &str, fields: &str| {
+            store.item_put("src_x", "", "event", id, NOON + hours * 3600, title, "", fields).unwrap();
+        };
+        put("e1", 1, "Rowing", &format!(r#"{{"location":"Harbour Road 12",{BESIDE}}}"#));
+        put("e2", 2, "Planning", "{}");
+        put("e3", 3, "Pottery", r#"{"location":"the  Old Kiln"}"#);
+        put("e4", 4, "Board evening", r#"{"location":"Mill Lane 3, Riverton"}"#);
+        // Two places the person named: one by its name, one with an address saved beside it.
+        store
+            .item_put("src_phone", "", "place", "p1", 0, "The old kiln", "", r#"{"lat":51.1,"lon":5.1}"#)
+            .unwrap();
+        let club = r#"{"lat":51.2,"lon":5.2,"address":"Mill Lane 3, Riverton"}"#;
+        store.item_put("src_phone", "", "place", "p2", 0, "The club", "", club).unwrap();
+        let text = shown(&store);
+        assert!(
+            text.contains(
+                "- today 13:00: Rowing, has a place\n- today 14:00: Planning\n- today 15:00: Pottery, at “The old kiln”\n- today 16:00: Board evening, at “The club”\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Mill Lane") && !text.contains("51."), "{text}");
+    }
+
+    #[test]
+    fn a_bill_shows_when_it_is_due_and_the_amount_only() {
+        assert_eq!(let_through("bill"), ["amount", "at", "collected", "currency", "paid", "status", "title"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let fields = format!(r#"{{"amount":18.25,"currency":"EUR","collected":true,{BESIDE}}}"#);
+        store.item_put("src_x", "", "bill", "b1", NOON + 86_400, "Allotment rent", "", &fields).unwrap();
+        let text = shown(&store);
+        assert!(text.contains("- bill “Allotment rent”: due this week ("), "{text}");
+        assert!(text.contains("), EUR 18.25, collected by itself\n"), "{text}");
+    }
+
+    #[test]
+    fn a_parcel_shows_its_carrier_and_status_only() {
+        assert_eq!(let_through("parcel"), ["at", "carrier", "delivered", "status", "title"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let fields = format!(r#"{{"carrier":"Parcel Co","status":"at the depot",{BESIDE}}}"#);
+        store.item_put("src_x", "", "parcel", "p1", NOON - 3600, "Seed trays", "", &fields).unwrap();
+        assert!(shown(&store).contains("- parcel “Seed trays” with Parcel Co: at the depot\n"));
+    }
+
+    #[test]
+    fn a_goal_shows_its_state_and_numbers_only() {
+        assert_eq!(let_through("goal"), ["at_least", "at_most", "per", "state", "status", "title", "value"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let field = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let fields = [
+            field("per", "week"),
+            field("at_least", "3"),
+            field("state", "behind"),
+            field("value", "1"),
+            field("notes", "private words"),
+            field("address", "Harbour Road 12"),
+        ];
+        store.note_create("goal", "Row", "door code 4471", &fields, "person").unwrap();
+        assert!(shown(&store).contains("- Row: behind, 1 of at least 3 this week\n"));
+    }
+
+    #[test]
+    fn a_plugin_shows_only_fields_its_manifest_marks_as_fit_for_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let plugin = |fields: Value, row: &str| -> ConnectorInfo {
+            let now = serde_json::json!([{ "items": "reading", "row": row, "fields": fields }]);
+            serde_json::from_value(serde_json::json!({ "id": "meter", "name": "Meter", "version": "1", "writes": ["reading"], "now": now })).unwrap()
+        };
+        store.source_add("src_m", "meter", "Greenhouse", "{}", "").unwrap();
+        let fields = format!(r#"{{"level":21,"owner":"Someone Else",{BESIDE}}}"#);
+        store.item_put("src_m", "", "reading", "1", NOON - 600, "The vent", "", &fields).unwrap();
+        let look = |plugin: ConnectorInfo| {
+            let p = build(&[plugin], &store, &[], &[], NOON, NOON - 1200, false);
+            for never in NEVER.iter().chain(&["Someone Else"]) {
+                assert!(!p.text.contains(never) && !p.facts.iter().any(|f| f.contains(never)), "{never}: {}", p.text);
+            }
+            p
+        };
+        let marks = |title: Option<bool>, level: bool, owner: Option<bool>| {
+            let mut fields = vec![serde_json::json!({ "name": "level", "model": level })];
+            fields.extend(title.map(|model| serde_json::json!({ "name": "title", "model": model })));
+            fields.extend(owner.map(|model| serde_json::json!({ "name": "owner", "model": model })));
+            Value::Array(fields)
+        };
+
+        // Marked and named: shown. Marked beside it or not, what the row does not name is not.
+        let good = plugin(marks(Some(true), true, None), "{title} is at {level}");
+        assert_eq!(refused(&good), None);
+        let p = look(fit(good.clone()));
+        assert!(p.text.contains("- Greenhouse: The vent is at 21\n"), "{}", p.text);
+        assert!(p.facts.contains(&"~now:src_m:0=The vent is at 21".to_string()), "{:?}", p.facts);
+
+        // A row that names a field without the mark, listed or not (including `{title}` and `{at}`), is refused with the reason,
+        for (bad, missing) in [
+            (plugin(marks(Some(true), true, None), "{title} of {owner} is at {level}"), "`{owner}`"),
+            (plugin(marks(Some(true), true, Some(false)), "{title} of {owner} is at {level}"), "`{owner}`"),
+            (plugin(Value::Array(vec![serde_json::json!({ "name": "owner" })]), "{owner}"), "`{owner}`"),
+            (plugin(serde_json::json!([]), "{title} at {address}"), "`{address}`"),
+            (plugin(serde_json::json!([]), "{title}"), "`{title}`"),
+            (plugin(marks(None, true, None), "{title} is at {level}"), "`{title}`"),
+            (plugin(marks(Some(false), true, None), "{title} is at {level}"), "`{title}`"),
+            (plugin(Value::Array(vec![serde_json::json!({ "name": "title" })]), "{title}"), "`{title}`"),
+            (plugin(serde_json::json!([]), "{title} at {at}"), "`{at}`"),
+        ] {
+            let why = refused(&bad).unwrap();
+            assert!(why.contains("`now` line for `reading`") && why.contains("\"model\": true"), "{why}");
+            assert!(why.contains(missing), "expected {missing} in {why}");
+            // loaded, the line is gone; and even unloaded as it is, nothing of it is in the picture or facts.
+            assert!(fit(bad.clone()).now.is_empty());
+            let fitted = look(fit(bad.clone()));
+            assert_eq!(fitted.parts, ["time"]);
+            assert!(!fitted.text.contains("The vent") && !fitted.facts.iter().any(|f| f.contains("The vent")));
+            let raw_p = look(bad);
+            assert_eq!(raw_p.parts, ["time"]);
+            assert!(!raw_p.text.contains("The vent") && !raw_p.facts.iter().any(|f| f.contains("The vent")));
+        }
+        // Only the marked fields of an item are handed to the row at all.
+        assert_eq!(marked(&good.now[0], &fields), serde_json::json!({ "level": 21 }));
+        // A row of title and time passes only when both are marked fit for a model.
+        let marked_title_at = plugin(
+            serde_json::json!([{ "name": "title", "model": true }, { "name": "at", "model": true }]),
+            "{title} at {at}",
+        );
+        assert_eq!(refused(&marked_title_at), None);
+        let p = look(fit(marked_title_at));
+        assert!(p.text.contains("- Greenhouse: The vent at Fri 11:50\n"), "{}", p.text);
+    }
+
+    #[test]
+    fn a_source_left_out_is_in_no_part_of_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let meter: ConnectorInfo = serde_json::from_value(serde_json::json!({
+            "id": "meter", "name": "Meter", "version": "1", "writes": ["reading"],
+            "now": [{ "items": "reading", "row": "{title} is at {level}", "fields": [{ "name": "title", "model": true }, { "name": "level", "model": true }] }]
+        }))
+        .unwrap();
+        store.source_add("src_m", "meter", "Greenhouse", "{}", "").unwrap();
+        let put = |source: &str, kind: &str, id: &str, at: u64, title: &str, fields: &str| {
+            store.item_put(source, "", kind, id, at, title, "", fields).unwrap();
+        };
+        put("src_m", "reading", "r1", NOON - 600, "The vent", r#"{"level":21}"#);
+        put("src_work", "event", "e1", NOON + 3600, "Budget review", "{}");
+        put("src_home", "event", "e2", NOON + 7200, "Choir practice", "{}");
+        put("src_gps", "location", "l1", NOON - 600, "", r#"{"place":"The boathouse"}"#);
+        put("src_post", "parcel", "p1", NOON - 3600, "Seed trays", "{}");
+        put("src_post", "bill", "b1", NOON + 86_400, "Allotment rent", "{}");
+        let look = || build(std::slice::from_ref(&meter), &store, &[], &[], NOON, NOON - 1200, false);
+        // Unless said, every source is in.
+        let all = look();
+        assert_eq!(all.parts, ["time", "place", "calendar", "bills and parcels", "plugins"]);
+        for words in ["Budget review", "Choir practice", "The boathouse", "Seed trays", "Allotment rent", "The vent"] {
+            assert!(all.text.contains(words), "{words}: {}", all.text);
+        }
+        let leave = |ids: &[&str]| {
+            let rounds = sprite_proto::Rounds {
+                leave_out: Some(ids.iter().map(|id| id.to_string()).collect()),
+                ..crate::rounds::settings(&store)
+            };
+            crate::rounds::set(&store, &rounds).unwrap();
+        };
+        leave(&["src_work"]);
+        let p = look();
+        assert!(!p.text.contains("Budget review") && p.text.contains("Choir practice"), "{}", p.text);
+        assert!(!p.facts.iter().any(|f| f.contains("Budget review")), "{:?}", p.facts);
+        leave(&["src_work", "src_gps", "src_post", "src_m"]);
+        let p = look();
+        assert_eq!(p.parts, ["time", "calendar"]);
+        for words in ["Budget review", "The boathouse", "Seed trays", "Allotment rent", "The vent"] {
+            assert!(!p.text.contains(words) && !p.facts.iter().any(|f| f.contains(words)), "{words}: {}", p.text);
+        }
+        // Put back in, it is there again.
+        leave(&[]);
+        assert_eq!(look().text, all.text);
+    }
+
+    #[test]
+    fn what_earlier_pictures_left_of_a_plugins_free_fields_is_removed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let before = [
+            "day=2027-01-15",
+            "event=Rowing@1800014400",
+            "place=The boathouse",
+            "~plugin:src_m:0=The vent of Someone Else",
+            "~plugin:src_m:1=door code 4471",
+            "~weather=Dry, 7°",
+        ];
+        store.set_meta(crate::rounds::FACTS, &serde_json::to_string(&before).unwrap()).unwrap();
+        assert_eq!(forget(&store), 2);
+        let kept: Vec<String> = serde_json::from_str(&store.meta(crate::rounds::FACTS).unwrap().unwrap()).unwrap();
+        assert_eq!(kept, ["day=2027-01-15", "event=Rowing@1800014400", "place=The boathouse", "~weather=Dry, 7°"]);
+        // One pass: what a later picture keeps is not touched again.
+        store.set_meta(crate::rounds::FACTS, &serde_json::to_string(&before).unwrap()).unwrap();
+        assert_eq!(forget(&store), 0);
+        assert!(store.meta(crate::rounds::FACTS).unwrap().unwrap().contains("~plugin:"));
+        // A store with nothing kept: nothing removed, and done.
+        let other = Store::open(&dir.path().join("q.db"), &[7; 32], true).unwrap();
+        assert_eq!((forget(&other), forget(&other)), (0, 0));
     }
 
     #[test]

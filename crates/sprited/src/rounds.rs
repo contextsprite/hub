@@ -40,7 +40,7 @@ const FAILS: &str = "rounds_fails";
 /// After a failed round, none before this moment.
 const RETRY: &str = "rounds_retry_at";
 /// The facts of the picture the model was last asked over.
-const FACTS: &str = "rounds_facts";
+pub(crate) const FACTS: &str = "rounds_facts";
 /// After a round, news waits this long before it starts another: half
 /// an hour, so the mail of a morning is looked at together and the
 /// day's count lasts some hours and is not gone by breakfast.
@@ -94,6 +94,19 @@ pub fn set(store: &Store, rounds: &Rounds) -> Result<Rounds, String> {
     kept.wake.truncate(20);
     // Not said: suggestions stay as they were.
     kept.suggest = Some(rounds.suggest.unwrap_or_else(|| settings(store).suggests()));
+    // Not said: the sources left out stay as they were. Said: those, each once.
+    kept.leave_out = match &rounds.leave_out {
+        None => was.leave_out.clone(),
+        Some(ids) => {
+            if ids.len() > 200 || ids.iter().any(|id| id.is_empty() || id.len() > 80) {
+                return Err("those are not sources that can be left out".into());
+            }
+            let mut ids = ids.clone();
+            ids.sort();
+            ids.dedup();
+            Some(ids)
+        }
+    };
     store
         .set_meta(SETTINGS, &serde_json::to_string(&kept).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -285,7 +298,7 @@ fn stand(store: &Store, now: u64) -> Stand {
         return not("resting", text, rested, next_at);
     }
     let woken = number(store, LOOKED)
-        .and_then(|looked| store.news_since(looked, 0).ok())
+        .and_then(|looked| store.news_since(looked, 0, rounds.left_out()).ok())
         .is_some_and(|(news, _)| news.iter().any(|(kind, ..)| rounds.wake.contains(kind)));
     if woken {
         return Stand {
@@ -336,14 +349,16 @@ pub async fn run(hub: Arc<Hub>, person_id: String, store: Arc<Store>, why: &str)
 
 async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> Result<Option<Decision>, String> {
     let looked = number(&store, LOOKED).unwrap_or(0);
-    let (news, upto) = store.news_since(looked, TITLES).map_err(|e| e.to_string())?;
+    // What a source left out brought in is not looked at: not its titles, not by the money rules.
+    let left_out = settings(&store).left_out().to_vec();
+    let (news, upto) = store.news_since(looked, TITLES, &left_out).map_err(|e| e.to_string())?;
     let news: Vec<_> = news.into_iter().filter(|(kind, ..)| !QUIET.contains(&kind.as_str())).collect();
     // Looked at from here on, but only once the look has ended: the
     // model answered, or there was nothing to show it.
     // New transactions are first put to the fixed money rules; what they
     // find is shown beside the titles.
     let warnings = if news.iter().any(|(kind, ..)| kind == "transaction") {
-        let ids = store.news_ids("transaction", looked, upto).unwrap_or_default();
+        let ids = store.news_ids("transaction", looked, upto, &left_out).unwrap_or_default();
         let today = chrono::DateTime::from_timestamp(crate::now() as i64 + offset_min(&store) * 60, 0)
             .map(|t| t.date_naive())
             .unwrap_or_default();
@@ -743,6 +758,8 @@ mod tests {
                 wake: vec!["email".into(), "message".into()],
                 // Not kept then: read as on.
                 suggest: None,
+                // Not kept then: every source is in.
+                leave_out: None,
             }
         );
         assert!(rounds.suggests());
@@ -1304,6 +1321,189 @@ mod tests {
         assert!(!first["messages"][0]["content"].as_str().unwrap().contains("suggested to them before"));
         assert!(after.to_string().contains("\"is_error\":true"), "{after}");
         assert!(!made.said.contains("Suggested") && store.suggestions(u64::MAX).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_left_out_is_not_read_in_a_look_and_the_log_has_what_was_sent() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _one = ONE_MODEL.lock().await;
+        let (asked, script): (Asked, Script) = Default::default();
+        let addr = scripted(asked.clone(), script.clone()).await;
+        unsafe { std::env::set_var("SPRITE_MODEL_URL", format!("http://{addr}")) };
+        let dir = tempfile::tempdir().unwrap();
+        // A plugin that brings in a calendar, with two calendars connected.
+        let mut config = crate::Config::new(dir.path().join("box"), "127.0.0.1:0".parse().unwrap());
+        config.plugins = dir.path().join("plugins");
+        std::fs::create_dir_all(&config.plugins).unwrap();
+        std::fs::write(
+            config.plugins.join("diary.json"),
+            r#"{"id":"diary","name":"Diary","version":"1","about":"","writes":["event"]}"#,
+        )
+        .unwrap();
+        let hub = Hub::open(&config, None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("box").join("claim.txt")).unwrap();
+        let claim = hub
+            .claim(&ClaimRequest {
+                code: text.lines().next().unwrap().into(),
+                person_name: "Person".into(),
+                device_name: "Phone".into(),
+                device_key: DeviceKey::generate().public_b64(),
+                person_key: String::new(),
+            })
+            .unwrap();
+        let (person, store) = (claim.person_id.clone(), hub.store(&claim.person_id).unwrap());
+        store.set_meta("model_key", "a-key").unwrap();
+        store.set_meta(LOOKED, "0").unwrap();
+        let all_day = Rounds {
+            from_hour: 0,
+            to_hour: 24,
+            every_minutes: 60,
+            ..Rounds::default()
+        };
+        set(&store, &all_day).unwrap();
+        store.source_add("src_work", "diary", "Work calendar", "{}", "").unwrap();
+        store.source_add("src_home", "diary", "Home calendar", "{}", "").unwrap();
+        let soon = crate::now() + 600;
+        let event = |source: &str, id: &str, title: &str, at: u64, extra: &str| {
+            let fields = if extra.is_empty() {
+                r#"{"location":"Harbour Road 12"}"#.to_string()
+            } else {
+                format!(r#"{{"location":"Harbour Road 12",{extra}}}"#)
+            };
+            store.item_put(source, "", "event", id, at, title, "meeting", &fields).unwrap().unwrap()
+        };
+        let work = event("src_work", "w1", "Budget review", soon + 120, r#""budget_code":"B1""#);
+        event("src_home", "h1", "Choir practice", soon, "");
+
+        // What the model does in each look: it reads closer with every reading tool.
+        let reads = || {
+            let call = |id: &str, name: &str, input: Value| json!({ "type": "tool_use", "id": id, "name": name, "input": input });
+            json!([
+                call("t1", "search", json!({ "query": "review" })),
+                call("t2", "search", json!({ "types": ["event"], "limit": 1 })),
+                call("t3", "query", json!({ "sql": "SELECT * FROM event" })),
+                call("t4", "sources", json!({})),
+                call("t5", "get", json!({ "id": work })),
+                call("t6", "schema", json!({})),
+                call("t7", "search", json!({ "query": "meeting", "types": ["event"], "limit": 1 })),
+            ])
+        };
+        let look = || async {
+            script.lock().unwrap().push(reads());
+            let made = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+            let all = asked.lock().unwrap();
+            let first = all.iter().rev().find(|b| b["messages"].as_array().unwrap().len() == 1).cloned().unwrap();
+            let read: Vec<String> = all.last().unwrap()["messages"][2]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|result| result.to_string())
+                .collect();
+            (made, first, read)
+        };
+
+        // Unless said, a source is in: the picture has it and the tools read it.
+        assert_eq!(info(&store).rounds.left_out(), [] as [String; 0]);
+        let (made, first, read) = look().await;
+        assert_eq!(made.steps, ["search", "search", "query", "sources", "get", "schema", "search"]);
+        let shown = first["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(
+            shown.contains(": Budget review, has a place\n") && shown.contains(": Choir practice, has a place\n"),
+            "{shown}"
+        );
+        assert!(read[0].contains("Budget review") && read[1].contains("Budget review"), "{read:?}");
+        assert!(
+            read[2].contains("Budget review") && read[2].contains("Choir practice") && read[2].contains("budget_code"),
+            "{read:?}"
+        );
+        assert!(read[3].contains("Work calendar") && read[3].contains("Home calendar"), "{read:?}");
+        assert!(read[4].contains("Budget review") && !read[4].contains("is_error\":true"), "{read:?}");
+        assert!(read[5].contains("budget_code") && read[5].contains(r#"\"count\": 2"#), "{read:?}");
+        assert!(read[6].contains("Budget review"), "{read:?}");
+        assert!(first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "about"));
+
+        // The log of the look holds exactly what was sent: the system text
+        // with its closing sentence, then the picture, to the byte.
+        let entry = store.access_log(20).unwrap().into_iter().find(|e| e.tool == "round").unwrap();
+        let logged = store.access_sent(entry.id).unwrap().unwrap().sent;
+        let system = first["system"].as_str().unwrap();
+        assert_eq!(logged, format!("{system}\n\n{shown}"));
+        assert!(system.ends_with(crate::IN_ENGLISH) && !shown.contains("Harbour Road"), "{system}");
+        assert_eq!(entry.bytes as usize, system.len() + 2 + shown.len());
+
+        // Left out, on the settings the apps read and write; an app that
+        // does not know the setting leaves it as it is.
+        let left = set(
+            &store,
+            &Rounds {
+                leave_out: Some(vec!["src_work".into(), "src_work".into()]),
+                ..all_day.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(left.leave_out, Some(vec!["src_work".to_string()]));
+        assert_eq!(set(&store, &all_day).unwrap().leave_out, Some(vec!["src_work".to_string()]));
+        assert_eq!(serde_json::to_value(info(&store)).unwrap()["rounds"]["leave_out"], json!(["src_work"]));
+        assert!(
+            set(
+                &store,
+                &Rounds {
+                    leave_out: Some(vec![String::new()]),
+                    ..all_day.clone()
+                }
+            )
+            .is_err()
+        );
+
+        // What it brings in now starts no look and is in none.
+        event("src_work", "w2", "Salary talk", soon + 180, r#""budget_code":"B2""#);
+        store.set_meta(LAST, &(crate::now() - NEWS_REST_SECS - 1).to_string()).unwrap();
+        set(
+            &store,
+            &Rounds {
+                wake: vec!["event".into()],
+                ..all_day.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(due(&store), None);
+        event("src_home", "h2", "Dentist", soon + 60, "");
+        assert_eq!(due(&store), Some("news"));
+        let (made, first, read) = look().await;
+        assert_eq!(made.found, "1 event; saw: time, calendar, new");
+        let sent = first.to_string();
+        assert!(sent.contains("Dentist") && sent.contains("Choir practice"), "{sent}");
+        let all = format!("{sent}{}", read.join(""));
+        for gone in ["Budget review", "Salary talk", "Work calendar", "src_work", "budget_code"] {
+            assert!(!all.contains(gone), "{gone}: {all}");
+        }
+        assert!(read[0].contains("results") && !read[0].contains("title"), "{read:?}");
+        // Left-out sources have newer events, yet limit=1 still finds the included one.
+        assert!(read[1].contains("Dentist"), "{read:?}");
+        assert!(
+            read[2].contains("Choir practice") && read[2].contains("Dentist") && read[3].contains("Home calendar"),
+            "{read:?}"
+        );
+        // By its id it is as if it were not there.
+        assert!(read[4].contains("no item with id") && read[4].contains("\"is_error\":true"), "{read:?}");
+        // Schema counts only the included source's events (2, not 4) and omits the left-out source's columns.
+        assert!(read[5].contains(r#"\"count\": 2"#) && !read[5].contains(r#"\"count\": 4"#), "{read:?}");
+        // Same for full-text search with limit=1 when left-out sources match ahead of included ones.
+        assert!(read[6].contains("Dentist"), "{read:?}");
+        // What the box knows about someone is drawn from every source at once: not offered meanwhile.
+        assert!(!first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "about"));
+
+        // Put back in, it is read again.
+        set(
+            &store,
+            &Rounds {
+                leave_out: Some(vec![]),
+                ..all_day.clone()
+            },
+        )
+        .unwrap();
+        let (_, first, read) = look().await;
+        assert!(first.to_string().contains("Salary talk") && read[4].contains("Budget review"), "{read:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

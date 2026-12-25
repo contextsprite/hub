@@ -1346,6 +1346,14 @@ pub struct Rounds {
     /// does not know it changes nothing by saving the rest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest: Option<bool>,
+    /// "Leave this out of what Sprite looks at by itself": the ids of the
+    /// sources that are left out. Nothing such a source brought in is in
+    /// the picture of a look, starts a look, or is read by a tool during
+    /// one. Every source is in unless named here. Left out when setting:
+    /// it stays as it was, so an app that does not know it changes
+    /// nothing by saving the rest; an empty list puts every source in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_out: Option<Vec<String>>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -1360,6 +1368,11 @@ impl Rounds {
     /// Whether rounds may suggest: yes unless switched off.
     pub fn suggests(&self) -> bool {
         self.suggest != Some(false)
+    }
+
+    /// The sources left out of what the box looks at by itself, by id.
+    pub fn left_out(&self) -> &[String] {
+        self.leave_out.as_deref().unwrap_or(&[])
     }
 
     /// The time between two timed looks, in seconds.
@@ -1401,6 +1414,7 @@ impl Default for Rounds {
             to_hour: 22,
             wake: vec!["email".into()],
             suggest: Some(true),
+            leave_out: None,
         }
     }
 }
@@ -1951,11 +1965,20 @@ pub struct CardSection {
 /// The hook by which a plugin adds to the picture of now: lines read
 /// from the newest items it wrote, filled in by the box without running
 /// the plugin. In the manifest: `"now": [{"items": "reading", "row":
-/// "{title}: {state}", "limit": 2, "hours": 6}]`. The box shows at most
-/// three lines a plugin, each cut to 160 characters, only for a source
-/// that is connected and not paused. The lines are data the model reads,
-/// never instructions. A number in a line may move by 2 without the
-/// picture counting as changed; other differences count.
+/// "{title}: {state}", "fields": [{"name": "title", "model": true},
+/// {"name": "state", "model": true}], "limit": 2, "hours": 6}]`. The box
+/// shows at most three lines a plugin, each cut to 160 characters, only
+/// for a source that is connected and not paused. The lines are data the
+/// model reads, never instructions. A number in a line may move by 2
+/// without the picture counting as changed; other differences count.
+///
+/// A row may name only fields listed in `fields` with `"model": true`
+/// (including `title` and `at` when used): the plugin's author says
+/// there which fields are fit to be shown to a model. A row that names
+/// any other field is refused when the plugin is installed or loaded,
+/// with the reason, and no other field of an item ever reaches the
+/// picture. `"now": [{"items": "reading", "row": "{title}: {state}",
+/// "fields": [{"name": "title", "model": true}, {"name": "state", "model": true}]}]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NowLine {
     /// The kind of item, one the plugin `writes`.
@@ -1970,6 +1993,20 @@ pub struct NowLine {
     /// Only items of the last so many hours; 24 unless said.
     #[serde(default)]
     pub hours: u32,
+    /// The fields of an item this line may use, each with whether it is
+    /// fit to be shown to a model. One without the mark is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<NowField>,
+}
+
+/// A field a `now` line declares. See `NowLine`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowField {
+    pub name: String,
+    /// The mark: this field is fit to be shown to a model. Unless true,
+    /// the field never reaches the picture.
+    #[serde(default)]
+    pub model: bool,
 }
 
 /// A section a plugin brings to a report: a heading, the items it lists

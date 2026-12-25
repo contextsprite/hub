@@ -143,7 +143,7 @@ impl Connectors {
                 .filter_map(|e| serde_json::from_slice::<ConnectorInfo>(&std::fs::read(e.path()).ok()?).ok())
                 .filter(|info| !info.id.starts_with(OWN))
             {
-                found.insert(info.id.clone(), ConnectorInfo { private: false, ..info });
+                found.insert(info.id.clone(), crate::picture::fit(ConnectorInfo { private: false, ..info }));
             }
         }
         // Theirs is told by where the box keeps it and what it is called
@@ -157,7 +157,7 @@ impl Connectors {
                     }
                     let read = std::fs::read(self.own().join(&name).join(OWN_MANIFEST));
                     if let Some(info) = read.ok().and_then(|b| serde_json::from_slice::<ConnectorInfo>(&b).ok()).filter(|i| i.id == id) {
-                        found.insert(id, ConnectorInfo { private: true, ..info });
+                        found.insert(id, crate::picture::fit(ConnectorInfo { private: true, ..info }));
                     }
                 }
             }
@@ -505,7 +505,7 @@ impl Connectors {
                 bail!("{id}'s manifest is of the plugin {}", info.id);
             }
             let wasm = std::fs::read(component).with_context(|| format!("{id}'s component could not be read"))?;
-            Ok((ConnectorInfo { private, ..info }, wasm))
+            Ok((crate::picture::fit(ConnectorInfo { private, ..info }), wasm))
         };
         if id.starts_with(OWN) {
             let folder = self.own().join(own_name(id).ok_or_else(|| anyhow!("no connector called {id}"))?);
