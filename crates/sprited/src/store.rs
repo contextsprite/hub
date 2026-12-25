@@ -819,6 +819,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The items of a kind whose own time lies in a window, the earliest
+    /// first: title, time, fields.
+    pub fn items_between(&self, kind: &str, from: u64, to: u64, limit: usize) -> Result<Vec<(String, u64, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at < ?3
+             ORDER BY occurred_at, ingested_at LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![kind, from.min(i64::MAX as u64) as i64, to.min(i64::MAX as u64) as i64, limit as i64],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The kinds of record kept, with how many of each.
     pub fn record_counts(&self) -> Result<Vec<(String, u64)>> {
         let db = self.db();

@@ -355,6 +355,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         &warnings,
         crate::now(),
         number(&store, LAST).unwrap_or(0),
+        settings(&store).suggests(),
     );
     let facts = serde_json::to_string(&picture.facts).unwrap_or_default();
     let before: Vec<String> = store
@@ -405,29 +406,8 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         if arrived.is_empty() { "nothing new" } else { &arrived },
         picture.parts.join(", ")
     );
-    let mut shown = picture.text;
-    // The titles of what it suggested before, with the answers: so it
-    // does not repeat what was refused and can build on what was accepted.
+    let shown = picture.text;
     let suggests = settings(&store).suggests();
-    let mut found = found;
-    if suggests {
-        // Within the picture's limit: when they do not all fit, the newest are kept.
-        let remembered = crate::suggestions::remembered(&store);
-        let (heading, titles): (Vec<&str>, Vec<&str>) = remembered.lines().partition(|l| !l.starts_with("- "));
-        let mut room = crate::picture::LIMIT.saturating_sub(shown.len() + remembered.len() - titles.iter().map(|l| l.len() + 1).sum::<usize>());
-        let mut kept: Vec<&str> = Vec::new();
-        for line in titles.iter().rev() {
-            if line.len() + 1 > room {
-                break;
-            }
-            room -= line.len() + 1;
-            kept.insert(0, line);
-        }
-        if !kept.is_empty() {
-            shown.push_str(&format!("{}\n{}\n", heading.join("\n"), kept.join("\n")));
-            found.push_str(", suggestions");
-        }
-    }
     let before = store.model_call_latest();
     let suggested: Mutex<String> = Mutex::new(String::new());
     let suggest = {

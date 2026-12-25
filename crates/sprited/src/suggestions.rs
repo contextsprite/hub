@@ -90,24 +90,26 @@ pub fn cards(store: &Store) -> Vec<Card> {
         .collect()
 }
 
-/// What a round is shown of earlier suggestions: the titles of those
-/// that wait and of those answered in the last 14 days, each with the
-/// answer. Empty when there are none.
-pub fn remembered(store: &Store) -> String {
-    let all = store.suggestions(crate::now().saturating_sub(REMEMBERED_SECS)).unwrap_or_default();
-    if all.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\nWhat you suggested to them before, and what they answered (titles only):\n");
-    for s in &all {
-        let answer = match s.answer.as_str() {
-            "yes" => "they said yes",
-            "no" => "they said no: do not suggest it again",
-            _ => "not answered yet: do not suggest it again",
-        };
-        out.push_str(&format!("- {}: {answer}\n", s.title));
-    }
-    out
+/// What a round is shown of earlier suggestions: a heading, and the
+/// titles of those that wait and of those answered in the last 14 days,
+/// each with the answer. Those that wait come first, then the newest;
+/// at most `most`. No lines when there are none.
+pub fn remembered(store: &Store, most: usize) -> (String, Vec<String>) {
+    let mut all = store.suggestions(crate::now().saturating_sub(REMEMBERED_SECS)).unwrap_or_default();
+    all.sort_by_key(|s| (!s.answer.is_empty(), std::cmp::Reverse(s.at)));
+    let lines = all
+        .iter()
+        .take(most)
+        .map(|s| {
+            let answer = match s.answer.as_str() {
+                "yes" => "they said yes",
+                "no" => "they said no: do not suggest it again",
+                _ => "not answered yet: do not suggest it again",
+            };
+            format!("{}: {answer}", s.title)
+        })
+        .collect();
+    ("What you suggested to them before, and what they answered (titles only)".into(), lines)
 }
 
 /// The person's yes or no to a suggestion. What comes back is shaped as

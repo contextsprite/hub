@@ -29,6 +29,9 @@ const DRIFT: f64 = 2.0;
 /// How old the weather a workflow showed may be and still be now's.
 /// The most lines one plugin adds.
 const PLUGIN_LINES: usize = 3;
+/// The most earlier suggestions shown. They are not cut for the limit:
+/// room is kept for them, those that wait first, then the newest.
+const SUGGESTIONS: usize = 12;
 const WEATHER_FRESH_SECS: u64 = 3 * 3600;
 
 pub struct Picture {
@@ -58,6 +61,34 @@ fn local(at: u64, offset: i64) -> chrono::NaiveDateTime {
         .unwrap_or_default()
 }
 
+/// A plugin's row with its `{title}`, `{at}` and `{field}` filled in, in
+/// one pass: what a value holds is never read again as a field, so a
+/// title that says `{iban}` stays words and brings no field with it.
+fn fill(row: &str, title: &str, at: &str, fields: &Value) -> String {
+    let (mut out, mut rest) = (String::new(), row);
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('}') else {
+            rest = &rest[start..];
+            break;
+        };
+        let value = match &rest[start + 1..start + end] {
+            "title" => title.to_string(),
+            "at" => at.to_string(),
+            key => match &fields[key] {
+                Value::String(text) => text.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            },
+        };
+        out.push_str(&value);
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A stretch of time in a few words.
 fn ago(secs: u64) -> String {
     match secs {
@@ -69,7 +100,8 @@ fn ago(secs: u64) -> String {
 
 /// The picture at `now`. `news` is what came in since the last look,
 /// `warnings` what the money rules found in it, `last` when it last looked.
-pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnings: &[String], now: u64, last: u64) -> Picture {
+/// With `suggests`, what it suggested before is part of the picture.
+pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnings: &[String], now: u64, last: u64, suggests: bool) -> Picture {
     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
     let here = local(now, offset);
     let today = here.date();
@@ -151,14 +183,18 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     }
 
     // Calendar: what is next today and tomorrow.
-    let until = now + 2 * 86_400 - (here.and_utc().timestamp().rem_euclid(86_400)) as u64;
+    // Asked of the store by its window, nearest first, so a full
+    // calendar further on cannot push today out. An all-day event sits at
+    // the start of its day and stays for the whole of it.
+    let midnight = now.saturating_sub(here.and_utc().timestamp().rem_euclid(86_400) as u64);
+    let until = midnight + 2 * 86_400;
     let mut events: Vec<(u64, String)> = store
-        .items_latest("event", 200)
+        .items_between("event", midnight, until, 200)
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, at, _)| *at + 3600 >= now && *at < until)
-        .map(|(title, at, raw)| {
-            let f = fields(&raw);
+        .map(|(title, at, raw)| (title, at, fields(&raw)))
+        .filter(|(_, at, f)| f["all_day"] == true || *at + 3600 >= now)
+        .map(|(title, at, f)| {
             let when = local(at, offset);
             let day = if when.date() == today { "today" } else { "tomorrow" };
             let time = if f["all_day"] == true {
@@ -270,8 +306,14 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     part("goals", "Goals not on track", lines);
 
     // Bills to pay and parcels on their way.
+    // Bills by when they are due, the overdue and the nearest first;
+    // parcels the newest first; the two take turns, so neither crowds
+    // the other out of the part.
     let mut lines = Vec::new();
-    for (title, at, raw) in store.items_latest("bill", 50).unwrap_or_default() {
+    for (title, at, raw) in store
+        .items_between("bill", now.saturating_sub(60 * 86_400), i64::MAX as u64, 200)
+        .unwrap_or_default()
+    {
         let f = fields(&raw);
         if f["paid"] == true || f["status"] == "paid" || at + 60 * 86_400 < now {
             continue;
@@ -291,6 +333,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         let by_itself = if f["collected"] == true { ", collected by itself" } else { "" };
         lines.push(format!("bill “{}”: {when} ({due}){amount}{by_itself}", short(&title, 80)));
     }
+    let mut parcels = Vec::new();
     for (title, at, raw) in store.items_latest("parcel", 50).unwrap_or_default() {
         let f = fields(&raw);
         let status = short(f["status"].as_str().unwrap_or(""), 40);
@@ -299,11 +342,21 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         }
         facts.push(format!("parcel={}:{status}", short(&title, 60)));
         let carrier = f["carrier"].as_str().map(|c| format!(" with {}", short(c, 30))).unwrap_or_default();
-        lines.push(format!(
+        parcels.push(format!(
             "parcel “{}”{carrier}: {}",
             short(&title, 80),
             if status.is_empty() { "on its way" } else { &status }
         ));
+    }
+    let (mut bills, mut parcels) = (lines.into_iter(), parcels.into_iter());
+    let mut lines = Vec::new();
+    loop {
+        let (bill, parcel) = (bills.next(), parcels.next());
+        if bill.is_none() && parcel.is_none() {
+            break;
+        }
+        lines.extend(bill);
+        lines.extend(parcel);
     }
     part("bills and parcels", "Bills to pay and parcels on their way", lines);
 
@@ -322,20 +375,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
                     continue;
                 }
                 let f = fields(&raw);
-                let mut line = hook
-                    .row
-                    .replace("{title}", &title)
-                    .replace("{at}", &local(at, offset).format("%a %H:%M").to_string());
-                while let Some((start, end)) = line.find('{').and_then(|a| line[a..].find('}').map(|b| (a, a + b))) {
-                    let value = match &f[&line[start + 1..end]] {
-                        Value::String(text) => text.clone(),
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        _ => String::new(),
-                    };
-                    // Braces in a value are not read again as a field.
-                    line.replace_range(start..=end, &value.replace(['{', '}'], ""));
-                }
+                let line = fill(&hook.row, &title, &local(at, offset).format("%a %H:%M").to_string(), &f);
                 let line = short(&line, LINE);
                 if line.is_empty() {
                     continue;
@@ -347,6 +387,13 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         }
     }
     part("plugins", "From their plugins", lines);
+
+    // What it suggested before, titles only, with the answers: so it does
+    // not repeat what was refused and can build on what was accepted.
+    if suggests {
+        let (heading, lines) = crate::suggestions::remembered(store, SUGGESTIONS);
+        part("suggestions", &heading, lines);
+    }
 
     // What came in since the last look: titles only.
     let mut lines = Vec::new();
@@ -367,7 +414,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
 
     // The limit: lines go from the end of the longest part. Arrivals may
     // be longer than the others, as they were before there was a picture.
-    for p in parts.iter_mut().filter(|p| p.name != "new") {
+    for p in parts.iter_mut().filter(|p| !["new", "suggestions"].contains(&p.name)) {
         if p.lines.len() > LINES {
             p.cut = p.lines.len() - LINES;
             p.lines.truncate(LINES);
@@ -382,7 +429,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     while size(&parts) > LIMIT {
         let Some(longest) = parts
             .iter_mut()
-            .filter(|p| p.lines.len() > 1)
+            .filter(|p| p.lines.len() > 1 && p.name != "suggestions")
             .max_by_key(|p| p.lines.iter().map(String::len).sum::<usize>())
         else {
             break;
@@ -507,22 +554,22 @@ mod tests {
     fn a_bare_box_has_only_the_time() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
-        let p = build(&[], &store, &[], &[], NOON, NOON - 1200);
+        let p = build(&[], &store, &[], &[], NOON, NOON - 1200, false);
         assert_eq!(p.parts, ["time"]);
         assert!(p.text.contains("12:00 (their clock); you last looked 20 minutes ago"), "{}", p.text);
         for absent in ["Where they are", "Weather", "calendar", "Workflows", "Cards", "Goals", "Bills", "Came in"] {
             assert!(!p.text.contains(absent), "{absent}: {}", p.text);
         }
         // The clock moving is no change; the day turning is.
-        assert!(!changed(&p.facts, &build(&[], &store, &[], &[], NOON + 1200, NOON).facts));
-        assert!(changed(&p.facts, &build(&[], &store, &[], &[], NOON + 86_400, NOON).facts));
+        assert!(!changed(&p.facts, &build(&[], &store, &[], &[], NOON + 1200, NOON, false).facts));
+        assert!(changed(&p.facts, &build(&[], &store, &[], &[], NOON + 86_400, NOON, false).facts));
     }
 
     #[test]
     fn each_part_is_there_when_the_box_has_it_and_change_is_what_matters() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
-        let look = |store: &Store| build(&[], store, &[], &[], NOON, NOON - 1200);
+        let look = |store: &Store| build(&[], store, &[], &[], NOON, NOON - 1200, false);
         let mut before = look(&store);
         // Each step adds one thing; `true`: it is a change that matters.
         let mut step = |what: &str, part: &str, matters: bool, does: &dyn Fn()| {
@@ -664,7 +711,7 @@ mod tests {
 
         // What came in is a part; whether it is a change is the look's to say.
         let news = vec![("email".to_string(), 3, vec!["A letter".to_string()])];
-        let p = build(&[], &store, &news, &["Something odd".into()], NOON, NOON - 1200);
+        let p = build(&[], &store, &news, &["Something odd".into()], NOON, NOON - 1200, false);
         assert_eq!(
             p.parts,
             [
@@ -708,7 +755,7 @@ mod tests {
         put("src_m", "old", NOON - 3 * 86_400, 10);
         put("src_p", "2", NOON - 600, 5);
         store.item_put("src_m", "", "email", "3", NOON, "Not a kind it writes", "", "{}").unwrap();
-        let look = |plugins: &[ConnectorInfo]| build(plugins, &store, &[], &[], NOON, NOON - 1200);
+        let look = |plugins: &[ConnectorInfo]| build(plugins, &store, &[], &[], NOON, NOON - 1200, false);
         let p = look(&[with.clone(), without.clone()]);
         assert_eq!(p.parts, ["time", "plugins"]);
         assert!(
@@ -754,7 +801,7 @@ mod tests {
         let news: Vec<NewsKind> = (0..12)
             .map(|k| (format!("kind{k}"), 15, (0..15).map(|i| format!("Title {i} {}", "y".repeat(150))).collect()))
             .collect();
-        let p = build(&[], &store, &news, &[], NOON, NOON - 1200);
+        let p = build(&[], &store, &news, &[], NOON, NOON - 1200, false);
         assert!(p.text.len() <= LIMIT + 1, "{}", p.text.len());
         assert!(
             p.text.contains("Event 0 ") && p.text.contains("Event 7 ") && !p.text.contains("Event 8 "),
@@ -762,5 +809,85 @@ mod tests {
             p.text
         );
         assert!(p.text.contains("- (and 32 more)"), "{}", p.text);
+    }
+
+    #[test]
+    fn a_value_is_never_read_again_as_a_field() {
+        let f = serde_json::json!({ "level": 80, "secret": "ZZ00 1111 2222", "note": "see {secret}" });
+        let line = fill("{title} at {at}: {level} {note} {missing}{", "Barrel {secret} {at}", "Fri 12:00", &f);
+        assert_eq!(line, "Barrel {secret} {at} at Fri 12:00: 80 see {secret} {");
+        assert!(!line.contains("ZZ00"));
+    }
+
+    #[test]
+    fn today_stays_on_a_full_calendar_and_an_all_day_event_lasts_the_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let put = |id: &str, at: u64, title: &str, fields: &str| store.item_put("src_x", "", "event", id, at, title, "", fields).unwrap();
+        for n in 0..250u64 {
+            put(&format!("far{n}"), NOON + (10 + n) * 86_400, "Far away", "{}");
+        }
+        put("day", NOON - 12 * 3600, "Market day", r#"{"all_day":true}"#);
+        put("gone", NOON - 3 * 3600, "Over already", "{}");
+        put("soon", NOON + 3600, "Dentist", "{}");
+        put("next", NOON + 86_400, "Choir", "{}");
+        let p = build(&[], &store, &[], &[], NOON, NOON - 1200, false);
+        assert!(
+            p.text
+                .contains("- today all day: Market day\n- today 13:00: Dentist\n- tomorrow 12:00: Choir\n"),
+            "{}",
+            p.text
+        );
+        assert!(!p.text.contains("Far away") && !p.text.contains("Over already"), "{}", p.text);
+    }
+
+    #[test]
+    fn the_nearest_bills_are_kept_and_parcels_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let put = |kind: &str, id: &str, at: u64, title: &str| store.item_put("src_x", "", kind, id, at, title, "", "{}").unwrap();
+        for n in 0..60u64 {
+            put("bill", &format!("far{n}"), NOON + (30 + n) * 86_400, &format!("Far bill {n}"));
+        }
+        put("bill", "late", NOON - 2 * 86_400, "Water");
+        put("bill", "now", NOON + 3600, "Chimney sweep");
+        put("parcel", "p", NOON - 86_400, "Garden hose");
+        let p = build(&[], &store, &[], &[], NOON, NOON - 1200, false);
+        let at = |words: &str| p.text.find(words).unwrap_or_else(|| panic!("{words}: {}", p.text));
+        assert!(at("bill “Water”: overdue") < at("parcel “Garden hose”"));
+        assert!(at("parcel “Garden hose”") < at("bill “Chimney sweep”: due today"));
+        assert!(at("bill “Chimney sweep”") < at("Far bill 0"));
+        assert!(!p.text.contains("Far bill 59"), "{}", p.text);
+    }
+
+    #[test]
+    fn earlier_suggestions_keep_their_room_in_a_full_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        for n in 0..40u64 {
+            let title = format!("Event {n} {}", "long ".repeat(40));
+            store.item_put("src_x", "", "event", &n.to_string(), NOON + n * 600, &title, "", "{}").unwrap();
+        }
+        let news: Vec<NewsKind> = (0..12)
+            .map(|k| (format!("kind{k}"), 15, (0..15).map(|i| format!("Title {i} {}", "y".repeat(150))).collect()))
+            .collect();
+        for n in 0..20 {
+            store.suggestion_add(&format!("sg_{n:02}"), &format!("Answered {n}"), "text", "").unwrap();
+            store.suggestion_answer(&format!("sg_{n:02}"), "no").unwrap();
+        }
+        store.suggestion_add("sg_wait", "Bring the umbrella", "text", "").unwrap();
+        let p = build(&[], &store, &news, &[], NOON, NOON - 1200, true);
+        assert!(p.text.len() <= LIMIT + 1, "{}", p.text.len());
+        assert!(p.parts.contains(&"suggestions"));
+        // The one that waits is first, and the part is not cut for the limit.
+        assert!(
+            p.text
+                .contains("(titles only):\n- Bring the umbrella: not answered yet: do not suggest it again\n"),
+            "{}",
+            p.text
+        );
+        assert_eq!(p.text.matches("they said no").count(), SUGGESTIONS - 1, "{}", p.text);
+        // Off, or none made: the part is absent.
+        assert!(!build(&[], &store, &news, &[], NOON, NOON - 1200, false).parts.contains(&"suggestions"));
     }
 }
