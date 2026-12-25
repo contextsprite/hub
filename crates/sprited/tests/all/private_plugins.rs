@@ -117,6 +117,21 @@ async fn a_private_plugin_is_installed_from_files_once_approved_marked_and_remov
     let sprite = BoxProc::start_with(SPRITED, &data, &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
 
+    // One whose line for the picture of now names a field its manifest does
+    // not mark as fit for a model is refused before anything else, with the reason.
+    let leaky = weather_with(|m| {
+        m["now"] = json!([{ "items": "reading", "row": "{title}: {station}", "fields": [{ "name": "station" }] }]);
+    });
+    let (status, said) = install(&phone, "own-weather", &leaky, &built("weather.wasm")).await;
+    assert!(status >= 400 && status != 409, "{status} {said}");
+    let why = said["error"].as_str().unwrap();
+    assert!(
+        why.contains("was not installed") && why.contains("`{station}`") && why.contains("\"model\": true"),
+        "{said}"
+    );
+    let (_, list) = phone.send("GET", "/v1/plugins", None).await;
+    assert!(!list.to_string().contains("own-weather"), "{list}");
+
     // Handed the two files, the box installs nothing and runs nothing of
     // them: it answers with what the plugin asks for, for the person to see.
     let mut files = PluginFiles::new(&weather_with(|_| ()), &built("weather.wasm"));
