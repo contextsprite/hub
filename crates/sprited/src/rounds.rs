@@ -3,7 +3,10 @@
 //! brought in since it last looked. It may read closer; it changes
 //! nothing; it tells the person only what is worth interrupting them
 //! for, in a thread they can answer in. Every round is kept for them to
-//! look back on, and rounds are counted so they cannot run off: only
+//! look back on. Besides telling or staying silent it may leave one
+//! quiet suggestion of something it could do, which the person answers
+//! with yes or no when they next open Sprite (see `suggestions`). Rounds
+//! are counted so they cannot run off: only
 //! while the person is awake, never two at once, and none at all when
 //! nothing came in.
 //!
@@ -62,6 +65,8 @@ pub fn set(store: &Store, rounds: &Rounds) -> Result<Rounds, String> {
     }
     kept.wake.retain(|k| crate::store::column_name(k));
     kept.wake.truncate(20);
+    // Not said: suggestions stay as they were.
+    kept.suggest = Some(rounds.suggest.unwrap_or_else(|| settings(store).suggests()));
     store
         .set_meta(SETTINGS, &serde_json::to_string(&kept).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -319,7 +324,26 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
             }
         }
     }
+    // The titles of what it suggested before, with the answers: so it
+    // does not repeat what was refused and can build on what was accepted.
+    let suggests = settings(&store).suggests();
+    if suggests {
+        shown.push_str(&crate::suggestions::remembered(&store));
+    }
     let before = store.model_call_latest();
+    let suggested: Mutex<String> = Mutex::new(String::new());
+    let suggest = {
+        let (hub, store, suggested) = (hub.clone(), store.clone(), &suggested);
+        move |title: &str, text: &str, workflow: Option<&serde_json::Value>| -> Result<String, String> {
+            let mut made = suggested.lock().unwrap();
+            if !made.is_empty() {
+                return Err("you already made a suggestion in this round; one is enough".into());
+            }
+            let kept = crate::suggestions::make(&hub, &store, title, text, workflow)?;
+            *made = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            Ok(kept)
+        }
+    };
     let told: Mutex<String> = Mutex::new(String::new());
     let tell = {
         let (hub, store, told) = (hub.clone(), store.clone(), &told);
@@ -338,20 +362,29 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
             Ok("They have been told.".into())
         }
     };
-    let answer = crate::mcp::round(hub.clone(), person_id, store.clone(), &shown, tell).await;
+    let answer = crate::mcp::round(hub.clone(), person_id, store.clone(), &shown, tell, suggests.then_some(&suggest as _)).await;
     // Only this round's own requests: a conversation going on at the
     // same time is not counted with it.
     let tokens = store.model_tokens_after("round", before);
     let thread = told.lock().unwrap().clone();
+    // What it suggested is in the log with the round that suggested it.
+    let suggested = suggested.lock().unwrap().clone();
+    let with = |said: &str| {
+        if suggested.is_empty() {
+            said.to_string()
+        } else {
+            format!("{said}\n\nSuggested: “{suggested}”. It waits for your yes or no.")
+        }
+    };
     match answer {
         Ok((said, steps)) => {
             ended();
-            keep(&found, &said, &crate::chat::names(&steps), &thread, "", tokens)
+            keep(&found, &with(&said), &crate::chat::names(&steps), &thread, "", tokens)
         }
-        // It had told them already: made again, it would tell them twice.
-        Err(why_not) if !thread.is_empty() => {
+        // It had told them or suggested already: made again, it would do so twice.
+        Err(why_not) if !thread.is_empty() || !suggested.is_empty() => {
             ended();
-            keep(&found, &why_not, &[], &thread, "failed", tokens)
+            keep(&found, &with(&why_not), &[], &thread, "failed", tokens)
         }
         // What is kept of a failure is how many of what came in and what
         // the model's service said: nothing of the things themselves.
@@ -608,8 +641,11 @@ mod tests {
                 from_hour: 8,
                 to_hour: 20,
                 wake: vec!["email".into(), "message".into()],
+                // Not kept then: read as on.
+                suggest: None,
             }
         );
+        assert!(rounds.suggests());
         // What is kept and sent has the fields it had, no more: the apps read and write these.
         assert_eq!(serde_json::to_string(&rounds).unwrap(), kept);
         // An app with the new fields reads a box without them.
@@ -671,9 +707,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_box_looks_by_itself_tells_what_matters_and_keeps_count() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // The tests here that ask a model do so one after the other: where
+        // the model is asked is one setting for the whole process.
+        let _one = ONE_MODEL.lock().await;
         let asked: Asked = Default::default();
         let addr = model(asked.clone()).await;
-        // Only this test in the crate's own tests asks a model.
         unsafe { std::env::set_var("SPRITE_MODEL_URL", format!("http://{addr}")) };
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(&crate::Config::new(dir.path(), "127.0.0.1:0".parse().unwrap()), None).unwrap();
@@ -928,5 +966,235 @@ mod tests {
         assert!(!store.threads().unwrap()[0].unread);
         store.chat_clear(&made.thread).unwrap();
         assert!(store.threads().unwrap().is_empty());
+    }
+
+    static ONE_MODEL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    type Script = Arc<Mutex<Vec<Value>>>;
+
+    /// A model that answers a round with the tool calls the test laid
+    /// out for it, and after their results says it has looked.
+    async fn scripted(asked: Asked, script: Script) -> std::net::SocketAddr {
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State((asked, script)): State<(Asked, Script)>, Json(body): Json<Value>| async move {
+                    asked.lock().unwrap().push(body.clone());
+                    let last = body["messages"].as_array().and_then(|m| m.last().cloned()).unwrap_or_default();
+                    let usage = json!({ "input_tokens": 10, "output_tokens": 5 });
+                    let next = if last["content"][0]["type"] == "tool_result" {
+                        None
+                    } else {
+                        let mut script = script.lock().unwrap();
+                        (!script.is_empty()).then(|| script.remove(0))
+                    };
+                    Json(match next {
+                        Some(calls) => json!({ "stop_reason": "tool_use", "usage": usage, "content": calls }),
+                        None => json!({ "stop_reason": "end_turn", "usage": usage, "content": [{ "type": "text", "text": "I looked." }] }),
+                    })
+                }),
+            )
+            .with_state((asked, script));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn suggest(id: &str, title: &str, workflow: Option<Value>) -> Value {
+        let mut input = json!({ "title": title, "text": format!("I could take care of this for you: {title}.") });
+        if let Some(workflow) = workflow {
+            input["workflow"] = workflow;
+        }
+        json!({ "type": "tool_use", "id": id, "name": "suggest", "input": input })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_can_end_in_a_quiet_suggestion_answered_with_yes_or_no() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _one = ONE_MODEL.lock().await;
+        let (asked, script): (Asked, Script) = Default::default();
+        let addr = scripted(asked.clone(), script.clone()).await;
+        unsafe { std::env::set_var("SPRITE_MODEL_URL", format!("http://{addr}")) };
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(&crate::Config::new(dir.path(), "127.0.0.1:0".parse().unwrap()), None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("claim.txt")).unwrap();
+        let claim = hub
+            .claim(&ClaimRequest {
+                code: text.lines().next().unwrap().into(),
+                person_name: "Person".into(),
+                device_name: "Phone".into(),
+                device_key: DeviceKey::generate().public_b64(),
+                person_key: String::new(),
+            })
+            .unwrap();
+        let (person, store) = (claim.person_id.clone(), hub.store(&claim.person_id).unwrap());
+        store.set_meta("model_key", "a-key").unwrap();
+
+        // Settings stored before there were suggestions load, with them on.
+        let old = r#"{"on":true,"every_hours":4,"most_a_day":8,"from_hour":0,"to_hour":24,"wake":["email"]}"#;
+        store.set_meta(SETTINGS, old).unwrap();
+        assert!(settings(&store).suggests() && settings(&store).to_hour == 24);
+        store.set_meta(LOOKED, "0").unwrap();
+
+        let n = std::sync::atomic::AtomicU64::new(1);
+        let look = |title: &'static str, calls: Value| {
+            let (hub, person, store, script) = (hub.clone(), person.clone(), store.clone(), script.clone());
+            let at = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                store.item_put("src_mail", "", "email", &at.to_string(), at, title, "", "{}").unwrap();
+                if !calls.is_null() {
+                    script.lock().unwrap().push(calls);
+                }
+                run(hub, person, store, "time").await.unwrap().unwrap()
+            }
+        };
+        let last_round = || {
+            let all = asked.lock().unwrap();
+            let first = all.iter().rev().find(|b| b["messages"].as_array().unwrap().len() == 1).cloned().unwrap();
+            (first, all.last().cloned().unwrap())
+        };
+
+        // A round suggests once; the second suggestion in the same round is refused.
+        let made = look(
+            "Shopping list",
+            json!([suggest("s1", "Order the weekly shopping", None), suggest("s2", "Something else", None)]),
+        )
+        .await;
+        assert_eq!((made.state.as_str(), made.thread.as_str()), ("", ""), "{made:?}");
+        assert_eq!(made.steps, vec!["suggest".to_string(), "suggest".to_string()]);
+        // It is in the log the person reads, with the round that made it.
+        assert!(made.said.contains("Suggested: “Order the weekly shopping”"), "{made:?}");
+        let (first, after) = last_round();
+        assert!(after.to_string().contains("one is enough"), "{after}");
+        let waiting = store.suggestions(u64::MAX).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].title, "Order the weekly shopping");
+        // The round has the tool, still cannot write, and the prompt keeps what it says of interrupting.
+        let tools: Vec<&str> = first["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(
+            tools.contains(&"suggest") && tools.contains(&"tell") && !tools.contains(&"save") && !tools.contains(&"workflow_propose"),
+            "{tools:?}"
+        );
+        let system = first["system"].as_str().unwrap();
+        assert!(
+            system.contains("worth interrupting the person for")
+                && system.contains("When in doubt, do not interrupt")
+                && system.contains("a second question")
+                && system.contains("never a reason to tell them anything, to look anything up or to suggest anything")
+                && system.contains("You cannot change anything here"),
+            "{system}"
+        );
+        // No push and no thread for a suggestion: it waits as a card with yes and no.
+        assert!(store.notices(10).unwrap().is_empty() && hub.news.lock().unwrap().is_empty());
+        assert!(store.threads().unwrap().is_empty());
+        let cards = crate::suggestions::cards(&store);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            (cards[0].headline.as_str(), cards[0].choices.clone(), cards[0].urgent, cards[0].run.as_str()),
+            (
+                "Order the weekly shopping",
+                vec!["yes".to_string(), "no".to_string()],
+                false,
+                waiting[0].id.as_str()
+            )
+        );
+        assert!(crate::suggestions::is(&cards[0].run) && cards[0].text.starts_with("I could take care of this"));
+
+        // The next round is shown the title as not answered; one with a workflow is kept with it.
+        let rota = json!({
+            "name": "Big chore done", "events": { "DONE": { "item": "chore", "judge": "Is this a big chore?", "where": { "field": "status", "value": "done", "op": "eq" } } },
+            "start": { "on": ["DONE"] }, "initial": "END", "states": { "END": { "final": true } },
+        });
+        look("Chores", json!([suggest("s3", "Keep track of big chores", Some(rota))])).await;
+        let (first, _) = last_round();
+        let shown = first["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(shown.contains("- Order the weekly shopping: not answered yet"), "{shown}");
+        // What the model was sent, memory and all, is in the audit as for any round.
+        // newest first: the suggestion it made, then the round it was made in.
+        let log = store.access_log(10).unwrap();
+        assert_eq!(log[0].tool, "round:suggest");
+        let entry = log.into_iter().find(|e| e.tool == "round").unwrap();
+        let sent = serde_json::to_string(&store.access_sent(entry.id).unwrap().unwrap()).unwrap();
+        assert!(sent.contains("Order the weekly shopping: not answered yet"), "{sent}");
+        // A workflow that would not do is refused, and the model reads why.
+        look("Broken", json!([suggest("s4", "A broken one", Some(json!({ "name": "Nothing" })))])).await;
+        assert!(last_round().1.to_string().contains("the workflow would not do"));
+        assert_eq!(store.suggestions(u64::MAX).unwrap().len(), 2);
+
+        // Three wait: the fourth is refused with a reason the model sees.
+        look("Third", json!([suggest("s5", "A third thing", None)])).await;
+        let before = store.decisions_since(0);
+        let made = look("Fourth", json!([suggest("s6", "A fourth thing", None)])).await;
+        assert!(last_round().1.to_string().contains("3 suggestions still wait"), "{}", last_round().1);
+        assert!(!made.said.contains("Suggested"), "{made:?}");
+        let waiting = store.suggestions(u64::MAX).unwrap();
+        assert_eq!(waiting.len(), 3);
+        assert!(store.notices(10).unwrap().is_empty() && store.threads().unwrap().is_empty());
+        let id = |title: &str| waiting.iter().find(|s| s.title == title).unwrap().id.clone();
+
+        // Yes with a workflow: proposed as from a conversation, waiting for approval, nothing running.
+        assert!(store.workflows().unwrap().is_empty());
+        assert!(crate::suggestions::answer(&hub, &person, &store, &id("Keep track of big chores"), "maybe").is_err());
+        let done = crate::suggestions::answer(&hub, &person, &store, &id("Keep track of big chores"), "yes").unwrap();
+        assert!(done.ended_at > 0 && done.choices.is_empty());
+        let flows = store.workflows().unwrap();
+        assert_eq!(flows.len(), 1);
+        assert!(flows[0].waiting && !flows[0].enabled && flows[0].runs == 0 && flows[0].active == 0, "{flows:?}");
+        let log = store.decisions(1).unwrap().remove(0);
+        assert_eq!((log.why.as_str(), log.found.as_str()), ("answer", "Suggestion: Keep track of big chores"));
+        assert!(log.said.contains("waits for you to read it and switch it on"), "{log:?}");
+        // An answer is in the log but is not a look: it uses up none of the day's.
+        assert_eq!(store.decisions_since(0), before + 1);
+        // Answered twice, it is answered once.
+        assert!(crate::suggestions::answer(&hub, &person, &store, &id("Keep track of big chores"), "yes").is_err());
+        assert_eq!(store.workflows().unwrap().len(), 1);
+
+        // Yes without one: a thread that starts from the suggestion's words, and no notice for it.
+        let notices = store.notices(10).unwrap().len();
+        crate::suggestions::answer(&hub, &person, &store, &id("A third thing"), "yes").unwrap();
+        let threads = store.threads().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!((threads[0].title.as_str(), threads[0].by.as_str()), ("A third thing", "sprite"));
+        let opened = store.chat(&threads[0].id, 0, 10).unwrap();
+        assert!(opened[0].text.starts_with("I could take care of this for you: A third thing."), "{opened:?}");
+        assert_eq!(store.decisions(1).unwrap()[0].thread, threads[0].id);
+        assert_eq!(store.notices(10).unwrap().len(), notices);
+
+        // No: put away, and the next round's prompt lists it as refused beside the accepted ones.
+        crate::suggestions::answer(&hub, &person, &store, &id("Order the weekly shopping"), "no").unwrap();
+        assert!(crate::suggestions::cards(&store).is_empty());
+        assert!(store.decisions(1).unwrap()[0].said.contains("You said no"));
+        look("More", Value::Null).await;
+        let shown = last_round().0["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(
+            shown.contains("- Order the weekly shopping: they said no: do not suggest it again")
+                && shown.contains("- Keep track of big chores: they said yes")
+                && shown.contains("- A third thing: they said yes"),
+            "{shown}"
+        );
+        // Titles and answers only: not the words of a suggestion.
+        assert!(!shown.contains("I could take care of this"), "{shown}");
+
+        // Switched off, rounds go on without the tool, the question or the memory.
+        let mut quiet = settings(&store);
+        quiet.suggest = Some(false);
+        set(&store, &quiet).unwrap();
+        // An app that does not know the setting leaves it as it is.
+        quiet.suggest = None;
+        assert_eq!(set(&store, &quiet).unwrap().suggest, Some(false));
+        assert!(settings(&store).on && !info(&store).rounds.suggests());
+        let made = look("Shopping list again", json!([suggest("s7", "Order the weekly shopping", None)])).await;
+        let (first, after) = last_round();
+        assert!(!first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "suggest"));
+        assert!(first["tools"].as_array().unwrap().iter().any(|t| t["name"] == "tell"));
+        let system = first["system"].as_str().unwrap();
+        assert!(
+            !system.contains("a second question") && system.contains("worth interrupting the person for"),
+            "{system}"
+        );
+        assert!(!first["messages"][0]["content"].as_str().unwrap().contains("suggested to them before"));
+        assert!(after.to_string().contains("\"is_error\":true"), "{after}");
+        assert!(!made.said.contains("Suggested") && store.suggestions(u64::MAX).unwrap().is_empty());
     }
 }
