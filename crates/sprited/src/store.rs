@@ -1763,7 +1763,29 @@ impl Store {
             .unwrap_or(0) as u64
     }
 
-    /// One request to a model, with its answer.
+    /// The tokens a task's requests took from a moment on.
+    pub fn model_tokens_since(&self, task: &str, at: u64) -> u64 {
+        self.db()
+            .query_row(
+                "SELECT COALESCE(SUM(tokens_in + tokens_out), 0) FROM model_calls WHERE task = ?1 AND at >= ?2",
+                params![task, at as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    /// The newest items of a kind, whatever source brought them: title,
+    /// when, and fields.
+    pub fn items_latest(&self, kind: &str, limit: usize) -> Result<Vec<(String, u64, String)>> {
+        let db = self.db();
+        let mut stmt =
+            db.prepare("SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?2")?;
+        let rows = stmt.query_map(rusqlite::params![kind, limit as i64], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn model_call(&self, id: u64) -> Result<Option<sprite_proto::ModelCallFull>> {
         use rusqlite::OptionalExtension;
         Ok(self

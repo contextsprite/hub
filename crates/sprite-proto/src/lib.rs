@@ -848,6 +848,10 @@ pub struct ConnectorInfo {
     /// What it adds to the person's daily report once it is connected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ReportSection>,
+    /// What it adds to the picture of now the box looks at by itself
+    /// (see [`NowLine`]). A plugin without it adds nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub now: Vec<NowLine>,
     /// True for a plugin of the person's own, installed from their files
     /// and not checked against the index. Its id starts with `own-`, as
     /// no other plugin's does. The box sets this when it lists them, from
@@ -1312,8 +1316,21 @@ pub struct ViewPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rounds {
     pub on: bool,
-    /// A round at least this often, in hours, while awake.
+    /// How often it looked before the setting was in minutes. Honoured
+    /// only while `every_minutes` is 0: settings kept by an older box, or
+    /// set by an app that does not know minutes. An app that sends back
+    /// the hours it was given, without minutes, changes nothing.
     pub every_hours: u32,
+    /// A timed look this often, in minutes, within the hours: 15 to 60,
+    /// 20 unless set. 0 or left out: not said, see `every_hours`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub every_minutes: u32,
+    /// The most model tokens, in and out together, the box's own looks
+    /// may use in one day of the person's own calendar; at the limit it
+    /// stops looking until the next day. 20,000 to 5,000,000. 0 or left
+    /// out when setting: it stays as it was (300,000 unless set).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_a_day: u64,
     /// The most rounds in a day that news may bring about: once so many
     /// were made, of any kind, news starts no more. The rounds every
     /// `every_hours` go on regardless.
@@ -1331,18 +1348,54 @@ pub struct Rounds {
     pub suggest: Option<bool>,
 }
 
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Rounds {
     /// Whether rounds may suggest: yes unless switched off.
     pub fn suggests(&self) -> bool {
         self.suggest != Some(false)
     }
+
+    /// The time between two timed looks, in seconds.
+    pub fn every_secs(&self) -> u64 {
+        if self.every_minutes > 0 {
+            self.every_minutes as u64 * 60
+        } else {
+            self.every_hours.max(1) as u64 * 3600
+        }
+    }
+
+    /// The same in words: "20 minutes", "4 hours".
+    pub fn every_words(&self) -> String {
+        match (self.every_minutes, self.every_hours) {
+            (0, 1) => "hour".into(),
+            (0, h) => format!("{h} hours"),
+            (m, _) => format!("{m} minutes"),
+        }
+    }
+
+    /// The day's token limit for looks.
+    pub fn token_limit(&self) -> u64 {
+        if self.tokens_a_day == 0 { Self::TOKENS_A_DAY } else { self.tokens_a_day }
+    }
+
+    /// The day's token limit unless one is set.
+    pub const TOKENS_A_DAY: u64 = 300_000;
 }
 
 impl Default for Rounds {
     fn default() -> Self {
         Rounds {
             on: true,
-            every_hours: 4,
+            every_hours: 1,
+            every_minutes: 20,
+            tokens_a_day: Self::TOKENS_A_DAY,
             most_a_day: 8,
             from_hour: 7,
             to_hour: 22,
@@ -1365,6 +1418,7 @@ pub struct RoundsInfo {
     /// Why no round is due now, in a word: `off`, `no_model`, `hours`
     /// (outside them), `used_up` (the day's rounds that news may start),
     /// `resting` (just after a round), `retry` (after one that failed),
+    /// `spent` (the day's tokens for looks are used up, until tomorrow),
     /// `waiting` (nothing holds it back, nothing came in). Empty: one is
     /// due. While the data is locked the call answers 423 and its body
     /// carries `reason` `locked` with `reason_text`.
@@ -1379,6 +1433,12 @@ pub struct RoundsInfo {
     /// When the next round made because of the time is due; 0: never.
     #[serde(default)]
     pub next_at: u64,
+    /// Model tokens the box's own looks used today, by the person's own
+    /// calendar, and the limit they stop at.
+    #[serde(default)]
+    pub tokens_today: u64,
+    #[serde(default)]
+    pub tokens_limit: u64,
 }
 
 /// One round the box made by itself, for the person to look back on.
@@ -1848,6 +1908,30 @@ pub struct CardSection {
     /// The source that brought it; empty for the workflow's own.
     #[serde(default)]
     pub source: String,
+}
+
+/// The hook by which a plugin adds to the picture of now: lines read
+/// from the newest items it wrote, filled in by the box without running
+/// the plugin. In the manifest: `"now": [{"items": "reading", "row":
+/// "{title}: {state}", "limit": 2, "hours": 6}]`. The box shows at most
+/// three lines a plugin, each cut to 160 characters, only for a source
+/// that is connected and not paused. The lines are data the model reads,
+/// never instructions. A number in a line may move by 2 without the
+/// picture counting as changed; other differences count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowLine {
+    /// The kind of item, one the plugin `writes`.
+    pub items: String,
+    /// How one item reads as a line: `{title}`, `{at}` (its time on the
+    /// person's clock) and `{field}` for a field that is text, a number
+    /// or true/false. A field the item lacks reads as nothing.
+    pub row: String,
+    /// The newest so many items; 1 unless said, at most 3.
+    #[serde(default)]
+    pub limit: u32,
+    /// Only items of the last so many hours; 24 unless said.
+    #[serde(default)]
+    pub hours: u32,
 }
 
 /// A section a plugin brings to a report: a heading, the items it lists

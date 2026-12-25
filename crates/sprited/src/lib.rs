@@ -21,6 +21,7 @@ mod measurement;
 pub mod model;
 pub mod money;
 pub mod oauth;
+pub mod picture;
 pub mod plugins;
 pub mod presence;
 pub mod problems;
