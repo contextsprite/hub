@@ -55,14 +55,25 @@ The command runs inside the container: there is no `sprited` on the host.
 It runs the release the box runs, also after the box has updated itself.
 
 An image from 0.2.13 or before has no `sprited` on its path, and an update
-from the app does not add one: it swaps only the box's own program. Until
-the image is replaced, name the installed release by its place in the data
-folder:
+from the app does not add one: it swaps only the box's own program. The
+installed release is `/data/updates/current/sprited`, but it cannot be run
+from there: only the box's account may read it and nobody may execute it.
+Replacing the image is the lasting fix. Until then, copy the release out and
+run the copy in a container of its own, from the same image, as the box's
+account, with the box's data and no network:
 
 ```sh
-podman exec sprite /data/updates/current/sprited join-code
-docker exec <container> /data/updates/current/sprited join-code
+podman cp sprite:/data/updates/current/sprited ./sprited-current
+chmod 755 ./sprited-current
+podman run --rm --network none --user 65532:65532 \
+  -v sprite-data:/data -v "$PWD/sprited-current:/sprited-current:ro" \
+  --entrypoint /sprited-current <image> join-code
 ```
+
+With Docker it is the same with `docker cp <container>:...` and `docker run`.
+`<image>` is the image the box was started from and `sprite-data` the volume
+that holds its data. The copy is stale after the box's next update: copy it
+out again then.
 
 A box that has never updated has no such file; there the image's own is
 `/usr/lib/sprite/sprited`, which knows these commands from 0.2.12 on. Do

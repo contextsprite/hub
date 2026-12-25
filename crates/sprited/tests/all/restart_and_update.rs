@@ -334,6 +334,13 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
             .expect("run the wrapper");
         (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
     };
+    // The release cannot be run from where it lies, so the wrapper cannot
+    // have run it by its path: it loads it as sprite-init does.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join("updates/current/sprited")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the installed release is not executable");
+    }
     let version = format!("sprited {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(wrapper(&data, "/nowhere/sprited", &["--version"]), (0, version.clone()));
     let (code, out) = wrapper(&data, "/nowhere/sprited", &["devices"]);
