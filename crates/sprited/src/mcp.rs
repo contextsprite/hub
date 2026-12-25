@@ -893,6 +893,12 @@ impl SpriteMcp {
     }
 
     fn workflow_propose(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
+        self.workflow_propose_as(caller, args, &crate::store::Made::assistant(&caller.info.name))
+    }
+
+    /// `made` is never taken from what the caller sent: an assistant's
+    /// workflow is made by that assistant.
+    fn workflow_propose_as(&self, caller: &Caller, args: &Map<String, Value>, made: &crate::store::Made) -> ToolResult {
         let Some(def) = args.get("workflow") else {
             return Err("`workflow` is required".into());
         };
@@ -961,7 +967,7 @@ impl SpriteMcp {
         }
         let info = self
             .hub
-            .workflow_propose(&caller.person_id, &caller.store, def, &caller.info.name, replaces)
+            .workflow_propose_as(&caller.person_id, &caller.store, def, made, replaces)
             .map_err(|e| e.to_string())?;
         let mut out = Self::workflow_json(&info);
         if info.looked_at > 0 {
@@ -1659,6 +1665,9 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "name": "suggest",
             "description": "Leave one quiet suggestion of something you could do for the person. It sends no notification: they see it as a card \
                             when they next open Sprite and answer yes or no. Nothing happens before their yes, and a workflow still waits for them to switch it on. \
+                            The one exception, at most once a day: a workflow that starts by a daily or rarer time in the daytime, uses no model and no plugin's tool, \
+                            reads only their reminders, chores, tasks, lists, goals and calendar, and only shows one card or one notice, is switched on at once; \
+                            they are told, with your `text` as the reason, and review it afterwards. \
                             At most once, and not while three still wait for an answer.",
             "input_schema": { "type": "object", "required": ["title", "text"], "properties": {
                 "title": { "type": "string", "description": "A few words naming what you could do, in general terms: it is kept and shown to you again in later rounds, so no names, amounts or other details of their data." },
@@ -2115,8 +2124,9 @@ pub async fn chat(
 /// A workflow the box's own model wrote goes the way one proposed in a
 /// conversation goes: the same checks, and the same wait for the
 /// person's yes where the workflow calls for one. Used when the person
-/// says yes to a suggestion that came with a workflow.
-pub fn propose(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, def: &Value) -> Result<Value, String> {
+/// says yes to a suggestion that came with a workflow: the workflow is
+/// kept as made by Sprite, with the suggestion it came from and why.
+pub fn propose(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, def: &Value, suggestion: &crate::store::Suggestion) -> Result<Value, String> {
     let caller = Caller {
         plugins: hub.connectors.list(),
         person_id: person_id.to_string(),
@@ -2133,7 +2143,14 @@ pub fn propose(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, def: &Value)
     };
     // Beside whatever else waits: the person just asked for this one.
     let args = json!({ "workflow": def, "separate": true });
-    SpriteMcp { hub: hub.clone() }.workflow_propose(&caller, args.as_object().expect("an object"))
+    let made = crate::store::Made {
+        by: "sprite",
+        name: &caller.info.name,
+        reason: &suggestion.text,
+        suggestion: &suggestion.id,
+        suggestion_title: &suggestion.title,
+    };
+    SpriteMcp { hub: hub.clone() }.workflow_propose_as(&caller, args.as_object().expect("an object"), &made)
 }
 
 /// A round the box makes by itself: nobody asked. The model is shown

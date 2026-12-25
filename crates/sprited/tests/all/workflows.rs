@@ -483,3 +483,82 @@ async fn an_assistant_writes_a_workflow_and_the_person_says_yes() {
     );
     assert_eq!(agent.call("workflows", json!({})).await["workflows"].as_array().unwrap().len(), 1);
 }
+
+/// No hidden workflows, over the wire: the list has every one with who
+/// made it, and what the person did not make waits under review until
+/// they mark it or switch it off.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_workflow_is_listed_with_its_maker_and_others_wait_for_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, &dir.path().join("data")).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
+    let created: AgentCreated = phone
+        .post(
+            "/v1/agents",
+            NewAgent {
+                name: "claude".into(),
+                grants: vec![],
+            },
+        )
+        .await;
+    let agent = Agent::connect(sprite.addr, &info.cert_pem, &created.token).await;
+    let weekly = |name: &str| {
+        json!({
+            "name": name,
+            "start": { "every": { "freq": "weekly", "weekday": "monday", "at": "08:30" } },
+            "initial": "TELL",
+            "states": { "TELL": { "entry": [{ "tell": "A new week" }], "final": true } },
+        })
+    };
+    let mine: WorkflowInfo = phone.post("/v1/workflows", weekly("Mine")).await;
+    assert_eq!((mine.made_by.as_str(), mine.maker.as_str()), ("person", "you"));
+    let theirs = agent.call("workflow_propose", json!({ "workflow": weekly("Theirs") })).await;
+    assert_eq!(theirs["state"], "on", "{theirs}");
+    let id = theirs["id"].as_str().unwrap().to_string();
+
+    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    let who: Vec<(&str, &str, &str)> = all.iter().map(|w| (w.name.as_str(), w.made_by.as_str(), w.maker.as_str())).collect();
+    assert_eq!(who.len(), 2);
+    assert!(
+        who.contains(&("Mine", "person", "you")) && who.contains(&("Theirs", "assistant", "the assistant claude")),
+        "{who:?}"
+    );
+    let one: WorkflowInfo = phone.get(&format!("/v1/workflows/{id}")).await;
+    assert_eq!(one.lines[0].kind, "made");
+    assert!(one.lines[0].text.starts_with("Made by the assistant claude on "), "{:?}", one.lines[0]);
+
+    // Under review: the assistant's, not the person's own.
+    let review: Vec<WorkflowInfo> = phone.get("/v1/workflows/review").await;
+    assert_eq!(review.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    let (status, _) = phone.send("POST", "/v1/workflows/review", Some(json!({ "id": mine.id }))).await;
+    assert_eq!(status, 400);
+    let (status, _) = phone.send("POST", "/v1/workflows/review", Some(json!({ "id": "wf_none" }))).await;
+    assert_eq!(status, 404);
+    let off: WorkflowInfo = phone.post("/v1/workflows/review", json!({ "id": id, "off": true })).await;
+    assert!(!off.enabled && off.reviewed_at > 0);
+    let review: Vec<WorkflowInfo> = phone.get("/v1/workflows/review").await;
+    assert!(review.is_empty());
+    let log: Vec<Decision> = phone.get("/v1/decisions").await;
+    assert_eq!((log[0].why.as_str(), log[0].found.as_str()), ("review", "Workflow: Theirs"));
+
+    // Switching one on or off under Workflows is a review as well.
+    let again = agent.call("workflow_propose", json!({ "workflow": weekly("Theirs too") })).await;
+    let id = again["id"].as_str().unwrap().to_string();
+    let review: Vec<WorkflowInfo> = phone.get("/v1/workflows/review").await;
+    assert_eq!(review.len(), 1);
+    let changed: WorkflowInfo = phone.post(&format!("/v1/workflows/{id}"), json!({ "enabled": false })).await;
+    assert!(changed.reviewed_at > 0);
+    // The review is on the decisions log too, as with POST /v1/workflows/review.
+    let log: Vec<Decision> = phone.get("/v1/decisions").await;
+    let entry = log.iter().find(|d| d.found == "Workflow: Theirs too").expect("the review is on the log");
+    assert_eq!(
+        (entry.why.as_str(), entry.said.as_str()),
+        ("review", "You looked at it and switched it off.")
+    );
+    let review: Vec<WorkflowInfo> = phone.get("/v1/workflows/review").await;
+    assert!(review.is_empty());
+    let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;
+    assert_eq!(all.len(), 3);
+    sprite.stop();
+}
