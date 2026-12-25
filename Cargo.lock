@@ -3560,7 +3560,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-flow"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "chrono",
  "indexmap",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-init"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "libc",
  "serde_json",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-mcp"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-notes"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "loro",
  "serde",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-proto"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-release"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-testkit"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "libc",
  "reqwest",
@@ -3652,7 +3652,7 @@ dependencies = [
 
 [[package]]
 name = "sprite-wasm"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "sprited"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "axum",
