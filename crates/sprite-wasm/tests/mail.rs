@@ -286,3 +286,69 @@ async fn a_connector_reaches_only_what_it_was_granted() {
     let text = result.unwrap_err();
     assert!(text.contains("refused LOGIN") && !text.contains("nope-secret"), "{text}");
 }
+
+/// A message with two files attached, of these sizes in bytes.
+fn attached(first: usize, second: usize) -> String {
+    use base64::Engine;
+    let b64 = |size: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; size]);
+    format!(
+        "From: Samira Haddad <samira@example.org>\r\nTo: Noor <noor@example.org>\r\nSubject: Two files\r\n\
+         Date: Tue, 01 Dec 2026 10:00:00 +0000\r\nMessage-ID: <two-files@example.org>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"edge\"\r\n\r\n\
+         --edge\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBoth are attached.\r\n\
+         --edge\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"first.bin\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --edge\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"second.bin\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --edge--\r\n",
+        b64(first),
+        b64(second)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attached_files_are_handed_over_within_what_a_connector_may_take() {
+    let s = setup().await;
+    // Close to the largest message it fetches: one file that fits, one that is too large.
+    s.server.mailbox.deliver(&attached(7 << 20, 9 << 20));
+    let ask = async |writes: &[&str], input: serde_json::Value| {
+        let backend = backend(&s.server, &[]);
+        let grants = Grants {
+            writes: writes.iter().map(|w| w.to_string()).collect(),
+            memory: 64 << 20,
+            ..grants(&s.server)
+        };
+        let answer = s
+            .runtime
+            .act(&s.connector, grants, backend.clone(), Arc::default(), "attachments", &input.to_string())
+            .await
+            .unwrap();
+        (answer.map(|a| serde_json::from_str::<serde_json::Value>(&a).unwrap()), backend)
+    };
+    let (answer, backend) = ask(&["email", "file"], serde_json::json!({ "message_id": "two-files@example.org" })).await;
+    let answer = answer.unwrap();
+    assert_eq!(answer["files"].as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(
+        (answer["files"][0]["name"].as_str(), answer["files"][0]["size"].as_u64()),
+        (Some("first.bin"), Some(7 << 20))
+    );
+    assert_eq!(answer["left_out"][0]["name"], "second.bin", "{answer}");
+    assert!(answer["left_out"][0]["why"].as_str().unwrap().contains("larger than"), "{answer}");
+    {
+        let files = backend.files.lock().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].0 == "first.bin" && files[0].1 == vec![7u8; 7 << 20]);
+    }
+
+    // A connector whose manifest does not write files hands none over.
+    let (answer, backend) = ask(&["email"], serde_json::json!({ "message_id": "two-files@example.org", "again": true })).await;
+    let answer = answer.unwrap();
+    assert!(answer["files"].as_array().unwrap().is_empty(), "{answer}");
+    assert!(answer["left_out"][0]["why"].as_str().unwrap().contains("not allowed"), "{answer}");
+    assert!(backend.files.lock().unwrap().is_empty());
+
+    // A message larger than it fetches is refused whole.
+    s.server.mailbox.deliver(&attached(7 << 20, 13 << 20).replace("two-files@", "too-large@"));
+    let (answer, _) = ask(&["email", "file"], serde_json::json!({ "message_id": "too-large@example.org" })).await;
+    assert!(answer.unwrap_err().contains("messages of up to 25 MB"));
+}
