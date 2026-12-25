@@ -895,12 +895,20 @@ async fn workflow_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let change: WorkflowChange = parse(&body)?;
+    // Its name before any rewrite, for the log of the review below.
+    let name = store.workflows()?.into_iter().find(|w| w.id == id).map(|w| w.name);
     let changed = hub.workflow_change(&store, &id, &change).map_err(|e| ApiErr::bad(e.to_string()))?;
     // Switching it on or off, or rewriting it, is the person's own look
     // at a workflow somebody else made.
     match changed {
         Some(info) if info.made_by != "person" && info.reviewed_at == 0 && (change.enabled.is_some() || change.def.is_some()) => {
             store.workflow_reviewed(&id)?;
+            let said = if change.enabled == Some(false) {
+                "You looked at it and switched it off."
+            } else {
+                "You marked it reviewed."
+            };
+            let _ = store.decision_add("review", &format!("Workflow: {}", name.unwrap_or(info.name)), said, &[], "", "", 0);
             hub.workflow_info(&store, &id)?.map(Json).ok_or_else(no_workflow)
         }
         other => other.map(Json).ok_or_else(no_workflow),

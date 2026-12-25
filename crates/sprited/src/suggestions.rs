@@ -320,13 +320,18 @@ mod tests {
         refused(&|d| d["states"]["SHOW"]["entry"][1]["with_sources"] = json!(true), "bank");
         refused(&|d| d["states"]["SHOW"]["entry"][1]["urgent"] = json!(true), "urgent");
         refused(&|d| d["states"]["SHOW"]["entry"][1]["choices"] = json!(["done"]), "asks for an answer");
+        // One card and one notice together are already too much: at most one or the other.
+        refused(
+            &|d| d["states"]["SHOW"]["entry"].as_array_mut().unwrap().push(json!({ "tell": "Chores" })),
+            "more than one card or notice",
+        );
         refused(
             &|d| {
                 let entry = d["states"]["SHOW"]["entry"].as_array_mut().unwrap();
                 entry.push(json!({ "tell": "One" }));
                 entry.push(json!({ "tell": "Two" }));
             },
-            "more than one card and one notice",
+            "more than one card or notice",
         );
     }
 

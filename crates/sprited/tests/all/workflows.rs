@@ -549,6 +549,13 @@ async fn every_workflow_is_listed_with_its_maker_and_others_wait_for_review() {
     assert_eq!(review.len(), 1);
     let changed: WorkflowInfo = phone.post(&format!("/v1/workflows/{id}"), json!({ "enabled": false })).await;
     assert!(changed.reviewed_at > 0);
+    // The review is on the decisions log too, as with POST /v1/workflows/review.
+    let log: Vec<Decision> = phone.get("/v1/decisions").await;
+    let entry = log.iter().find(|d| d.found == "Workflow: Theirs too").expect("the review is on the log");
+    assert_eq!(
+        (entry.why.as_str(), entry.said.as_str()),
+        ("review", "You looked at it and switched it off.")
+    );
     let review: Vec<WorkflowInfo> = phone.get("/v1/workflows/review").await;
     assert!(review.is_empty());
     let all: Vec<WorkflowInfo> = phone.get("/v1/workflows").await;

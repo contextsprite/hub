@@ -1857,7 +1857,7 @@ pub const SIMPLE_HOURS: std::ops::Range<u32> = 7..21;
 /// no tool of a plugin at all (each reaches outside the box), nothing
 /// read beyond `LOW_EXPOSURE`, started by the clock at most once a day
 /// and in the daytime, replacing nothing, running straight through
-/// without waiting, and showing at most one card and one notice.
+/// without waiting, and showing at most one card or one notice in all.
 pub fn not_simple(w: &Workflow, replaces: &str) -> Vec<String> {
     let mut why: Vec<String> = Vec::new();
     if !replaces.is_empty() {
@@ -1929,8 +1929,8 @@ pub fn not_simple(w: &Workflow, replaces: &str) -> Vec<String> {
             }
         }
     }
-    if tells > 1 || shows > 1 {
-        why.push("it shows more than one card and one notice".into());
+    if tells + shows > 1 {
+        why.push("it shows more than one card or notice".into());
     }
     why
 }
