@@ -24,7 +24,7 @@ use sprite_proto::{WfLine, WfRun, WfStep, WorkflowChange, WorkflowInfo, new_id};
 
 use crate::hub::Hub;
 use crate::now;
-use crate::store::Store;
+use crate::store::{Made, Store};
 
 /// An item dated longer ago than this starts nothing: mail from last
 /// week, or a position the phone held back while out of reach.
@@ -1838,6 +1838,106 @@ impl<'a> Engine<'a> {
 const DAY: u64 = 86_400;
 const WEEK: u64 = 7 * DAY;
 
+/// The kinds of item a workflow may read and still be simple: the
+/// person's own reminders, chores, tasks, list items and goals, which
+/// they wrote for Sprite to show back to them, and their calendar, which
+/// the dashboard shows already. Everything else is off the list, among it
+/// mail (bodies), notes, bills, payments and balances (money), positions
+/// and visits (location history), and whatever a plugin brings in.
+pub const LOW_EXPOSURE: [&str; 6] = ["reminder", "chore", "task", "list_item", "goal", "event"];
+/// A simple workflow starts by the clock within these hours of the day:
+/// earlier or later is somebody's waking or bedtime, and the person does
+/// not live alone.
+pub const SIMPLE_HOURS: std::ops::Range<u32> = 7..21;
+
+/// Why a workflow is not simple and low-exposure, each reason as the end
+/// of a sentence that begins "It waits because"; empty when it is. Only
+/// such a workflow may the box switch on by itself. This is stricter
+/// than what lets an assistant's workflow go on without a yes: no model,
+/// no tool of a plugin at all (each reaches outside the box), nothing
+/// read beyond `LOW_EXPOSURE`, started by the clock at most once a day
+/// and in the daytime, replacing nothing, running straight through
+/// without waiting, and showing at most one card and one notice.
+pub fn not_simple(w: &Workflow, replaces: &str) -> Vec<String> {
+    let mut why: Vec<String> = Vec::new();
+    if !replaces.is_empty() {
+        why.push("it takes the place of another workflow".into());
+    }
+    if !w.needs_model().is_empty() {
+        why.push("it has the model read things".into());
+    }
+    let tools = w.tools();
+    if !tools.is_empty() {
+        why.push(format!("it uses tools of plugins, which reach outside the box ({})", tools.join(", ")));
+    }
+    // Once a day at most, by the clock: what comes in can come in often,
+    // and tells of where somebody is.
+    match &w.start.every {
+        Some(every) if w.start.on.is_empty() && w.start.at.is_none() && !w.start.now => {
+            use chrono::Timelike;
+            if !every.time().is_ok_and(|t| SIMPLE_HOURS.contains(&t.hour())) {
+                why.push(format!(
+                    "it starts outside {:02}:00 to {:02}:00, when it would go by somebody's waking or bedtime",
+                    SIMPLE_HOURS.start, SIMPLE_HOURS.end
+                ));
+            }
+        }
+        _ => why.push("it does not start by a daily, weekly, monthly or yearly time".into()),
+    }
+    if !w.events.is_empty() || !w.capture.is_empty() || !w.start.with.is_empty() {
+        why.push("it listens for what comes in".into());
+    }
+    let mut kinds: Vec<&str> = w
+        .connections
+        .values()
+        .filter_map(|c| c.items.as_deref())
+        .filter(|k| !LOW_EXPOSURE.contains(k))
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if !kinds.is_empty() {
+        why.push(format!(
+            "it reads more than reminders, chores, tasks, lists, goals and the calendar ({})",
+            kinds.join(", ")
+        ));
+    }
+    let (mut tells, mut shows) = (0, 0);
+    for (name, s) in &w.states {
+        let waits = !s.on.is_empty() || !s.after.is_empty() || !s.checks.is_empty() || s.stale.is_some();
+        if waits || s.poll.is_some() || s.ask.is_some() || s.think.is_some() {
+            why.push(format!("it waits or asks in {name} and does not run straight through"));
+        }
+        for a in &s.entry {
+            tells += a.tell.is_some() as u32;
+            shows += a.show.is_some() as u32;
+            let more = [
+                (a.note.is_some(), "writes notes"),
+                (a.record.is_some(), "keeps records"),
+                (a.done.is_some(), "marks things done"),
+                (a.call.is_some(), "calls a tool"),
+                (a.snooze.is_some(), "puts timers off"),
+                (a.map.is_some(), "shows a map"),
+                (a.with_sources, "shows what the connected sources bring, such as a bank's"),
+                (!a.choices.is_empty(), "asks for an answer"),
+                (a.urgent, "marks its card as urgent"),
+            ];
+            for (_, what) in more.iter().filter(|(does, _)| *does) {
+                let reason = format!("it {what}");
+                if !why.contains(&reason) {
+                    why.push(reason);
+                }
+            }
+        }
+    }
+    if tells > 1 || shows > 1 {
+        why.push("it shows more than one card and one notice".into());
+    }
+    why
+}
+
+/// The key the time of the last switch-on by the box itself is kept under.
+const BY_ITSELF_AT: &str = "wf_by_itself_at";
+
 impl Hub {
     /// A workflow with everything a person needs to judge it: in words,
     /// as a diagram, its latest runs, and what lately would have started it.
@@ -1859,6 +1959,15 @@ impl Hub {
                 depth: l.depth,
             })
             .collect();
+        // First of all: who made it and when, and for Sprite's own, why.
+        info.lines.insert(
+            0,
+            WfLine {
+                kind: "made".into(),
+                text: made_line(&info, &zone(store)),
+                depth: 0,
+            },
+        );
         info.graph = serde_json::to_value(sprite_flow::graph(&w, &live))?;
         info.needs_model = w.needs_model();
         info.on_demand = on_demand(&w);
@@ -1968,6 +2077,13 @@ impl Hub {
     /// would start more than once a day. Then it is kept switched off
     /// until the person reads it in the app and says yes.
     pub fn workflow_propose(&self, person_id: &str, store: &Store, def: &Value, by: &str, replaces: &str) -> Result<WorkflowInfo> {
+        self.workflow_propose_as(person_id, store, def, &Made::assistant(by), replaces)
+    }
+
+    /// The same for whoever made it other than the person: an assistant,
+    /// or Sprite after the person's yes to a suggestion.
+    pub fn workflow_propose_as(&self, person_id: &str, store: &Store, def: &Value, made: &Made, replaces: &str) -> Result<WorkflowInfo> {
+        let by = made.name;
         let w = self.workflow_read(store, def)?;
         let all = store.workflows()?;
         if all.iter().filter(|w| w.waiting).count() >= 10 {
@@ -1989,7 +2105,7 @@ impl Hub {
         let replaces = replaces.as_str();
         self.workflow_keep(store, &all)?;
         let id = new_id("wf");
-        store.workflow_propose(&id, &serde_json::to_string(&w)?, by, replaces)?;
+        store.workflow_propose(&id, &serde_json::to_string(&w)?, made, replaces)?;
         let info = self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))?;
         if info.needs_yes.is_empty() {
             // Nothing in it calls for the person's yes: it is on at once,
@@ -2022,6 +2138,76 @@ impl Hub {
             &format!("agent:{by}"),
         )?;
         Ok(info)
+    }
+
+    /// The box switches a suggested workflow on by itself, without the
+    /// person's yes, when it is simple and low-exposure (`not_simple`),
+    /// suggestions are on, no workflow of that name is there, and it did
+    /// not do so in the last day. The person is told in a notice, the log
+    /// of what the box did by itself has it, and it waits for their review
+    /// (`workflows_to_review`). None: it is not one of those, and goes the
+    /// way of every other suggestion, a card with yes and no.
+    pub fn workflow_by_itself(&self, person_id: &str, store: &Store, def: &Value, made: &Made) -> Result<Option<WorkflowInfo>> {
+        if made.by != "sprite" || !crate::rounds::settings(store).suggests() {
+            return Ok(None);
+        }
+        let last: u64 = store.meta(BY_ITSELF_AT)?.and_then(|t| t.parse().ok()).unwrap_or(0);
+        if last > 0 && now() < last + DAY {
+            return Ok(None);
+        }
+        let w = self.workflow_read(store, def)?;
+        let all = store.workflows()?;
+        if !not_simple(&w, "").is_empty() || all.iter().any(|o| o.name.eq_ignore_ascii_case(&w.name)) {
+            return Ok(None);
+        }
+        self.workflow_keep(store, &all)?;
+        let id = new_id("wf");
+        store.workflow_propose(&id, &serde_json::to_string(&w)?, made, "")?;
+        let _ = store.set_meta(&format!("wf_next:{id}"), "");
+        store.workflow_by_itself(&id)?;
+        store.set_meta(BY_ITSELF_AT, &now().to_string())?;
+        let reason = made.reason.trim_end_matches('.');
+        let said = format!("Sprite switched on “{}”, because {reason}; review it under Workflows.", w.name);
+        self.tell(person_id, store, "Sprite switched on a workflow", &said, "sprite")?;
+        let _ = store.decision_add("switched_on", &format!("Workflow: {}", w.name), &said, &[], "", "", 0);
+        self.workflow_info(store, &id)
+    }
+
+    /// The workflows somebody other than the person made that the person
+    /// has not looked at yet, oldest first: those an assistant wrote,
+    /// waiting or on, and those Sprite made.
+    pub fn workflows_to_review(&self, store: &Store) -> Result<Vec<WorkflowInfo>> {
+        let mut all = store.workflows()?;
+        all.retain(|w| w.made_by != "person" && w.reviewed_at == 0);
+        Ok(all)
+    }
+
+    /// The person has looked at a workflow somebody else made: it is
+    /// marked reviewed, and with `off` switched off as well. None: there
+    /// is no such workflow.
+    pub fn workflow_review(&self, store: &Store, id: &str, off: bool) -> Result<Option<WorkflowInfo>> {
+        let Some(before) = store.workflows()?.into_iter().find(|w| w.id == id) else {
+            return Ok(None);
+        };
+        if before.made_by == "person" {
+            bail!("you made this one yourself; there is nothing to review");
+        }
+        if off {
+            let change = WorkflowChange {
+                enabled: Some(false),
+                ..WorkflowChange::default()
+            };
+            self.workflow_change(store, id, &change)?;
+        }
+        store.workflow_reviewed(id)?;
+        let said = if off {
+            "You looked at it and switched it off."
+        } else {
+            "You marked it reviewed."
+        };
+        let _ = store.decision_add("review", &format!("Workflow: {}", before.name), said, &[], "", "", 0);
+        self.bump();
+        self.workflow_info(store, id)
     }
 
     /// The person adds a workflow themselves: it is on at once.
@@ -2178,6 +2364,32 @@ impl Hub {
         self.bump();
         Ok(run)
     }
+}
+
+/// Who made a workflow and when, in one line; for Sprite's own, also
+/// why, and the suggestion it came from.
+pub fn made_line(info: &WorkflowInfo, zone: &FixedOffset) -> String {
+    let day = zone
+        .timestamp_opt(info.created_at as i64, 0)
+        .single()
+        .map(|t| t.format("%-d %B %Y").to_string())
+        .unwrap_or_default();
+    let mut line = match info.made_by.as_str() {
+        "builtin" => format!("Built in, here since {day}"),
+        "person" | "" => format!("Made by you on {day}"),
+        _ => format!("Made by {} on {day}", info.maker),
+    };
+    if info.by_itself {
+        line.push_str(", and switched on without asking you");
+    }
+    if !info.reason.is_empty() {
+        line.push_str(&format!(", because {}", info.reason.trim_end_matches('.')));
+    }
+    if !info.suggestion_title.is_empty() {
+        line.push_str(&format!("; from the suggestion “{}”", info.suggestion_title));
+    }
+    line.push('.');
+    line
 }
 
 /// Whether the person can start a run of this workflow whenever they

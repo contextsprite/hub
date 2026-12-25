@@ -1449,6 +1449,9 @@ pub struct Decision {
     /// What started it: `time`, `news` or `asked`. `answer`: not a
     /// round but the person's yes or no to something a round suggested;
     /// `found` then names the suggestion and `said` what came of it.
+    /// `switched_on`: not a round either, but a workflow the box switched
+    /// on by itself; `review`: the person's word on a workflow somebody
+    /// else made. `found` names the workflow and `said` what happened.
     pub why: String,
     /// What had come in, in a line.
     pub found: String,
@@ -1820,6 +1823,41 @@ pub struct WorkflowInfo {
     /// that begins "It waits because".
     #[serde(default)]
     pub needs_yes: Vec<String>,
+    /// Who made it: `person`, `assistant` (named in `written_by`),
+    /// `sprite` (the box by itself, from a suggestion), `plugin` (its id
+    /// in `written_by`) or `builtin`. `created_at` is when.
+    #[serde(default)]
+    pub made_by: String,
+    /// The same in words, to show as it is: "you", "the assistant …",
+    /// "Sprite by itself", "the plugin …", "built in".
+    #[serde(default)]
+    pub maker: String,
+    /// For one Sprite made: why, in one line.
+    #[serde(default)]
+    pub reason: String,
+    /// For one Sprite made: the id and the title of the suggestion it
+    /// came from.
+    #[serde(default)]
+    pub suggestion: String,
+    #[serde(default)]
+    pub suggestion_title: String,
+    /// Sprite switched it on without waiting for the person's yes.
+    #[serde(default)]
+    pub by_itself: bool,
+    /// When the person marked it reviewed, or switched it on or off
+    /// themselves; 0: not yet. One the person made needs no review.
+    #[serde(default)]
+    pub reviewed_at: u64,
+}
+
+/// The person's word on a workflow somebody else made, sent to
+/// `/v1/workflows/review`: it is marked reviewed, and with `off` it is
+/// switched off as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowReview {
+    pub id: String,
+    #[serde(default)]
+    pub off: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

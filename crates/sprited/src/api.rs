@@ -94,6 +94,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/approvals", get(approvals))
         .route("/v1/approvals/{id}", post(approval_answer))
         .route("/v1/workflows", get(workflows).post(workflow_add))
+        .route("/v1/workflows/review", get(workflows_review).post(workflow_review))
         .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
         .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/zone", put(zone))
@@ -853,6 +854,32 @@ async fn workflow_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, hea
     Ok(Json(hub.workflow_add(&store, &def).map_err(|e| ApiErr::bad(e.to_string()))?))
 }
 
+/// The workflows somebody other than the person made that the person
+/// has not looked at yet.
+async fn workflows_review(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<WorkflowInfo>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let mut all = hub.workflows_to_review(&store)?;
+    for info in &mut all {
+        if let Ok(w) = serde_json::from_value::<sprite_flow::Workflow>(info.def.clone()) {
+            info.needs_model = w.needs_model();
+            info.on_demand = crate::workflows::on_demand(&w);
+        }
+    }
+    Ok(Json(all))
+}
+
+/// The person marks one of them reviewed, or switches it off.
+async fn workflow_review(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<WorkflowInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let review: sprite_proto::WorkflowReview = parse(&body)?;
+    hub.workflow_review(&store, &review.id, review.off)
+        .map_err(|e| ApiErr::bad(e.to_string()))?
+        .map(Json)
+        .ok_or_else(no_workflow)
+}
+
 fn no_workflow() -> ApiErr {
     ApiErr::new(StatusCode::NOT_FOUND, "no such workflow")
 }
@@ -868,10 +895,16 @@ async fn workflow_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let change: WorkflowChange = parse(&body)?;
-    hub.workflow_change(&store, &id, &change)
-        .map_err(|e| ApiErr::bad(e.to_string()))?
-        .map(Json)
-        .ok_or_else(no_workflow)
+    let changed = hub.workflow_change(&store, &id, &change).map_err(|e| ApiErr::bad(e.to_string()))?;
+    // Switching it on or off, or rewriting it, is the person's own look
+    // at a workflow somebody else made.
+    match changed {
+        Some(info) if info.made_by != "person" && info.reviewed_at == 0 && (change.enabled.is_some() || change.def.is_some()) => {
+            store.workflow_reviewed(&id)?;
+            hub.workflow_info(&store, &id)?.map(Json).ok_or_else(no_workflow)
+        }
+        other => other.map(Json).ok_or_else(no_workflow),
+    }
 }
 
 async fn workflow_remove(

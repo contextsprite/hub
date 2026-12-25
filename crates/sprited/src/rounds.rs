@@ -100,6 +100,9 @@ pub fn set(store: &Store, rounds: &Rounds) -> Result<Rounds, String> {
     Ok(kept)
 }
 
+/// What the log says of a suggestion whose workflow went on at once.
+const ON_BY_ITSELF: &str = "Its workflow was simple and reads little, so it was switched on; review it under Workflows.";
+
 fn number(store: &Store, key: &str) -> Option<u64> {
     store.meta(key).ok().flatten().and_then(|n| n.parse().ok())
 }
@@ -410,15 +413,17 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     let suggests = settings(&store).suggests();
     let before = store.model_call_latest();
     let suggested: Mutex<String> = Mutex::new(String::new());
+    let on: Mutex<bool> = Mutex::new(false);
     let suggest = {
-        let (hub, store, suggested) = (hub.clone(), store.clone(), &suggested);
+        let (hub, store, suggested, on, person) = (hub.clone(), store.clone(), &suggested, &on, person_id.to_string());
         move |title: &str, text: &str, workflow: Option<&serde_json::Value>| -> Result<String, String> {
             let mut made = suggested.lock().unwrap();
             if !made.is_empty() {
                 return Err("you already made a suggestion in this round; one is enough".into());
             }
-            let kept = crate::suggestions::make(&hub, &store, title, text, workflow)?;
+            let kept = crate::suggestions::make(&hub, &person, &store, title, text, workflow)?;
             *made = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            *on.lock().unwrap() = kept.starts_with("Switched on");
             Ok(kept)
         }
     };
@@ -447,11 +452,15 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
     let thread = told.lock().unwrap().clone();
     // What it suggested is in the log with the round that suggested it.
     let suggested = suggested.lock().unwrap().clone();
+    let on = *on.lock().unwrap();
     let with = |said: &str| {
         if suggested.is_empty() {
             said.to_string()
         } else {
-            format!("{said}\n\nSuggested: “{suggested}”. It waits for your yes or no.")
+            format!(
+                "{said}\n\nSuggested: “{suggested}”. {}",
+                if on { ON_BY_ITSELF } else { "It waits for your yes or no." }
+            )
         }
     };
     match answer {

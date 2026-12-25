@@ -162,6 +162,45 @@ pub struct ApprovalRow {
     pub answered_at: u64,
 }
 
+/// Who made a workflow that the person did not make themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Made<'a> {
+    /// `assistant`, `sprite`, `plugin` or `builtin`.
+    pub by: &'a str,
+    /// The assistant's name, or the plugin's id.
+    pub name: &'a str,
+    /// For Sprite's own: why, in one line.
+    pub reason: &'a str,
+    /// For Sprite's own: the suggestion it came from, and its title.
+    pub suggestion: &'a str,
+    pub suggestion_title: &'a str,
+}
+
+impl<'a> Made<'a> {
+    pub fn assistant(name: &'a str) -> Self {
+        Made {
+            by: "assistant",
+            name,
+            ..Made::default()
+        }
+    }
+}
+
+/// Who may have made a workflow.
+pub const MAKERS: [&str; 5] = ["person", "assistant", "sprite", "plugin", "builtin"];
+
+/// Who made a workflow, in words.
+pub fn maker_words(made_by: &str, name: &str) -> String {
+    match made_by {
+        "assistant" if name.is_empty() => "an assistant".into(),
+        "assistant" => format!("the assistant {name}"),
+        "sprite" => "Sprite by itself".into(),
+        "plugin" => format!("the plugin {name}"),
+        "builtin" => "built in".into(),
+        _ => "you".into(),
+    }
+}
+
 /// Something a round suggested it could do for the person.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Suggestion {
@@ -292,6 +331,22 @@ impl Store {
                 "ALTER TABLE workflows ADD COLUMN written_by TEXT NOT NULL DEFAULT '';
                  ALTER TABLE workflows ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE workflows ADD COLUMN replaces TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        // Stores made before a workflow said who made it. The rule for
+        // the workflows already there: one with no assistant's name was
+        // made by the person; one with a name by that assistant. The box
+        // never installed one of its own, so none is built in. None is
+        // marked reviewed: what an assistant made shows once for review.
+        if conn.prepare("SELECT made_by FROM workflows LIMIT 0").is_err() {
+            conn.execute_batch(
+                "ALTER TABLE workflows ADD COLUMN made_by TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE workflows ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE workflows ADD COLUMN suggestion TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE workflows ADD COLUMN suggestion_title TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE workflows ADD COLUMN by_itself INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE workflows ADD COLUMN reviewed_at INTEGER NOT NULL DEFAULT 0;
+                 UPDATE workflows SET made_by = CASE WHEN written_by = '' THEN 'person' ELSE 'assistant' END;",
             )?;
         }
         // Stores made before the log kept what was sent.
@@ -1946,9 +2001,11 @@ impl Store {
     /// How many rounds the box began since a moment.
     pub fn decisions_since(&self, at: u64) -> u64 {
         self.db()
-            .query_row("SELECT count(*) FROM decisions WHERE at >= ?1 AND why != 'answer'", [at as i64], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM decisions WHERE at >= ?1 AND why NOT IN ('answer', 'switched_on', 'review')",
+                [at as i64],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap_or(0) as u64
     }
 
@@ -2041,11 +2098,13 @@ impl Store {
         );
     }
 
-    /// Keep a workflow, or a new version of it. Returns its version.
+    /// Keep a workflow the person made, or a new version of any
+    /// workflow. Returns its version. This and `workflow_propose` are the
+    /// only two places a workflow is written, and both say who made it.
     pub fn workflow_put(&self, id: &str, def: &str) -> Result<u32> {
         let db = self.db();
         db.execute(
-            "INSERT INTO workflows (id, def, created_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO workflows (id, def, created_at, made_by) VALUES (?1, ?2, ?3, 'person')
              ON CONFLICT (id) DO UPDATE SET def = ?2, version = version + 1",
             rusqlite::params![id, def, crate::now() as i64],
         )?;
@@ -2065,13 +2124,28 @@ impl Store {
         Ok(version)
     }
 
-    /// Keep a workflow an assistant wrote. It is off, and waits for the
-    /// person's yes.
-    pub fn workflow_propose(&self, id: &str, def: &str, written_by: &str, replaces: &str) -> Result<()> {
+    /// Keep a workflow somebody other than the person made: an
+    /// assistant, Sprite, a plugin, or the box as built. It is off, and
+    /// waits for the person's yes.
+    pub fn workflow_propose(&self, id: &str, def: &str, made: &Made, replaces: &str) -> Result<()> {
+        if made.by == "person" || !MAKERS.contains(&made.by) {
+            anyhow::bail!("a workflow says who made it: an assistant, Sprite, a plugin, or built in");
+        }
         let db = self.db();
         db.execute(
-            "INSERT INTO workflows (id, def, enabled, created_at, written_by, waiting, replaces) VALUES (?1, ?2, 0, ?3, ?4, 1, ?5)",
-            rusqlite::params![id, def, crate::now() as i64, written_by, replaces],
+            "INSERT INTO workflows (id, def, enabled, created_at, written_by, waiting, replaces, made_by, reason, suggestion, suggestion_title)
+             VALUES (?1, ?2, 0, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                id,
+                def,
+                crate::now() as i64,
+                made.name,
+                replaces,
+                made.by,
+                made.reason,
+                made.suggestion,
+                made.suggestion_title
+            ],
         )?;
         db.execute(
             "INSERT INTO workflow_versions (id, version, def) VALUES (?1, 1, ?2)",
@@ -2101,6 +2175,29 @@ impl Store {
             rusqlite::params![id, enabled as i64],
         )?;
         self.changed("workflow", id, "put");
+        Ok(n > 0)
+    }
+
+    /// The box switched a workflow on without the person's yes.
+    pub fn workflow_by_itself(&self, id: &str) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE workflows SET enabled = 1, waiting = 0, replaces = '', by_itself = 1 WHERE id = ?1",
+            [id],
+        )?;
+        self.changed("workflow", id, "put");
+        Ok(n > 0)
+    }
+
+    /// The person has looked at a workflow somebody else made. False:
+    /// there is no such workflow, or it was reviewed already.
+    pub fn workflow_reviewed(&self, id: &str) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE workflows SET reviewed_at = ?2 WHERE id = ?1 AND reviewed_at = 0",
+            rusqlite::params![id, crate::now() as i64],
+        )?;
+        if n > 0 {
+            self.changed("workflow", id, "put");
+        }
         Ok(n > 0)
     }
 
@@ -2172,7 +2269,8 @@ impl Store {
             "SELECT w.id, w.def, w.enabled, w.created_at,
                     (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id),
                     (SELECT count(*) FROM workflow_runs r WHERE r.workflow_id = w.id AND r.ended_at = 0),
-                    w.written_by, w.waiting, w.replaces, w.version
+                    w.written_by, w.waiting, w.replaces, w.version,
+                    w.made_by, w.reason, w.suggestion, w.suggestion_title, w.by_itself, w.reviewed_at
              FROM workflows w ORDER BY w.created_at, w.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2187,11 +2285,23 @@ impl Store {
                 r.get::<_, i64>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, u32>(9)?,
+                (
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, i64>(14)?,
+                    r.get::<_, i64>(15)?,
+                ),
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, def, enabled, created_at, runs, active, written_by, waiting, replaces, version) = row?;
+            let (id, def, enabled, created_at, runs, active, written_by, waiting, replaces, version, made) = row?;
+            let (made_by, reason, suggestion, suggestion_title, by_itself, reviewed_at) = made;
+            // A row that says nothing was written before workflows said
+            // who made them, by the person.
+            let made_by = if made_by.is_empty() { "person".to_string() } else { made_by };
             let def: serde_json::Value = serde_json::from_str(&def)?;
             out.push(WorkflowInfo {
                 id,
@@ -2202,6 +2312,13 @@ impl Store {
                 created_at: created_at as u64,
                 runs: runs as u64,
                 active: active as u64,
+                maker: maker_words(&made_by, &written_by),
+                made_by,
+                reason,
+                suggestion,
+                suggestion_title,
+                by_itself: by_itself != 0,
+                reviewed_at: reviewed_at as u64,
                 written_by,
                 waiting: waiting != 0,
                 replaces,
