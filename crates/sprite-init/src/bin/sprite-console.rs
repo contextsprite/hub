@@ -30,21 +30,25 @@ fn main() -> ExitCode {
     let counter = baseline_counter(Path::new(&baseline), &keys).max(var("SPRITE_RELEASE_COUNTER", "0").parse().unwrap_or(0));
 
     let mut command;
+    // What is being run, for the message if it cannot be.
+    let running;
     // Held until this process becomes the release: it runs from this descriptor.
     let _memory;
     match installed(&current, &keys, counter).and_then(|bytes| memory_file(&bytes).ok()) {
         Some(file) => {
             command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
             command.arg0("sprited");
+            running = current.join("sprited").display().to_string();
             _memory = Some(file);
         }
         None => {
             command = Command::new(&baseline);
+            running = baseline;
             _memory = None;
         }
     }
     let e = command.args(args).exec();
-    eprintln!("sprited: cannot run {baseline}: {e}");
+    eprintln!("sprited: cannot run {running}: {e}");
     ExitCode::from(126)
 }
 
