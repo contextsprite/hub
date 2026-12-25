@@ -44,14 +44,43 @@ device. They talk to the running box over a socket in its data folder
 (`console.sock`, for the box's account only); none of it is on the network.
 
 ```sh
-podman exec sprite /usr/lib/sprite/sprited devices               # the person's devices and their ids
-podman exec sprite /usr/lib/sprite/sprited remove-device <id>    # take a lost one off: it can do nothing more
-podman exec sprite /usr/lib/sprite/sprited join-code             # a code and link that let one new device in
+podman exec sprite sprited devices               # the person's devices and their ids
+podman exec sprite sprited remove-device <id>    # take a lost one off: it can do nothing more
+podman exec sprite sprited join-code             # a code and link that let one new device in
+podman exec sprite sprited --version             # which sprited that is; it starts nothing
 ```
 
-The same with `docker exec`. The image must itself be of a version that has
-these commands: a box that updated itself still has its old `sprited` at
-that path in the image, and an older one does not know them. Outside a container, run `sprited` with the
+With Docker it is `docker exec <container> sprited join-code`, and so on.
+The command runs inside the container: there is no `sprited` on the host.
+It runs the release the box runs, also after the box has updated itself.
+
+An image from 0.2.13 or before has no `sprited` on its path, and an update
+from the app does not add one: it swaps only the box's own program. The
+installed release is `/data/updates/current/sprited`, but it cannot be run
+from there: only the box's account may read it and nobody may execute it.
+Replacing the image is the lasting fix. Until then, copy the release out and
+run the copy in a container of its own, from the same image, as the box's
+account, with the box's data and no network:
+
+```sh
+podman cp sprite:/data/updates/current/sprited ./sprited-current
+chmod 755 ./sprited-current
+podman run --rm --network none --user 65532:65532 \
+  -v sprite-data:/data -v "$PWD/sprited-current:/sprited-current:ro" \
+  --entrypoint /sprited-current <image> join-code
+```
+
+With Docker it is the same with `docker cp <container>:...` and `docker run`.
+`<image>` is the image the box was started from and `sprite-data` the volume
+that holds its data. The copy is stale after the box's next update: copy it
+out again then.
+
+A box that has never updated has no such file; there the image's own is
+`/usr/lib/sprite/sprited`, which knows these commands from 0.2.12 on. Do
+not run one older than that with anything after its name: it does not know
+the commands and tries to start a second box.
+
+Outside a container, run `sprited` with the
 same `SPRITE_DATA` and as the same account as the box. With several people
 on the box, name the one meant by id: `sprited devices <person-id>` (run
 it without one to see the ids).

@@ -358,3 +358,51 @@ async fn one_device_lost_with_ask_first_on_comes_back_in_through_the_console() {
         [("New Mac", "code")]
     );
 }
+
+/// What is in a folder, by name.
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn version_help_and_a_mistake_print_and_exit_without_starting_a_box() {
+    let dir = tempfile::tempdir().unwrap();
+    // The port a box would take is taken: one that tried to start would
+    // say so and fail, and one that got another port would not come back.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(SPRITED)
+            .args(args)
+            .env("SPRITE_DATA", dir.path())
+            .env("SPRITE_LISTEN", taken.local_addr().unwrap().to_string())
+            .output()
+            .expect("run sprited");
+        assert_eq!(names(dir.path()), Vec::<String>::new(), "{args:?} left something in the data folder");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    for flag in ["--version", "-V"] {
+        assert_eq!(run(&[flag]), (0, format!("sprited {}\n", env!("CARGO_PKG_VERSION")), String::new()), "{flag}");
+    }
+    for flag in ["--help", "-h", "help"] {
+        let (code, out, err) = run(&[flag]);
+        assert_eq!((code, err.as_str()), (0, ""), "{flag}: {out}");
+        for word in ["sprited devices", "sprited remove-device", "sprited join-code", "sprited --version"] {
+            assert!(out.contains(word), "{flag} does not mention {word}: {out}");
+        }
+    }
+    for wrong in [&["--verison"][..], &["-x"], &["start"], &["--version", "extra"], &["remove-device"], &[""]] {
+        let (code, out, err) = run(wrong);
+        assert_eq!((code, out.as_str()), (2, ""), "{wrong:?}: {err}");
+        assert!(err.starts_with("sprited: not a command: "), "{wrong:?}: {err}");
+        assert!(err.contains("sprited join-code"), "{wrong:?} got no usage: {err}");
+        assert!(!err.contains("in use") && !err.contains("listening"), "{wrong:?} went on to start a box: {err}");
+    }
+}

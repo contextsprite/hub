@@ -38,6 +38,8 @@ const USAGE: &str = "Run on the box's own machine, as the box's account, while t
   sprited devices [PERSON]     list a person's devices
   sprited remove-device ID     take a lost device off: it can do nothing more
   sprited join-code [PERSON]   print a code that lets a new device in
+  sprited --version            print which sprited this is
+  sprited --help               print this
 PERSON is a person's id, or their name while their data is open. It may be
 left out when the box has one person. Without a command, sprited is the box.";
 
@@ -364,12 +366,21 @@ pub fn command(args: &[String]) -> i32 {
             person: String::new(),
             device: arg(1),
         },
-        ("help" | "--help" | "-h", _) => {
+        // These two ask the box nothing: they open and connect to nothing.
+        ("--version" | "-V", 1) => {
+            println!("sprited {}", env!("CARGO_PKG_VERSION"));
+            return 0;
+        }
+        ("help" | "--help" | "-h", 1) => {
             println!("{USAGE}");
             return 0;
         }
+        // Anything else is refused here; it never goes on to start a box.
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!(
+                "sprited: not a command: {}\n{USAGE}",
+                args.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(" ")
+            );
             return 2;
         }
     };

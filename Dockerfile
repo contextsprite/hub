@@ -9,12 +9,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p sprited -p sprite-init \
  && mkdir -p /out/data \
- && cp target/release/sprited target/release/sprite-init /out/
+ && cp target/release/sprited target/release/sprite-init target/release/sprite-console /out/
 FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.source="https://github.com/contextsprite/hub" \
       org.opencontainers.image.description="The ContextSprite box: your notes and context on a computer you own, with MCP for assistants."
 COPY --from=build /out/sprite-init /usr/bin/sprite-init
 COPY --from=build /out/sprited /usr/lib/sprite/sprited
+# `sprited` on the PATH is the console: it runs a command with the release
+# the box runs, which after an update is the one in the data folder.
+COPY --from=build /out/sprite-console /usr/bin/sprited
 # The keys a release must be signed by, and where the box looks for one.
 COPY deploy/release.keys /usr/lib/sprite/release.keys
 # The data folder holds the encrypted databases, the box's certificate, and

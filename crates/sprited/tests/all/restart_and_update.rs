@@ -322,6 +322,47 @@ async fn an_update_locks_nobody_and_a_broken_one_rolls_back() {
     assert_eq!(state_of(&phone).await, (BoxState::Ready, "Samira".to_string()), "the update locked nobody");
     assert_eq!(update_state(&phone).await.unwrap().running, "0.1.1-test");
 
+    // ---- `sprited` on the image's PATH runs the installed release ----
+    // The image's own is given as one that cannot run, to tell them apart.
+    let wrapper = |data: &Path, baseline: &str, args: &[&str]| {
+        let out = std::process::Command::new(sibling(SPRITED, "sprite-console"))
+            .args(args)
+            .env("SPRITE_DATA", data)
+            .env("SPRITE_SPRITED", baseline)
+            .env("SPRITE_RELEASE_KEYS", &keys_file)
+            .output()
+            .expect("run the wrapper");
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // The release cannot be run from where it lies, so the wrapper cannot
+    // have run it by its path: it loads it as sprite-init does.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join("updates/current/sprited")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the installed release is not executable");
+    }
+    let version = format!("sprited {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(wrapper(&data, "/nowhere/sprited", &["--version"]), (0, version.clone()));
+    let (code, out) = wrapper(&data, "/nowhere/sprited", &["devices"]);
+    assert!(code == 0 && out.contains("Samira"), "the console of the box that runs: {code} {out}");
+    // Without a command it shows the usage; it never starts a second box.
+    let (code, out) = wrapper(&data, "/nowhere/sprited", &[]);
+    assert!(code == 0 && out.contains("sprited join-code"), "{code} {out}");
+    // No release installed, or one that does not check out: the image's.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(other.join("updates/current")).unwrap();
+    assert_eq!(wrapper(&other, SPRITED, &["--version"]), (0, version.clone()));
+    for file in std::fs::read_dir(data.join("updates/current")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), other.join("updates/current").join(file.file_name())).unwrap();
+    }
+    assert_eq!(wrapper(&other, "/nowhere/sprited", &["--version"]), (0, version.clone()), "a whole copy runs");
+    let mut bytes = std::fs::read(other.join("updates/current/sprited")).unwrap();
+    bytes.push(0);
+    std::fs::write(other.join("updates/current/sprited"), bytes).unwrap();
+    assert_eq!(wrapper(&other, "/nowhere/sprited", &["--version"]).0, 126, "a changed release is not run");
+    assert_eq!(wrapper(&other, SPRITED, &["--version"]), (0, version));
+
     // ---- a release that stops as soon as it starts ----
     releases.publish("0.1.2-broken", 2, &broken, &releases.secret);
     let (last, took) = install(&phone, "0.1.2-broken").await;
