@@ -426,19 +426,51 @@ impl Runtime {
 
 // ---- the connection a connector is handed ----
 
-impl<T> connection::HostWithStore<T> for SpriteHost {
-    async fn open(accessor: &Accessor<T, Self>, host: String, port: u16, outgoing: StreamReader<u8>) -> wasmtime::Result<Result<StreamReader<u8>, String>> {
+/// How a connection is made: with TLS, or without it to a thing at home.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Tls,
+    Home,
+}
+
+/// The box's end of a connection a connector asks for, if it may have it.
+async fn connect(grants: &Grants, way: Way, host: &str, port: u16) -> Result<(Reader, Writer), String> {
+    let name = format!("{host}:{port}");
+    let among = |list: &[String]| list.iter().any(|h| h.eq_ignore_ascii_case(&name));
+    if !among(&grants.hosts) {
+        return Err(format!("this connector is not allowed to reach {name}"));
+    }
+    let at_home = among(&grants.home);
+    if way == Way::Home && !at_home {
+        return Err(format!("{name} is not a thing at home; it is reached with TLS only"));
+    }
+    // Something at home is at a home network's address, wherever its name
+    // leads, and the address that was checked is the one connected to.
+    let to = if at_home && !grants.plain {
+        home_address(host, port).await?
+    } else {
+        Vec::new()
+    };
+    dial(host, port, &to, way == Way::Home || grants.plain)
+        .await
+        .map_err(|e| format!("could not connect to {name}: {e}"))
+}
+
+impl SpriteHost {
+    async fn hand_over<T>(
+        accessor: &Accessor<T, Self>,
+        way: Way,
+        host: String,
+        port: u16,
+        outgoing: StreamReader<u8>,
+    ) -> wasmtime::Result<Result<StreamReader<u8>, String>> {
         let (grants, ledger) = accessor.with(|mut access| {
             let ctx = access.get();
             (ctx.grants.clone(), ctx.ledger.clone())
         });
-        let name = format!("{host}:{port}");
-        if !grants.hosts.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
-            return Ok(Err(format!("this connector is not allowed to reach {name}")));
-        }
-        let (reader, writer) = match dial(&host, port, grants.plain).await {
+        let (reader, writer) = match connect(&grants, way, &host, port).await {
             Ok(pair) => pair,
-            Err(e) => return Ok(Err(format!("could not connect to {name}: {e}"))),
+            Err(said) => return Ok(Err(said)),
         };
         accessor.with(|mut access| {
             outgoing.pipe(
@@ -452,6 +484,21 @@ impl<T> connection::HostWithStore<T> for SpriteHost {
             let incoming = StreamReader::new(&mut access, Incoming { rx: reader, ledger })?;
             Ok(Ok(incoming))
         })
+    }
+}
+
+impl<T> connection::HostWithStore<T> for SpriteHost {
+    async fn open(accessor: &Accessor<T, Self>, host: String, port: u16, outgoing: StreamReader<u8>) -> wasmtime::Result<Result<StreamReader<u8>, String>> {
+        Self::hand_over(accessor, Way::Tls, host, port, outgoing).await
+    }
+
+    async fn open_home(
+        accessor: &Accessor<T, Self>,
+        host: String,
+        port: u16,
+        outgoing: StreamReader<u8>,
+    ) -> wasmtime::Result<Result<StreamReader<u8>, String>> {
+        Self::hand_over(accessor, Way::Home, host, port, outgoing).await
     }
 }
 
@@ -561,8 +608,8 @@ fn on_vpn(to: std::net::IpAddr) -> bool {
 }
 
 /// That a thing at home is where it should be: every address its name
-/// has is on a home network, or on the VPN the box is on.
-async fn home_address(host: &str, port: u16) -> Result<(), String> {
+/// has is on a home network, or on the VPN the box is on. Gives them.
+async fn home_address(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
     let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| format!("nothing called {host} was found on your network"))?
@@ -582,7 +629,7 @@ async fn home_address(host: &str, port: u16) -> Result<(), String> {
             return Err(format!("{host} has a VPN address, but your box is not on a VPN"));
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Where a website is, if every address it has is a public one.
@@ -719,11 +766,25 @@ impl http::Host for Ctx {}
 type Reader = Pin<Box<dyn AsyncRead + Send + Sync>>;
 type Writer = Pin<Box<dyn AsyncWrite + Send + Sync>>;
 
-async fn dial(host: &str, port: u16, plain: bool) -> std::io::Result<(Reader, Writer)> {
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(20), tokio::net::TcpStream::connect((host, port)))
+/// Connect to `to` if addresses are given, else to wherever the name leads.
+async fn dial(host: &str, port: u16, to: &[std::net::SocketAddr], plain: bool) -> std::io::Result<(Reader, Writer)> {
+    let connecting = async {
+        if to.is_empty() {
+            tokio::net::TcpStream::connect((host, port)).await
+        } else {
+            tokio::net::TcpStream::connect(to).await
+        }
+    };
+    let tcp = tokio::time::timeout(std::time::Duration::from_secs(20), connecting)
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"))??;
     tcp.set_nodelay(true).ok();
+    // A connection that only listens would never notice that the other
+    // side is gone, as after a power cut: ask now and then.
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(20));
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive).ok();
     if plain {
         let (r, w) = tokio::io::split(tcp);
         return Ok((Box::pin(r), Box::pin(w)));
@@ -863,7 +924,7 @@ impl<T> files::HostWithStore<T> for SpriteHost {
     async fn put(accessor: &Accessor<T, Self>, name: String, body: Vec<u8>) -> wasmtime::Result<Result<Kept, String>> {
         let (allowed, backend) = accessor.with(|mut access| {
             let ctx = access.get();
-            (ctx.grants.writes.iter().any(|kind| kind == "file"), ctx.backend.clone())
+            (ctx.grants.writes.iter().any(|kind| kind == "file" || kind == "picture"), ctx.backend.clone())
         });
         if !allowed {
             return Ok(Err("this connector is not allowed to hand over files".into()));
@@ -981,6 +1042,26 @@ mod home_tests {
         for ip in ["100.63.255.255", "100.128.0.1", "127.0.0.1", "::1", "192.0.2.1", "2001:db8::1"] {
             assert!(!home(ip) && !vpn(ip), "{ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn without_tls_only_a_thing_at_home_is_reached() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let here = format!("127.0.0.1:{port}");
+        let grants = |home: bool, plain: bool| super::Grants {
+            hosts: vec![here.clone()],
+            home: if home { vec![here.clone()] } else { Vec::new() },
+            plain,
+            ..Default::default()
+        };
+        let said = async |g: super::Grants, port: u16| super::connect(&g, super::Way::Home, "127.0.0.1", port).await.err();
+        // A host the manifest does not call a thing at home, one it does not
+        // name at all, and one that is not at a home network's address.
+        assert!(said(grants(false, false), port).await.unwrap().contains("not a thing at home"));
+        assert!(said(grants(true, false), port.wrapping_add(1)).await.unwrap().contains("not allowed"));
+        assert!(said(grants(true, false), port).await.is_some());
+        assert_eq!(said(grants(true, true), port).await, None);
     }
 
     #[test]

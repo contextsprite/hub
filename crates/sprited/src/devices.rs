@@ -413,7 +413,7 @@ impl Hub {
         let _ = store.set_device_name(device_id, name);
         let text = format!("{name} asks to join through iCloud. Allow it only if that is you. Unanswered, it is turned away after ten minutes.");
         let choices = ["allow".to_string(), "refuse".to_string()];
-        let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &run, &choices, None) else {
+        let Ok(seq) = store.notice_ask("Allow a new device?", &text, "sprite", &run, &choices, None, "") else {
             return;
         };
         // The device is listed before its question is written. An answer

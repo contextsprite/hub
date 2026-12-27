@@ -132,6 +132,18 @@ async fn a_parcel_in_the_mail_is_followed_to_the_door() {
     let told = notices.iter().find(|n| n.title == coming).unwrap();
     assert_eq!(told.text, "Between 10:00 and 14:00, with DHL.");
 
+    // The person is done with a notice: it leaves the list, the other stays.
+    assert_eq!(phone.send("DELETE", &format!("/v1/notices/{}", told.seq), None).await.0, 200);
+    let left: Vec<Notice> = phone.get("/v1/notices").await;
+    assert!(left.iter().all(|n| n.seq != told.seq) && left.len() == notices.len() - 1, "{left:?}");
+
+    // The carrier says so; whether it is really there is for the person to
+    // say. This home has no doorbell to look at.
+    let came = notices.iter().find(|n| n.title.starts_with("Delivered")).unwrap();
+    assert!(came.text.ends_with("Do you have it?"), "{}", came.text);
+    assert_eq!(came.choices, ["yes", "no"]);
+    let _: WfRun = phone.post(&format!("/v1/runs/{}/reply", came.run), json!({ "word": "yes" })).await;
+
     // Nothing is on the way any more, and the run is over.
     let cards = until(
         "the card to empty",
@@ -143,11 +155,6 @@ async fn a_parcel_in_the_mail_is_followed_to_the_door() {
     let tracking: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", tracking.id)).await;
     assert_eq!(tracking.recent.len(), 1, "one parcel, one run, however often its record changed");
     assert_eq!(tracking.recent[0].outcome, "done");
-
-    // The person is done with a notice: it leaves the list, the other stays.
-    assert_eq!(phone.send("DELETE", &format!("/v1/notices/{}", told.seq), None).await.0, 200);
-    let left: Vec<Notice> = phone.get("/v1/notices").await;
-    assert!(left.iter().all(|n| n.seq != told.seq) && left.len() == notices.len() - 1, "{left:?}");
 }
 
 /// A model for a shop that gives no tracking code: it names the parcel

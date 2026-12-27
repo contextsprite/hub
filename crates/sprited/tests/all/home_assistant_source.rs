@@ -121,7 +121,10 @@ async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     // It is listed as a source though it brings nothing in, with its tool.
     let listed = agent.call("sources", json!({})).await;
     assert_eq!(listed["sources"][0]["kind"], "Home Assistant", "{listed}");
-    assert_eq!(listed["sources"][0]["tools"], json!(["home-assistant_status"]), "{listed}");
+    let tools = listed["sources"][0]["tools"].as_array().unwrap();
+    assert!(tools.contains(&json!("home-assistant_status")), "{listed}");
+    // What does things is not shared with one that may only read.
+    assert!(!tools.contains(&json!("home-assistant_control")), "{listed}");
     let all = agent.call("home-assistant_status", json!({})).await;
     let things = all["things"].as_array().unwrap();
     assert_eq!(things.len(), 3, "{all}");
@@ -133,8 +136,9 @@ async fn the_home_is_read_a_light_goes_on_and_the_door_waits_for_a_yes() {
     // An assistant whose list of tools is older than this source still
     // reaches it: by name, with the same answer and the same limits.
     let about = agent.call("schema", json!({})).await;
-    assert_eq!(about["tools_from_sources"][0]["tool"], "home-assistant_status", "{about}");
-    assert!(about["tools_from_sources"][0]["takes"]["properties"]["area"].is_object(), "{about}");
+    let mut tools = about["tools_from_sources"].as_array().unwrap().iter();
+    let status = tools.find(|t| t["tool"] == "home-assistant_status").expect("the status tool");
+    assert!(status["takes"]["properties"]["area"].is_object(), "{about}");
     assert!(about["tools_note"].as_str().unwrap().contains("use_tool"), "{about}");
     let by_name = agent
         .call("use_tool", json!({ "tool": "home-assistant_status", "args": { "kind": "climate" } }))

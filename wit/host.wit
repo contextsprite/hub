@@ -10,6 +10,10 @@ interface connection {
     /// sends; the result is what the other side sends back. Dropping both
     /// streams closes the connection.
     open: async func(host: string, port: u16, outgoing: stream<u8>) -> result<stream<u8>, string>;
+    /// The same without TLS, to a thing in the person's own home, such as
+    /// a home hub: only a host the manifest names with `home:`, and only
+    /// at an address on a home network or the person's VPN.
+    open-home: async func(host: string, port: u16, outgoing: stream<u8>) -> result<stream<u8>, string>;
 }
 
 /// Web requests to the hosts the connector's manifest names. The box makes
@@ -68,7 +72,9 @@ interface files {
         /// What the box made of it, in a sentence.
         about: string,
     }
-    /// Hand over one file. Only for a connector whose manifest writes `file`.
+    /// Hand over one file. Only for a connector whose manifest writes
+    /// `file`, or `picture`: then it is a picture for a notice, such as
+    /// who rang, and the box keeps it a week.
     put: async func(name: string, body: list<u8>) -> result<kept, string>;
 }
 

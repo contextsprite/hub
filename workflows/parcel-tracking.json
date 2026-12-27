@@ -4,10 +4,18 @@
     "parcel": {
       "item": "parcel",
       "where": {
-        "field": "delivered",
-        "op": "exists",
-        "value": false
+        "not": {
+          "field": "delivered",
+          "op": "eq",
+          "value": "yes"
+        }
       }
+    },
+    "yes": {
+      "reply": "yes"
+    },
+    "no": {
+      "reply": "no"
     }
   },
   "start": {
@@ -35,11 +43,29 @@
     "coming": {
       "items": "parcel",
       "where": {
-        "field": "delivered",
-        "op": "exists",
-        "value": false
+        "not": {
+          "field": "delivered",
+          "op": "eq",
+          "value": "yes"
+        }
       },
       "limit": 20
+    },
+    "mine": {
+      "items": "parcel",
+      "where": {
+        "field": "key",
+        "op": "eq",
+        "value": "{key}"
+      },
+      "limit": 1
+    },
+    "door": {
+      "tool": "home-assistant.door",
+      "args": {
+        "hours": 6
+      },
+      "optional": true
     }
   },
   "templates": {
@@ -130,7 +156,7 @@
             "op": "eq",
             "value": true
           },
-          "target": "DELIVERED"
+          "target": "SCANNED"
         },
         {
           "if": {
@@ -208,7 +234,7 @@
             "op": "eq",
             "value": true
           },
-          "target": "DELIVERED"
+          "target": "SCANNED"
         },
         {
           "if": {
@@ -384,13 +410,43 @@
       ]
     },
     "BY_MAIL": {
+      "after": [
+        {
+          "delay": "30m",
+          "do": [
+            {
+              "read": [
+                "mine"
+              ]
+            }
+          ],
+          "repeat": {
+            "every": "30m"
+          }
+        }
+      ],
+      "checks": [
+        {
+          "if": {
+            "field": "mine.0.delivered",
+            "op": "eq",
+            "value": "yes"
+          },
+          "target": "MAILED"
+        }
+      ],
       "stale": {
         "after": "14d",
         "target": "GONE"
       }
     },
-    "DELIVERED": {
+    "SCANNED": {
       "entry": [
+        {
+          "set": {
+            "said": "{carrier} says: {live.status}."
+          }
+        },
         {
           "record": "parcel",
           "key": "{key}",
@@ -399,13 +455,33 @@
             "delivered": "yes",
             "status": "{live.status}"
           }
-        },
+        }
+      ],
+      "always": [
         {
-          "tell": "Delivered: {what}",
-          "text": "{carrier} says: {live.status}."
-        },
+          "target": "DELIVERED"
+        }
+      ]
+    },
+    "MAILED": {
+      "entry": [
+        {
+          "set": {
+            "said": "The mail about it says so."
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "DELIVERED"
+        }
+      ]
+    },
+    "DELIVERED": {
+      "entry": [
         {
           "read": [
+            "mine",
             "coming"
           ]
         },
@@ -413,8 +489,231 @@
           "show": "Parcels",
           "headline": "{coming.count} on the way",
           "template": "list"
+        },
+        {
+          "read": [
+            "door"
+          ]
         }
       ],
+      "always": [
+        {
+          "if": {
+            "field": "mine.0.received",
+            "op": "eq",
+            "value": "yes"
+          },
+          "target": "DONE"
+        },
+        {
+          "if": {
+            "field": "mine.0.asked",
+            "op": "eq",
+            "value": "yes"
+          },
+          "target": "ASKED"
+        },
+        {
+          "if": {
+            "all": [
+              {
+                "field": "door.knows",
+                "op": "eq",
+                "value": "yes"
+              },
+              {
+                "field": "door.quiet",
+                "op": "eq",
+                "value": "yes"
+              }
+            ]
+          },
+          "target": "NOBODY"
+        },
+        {
+          "if": {
+            "field": "door.knows",
+            "op": "eq",
+            "value": "yes"
+          },
+          "target": "SOMEONE"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "NOBODY": {
+      "entry": [
+        {
+          "tell": "Delivered: {what}",
+          "text": "{said} Nobody was seen at the front door in the last 6 hours. Do you have it?",
+          "choices": [
+            "yes",
+            "no"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "yes",
+          "target": "HAVE"
+        },
+        {
+          "event": "no",
+          "target": "NOT_HERE"
+        }
+      ],
+      "stale": {
+        "after": "2d",
+        "target": "DONE"
+      }
+    },
+    "SOMEONE": {
+      "entry": [
+        {
+          "set": {
+            "seen": {
+              "from": "door.last_at",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "tell": "Delivered: {what}",
+          "text": "{said} At {seen.time} {door.last} at the front door. Do you have it?",
+          "choices": [
+            "yes",
+            "no"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "yes",
+          "target": "HAVE"
+        },
+        {
+          "event": "no",
+          "target": "NOT_HERE"
+        }
+      ],
+      "stale": {
+        "after": "2d",
+        "target": "DONE"
+      }
+    },
+    "ASK": {
+      "entry": [
+        {
+          "tell": "Delivered: {what}",
+          "text": "{said} Do you have it?",
+          "choices": [
+            "yes",
+            "no"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "yes",
+          "target": "HAVE"
+        },
+        {
+          "event": "no",
+          "target": "NOT_HERE"
+        }
+      ],
+      "stale": {
+        "after": "2d",
+        "target": "DONE"
+      }
+    },
+    "ASKED": {
+      "entry": [
+        {
+          "tell": "Delivered: {what}",
+          "text": "{said}"
+        }
+      ],
+      "final": true
+    },
+    "HAVE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "fields": {
+            "received": "yes"
+          }
+        }
+      ],
+      "final": true
+    },
+    "NOT_HERE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "fields": {
+            "received": "no"
+          }
+        },
+        {
+          "tell": "Not here yet: {what}",
+          "text": "It may be with a neighbour or somewhere near the door. I will ask again tomorrow."
+        }
+      ],
+      "after": [
+        {
+          "delay": "1d",
+          "target": "AGAIN"
+        }
+      ]
+    },
+    "AGAIN": {
+      "entry": [
+        {
+          "tell": "Did it turn up? {what}",
+          "text": "{said}",
+          "choices": [
+            "yes",
+            "no"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "yes",
+          "target": "HAVE"
+        },
+        {
+          "event": "no",
+          "target": "ASK_THE_SHOP"
+        }
+      ],
+      "stale": {
+        "after": "2d",
+        "target": "DONE"
+      }
+    },
+    "ASK_THE_SHOP": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{key}",
+          "fields": {
+            "status": "not received"
+          }
+        },
+        {
+          "tell": "Time to ask the shop: {what}",
+          "text": "It was marked as delivered and you do not have it. The shop has to sort that out with the carrier."
+        }
+      ],
+      "final": true
+    },
+    "DONE": {
       "final": true
     },
     "GONE": {

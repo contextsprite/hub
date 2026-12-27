@@ -89,6 +89,10 @@ pub struct Connection {
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Fields>,
+    /// With `tool`: the workflow does without it on a box that does not
+    /// have the plugin. Reading it then leaves only `name.error`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 /// An input: an item a source brings in, a word the person replies with,
@@ -288,6 +292,11 @@ pub struct Action {
     /// With `show`: a map on the card. With `tell`: a map in the notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<MapSpec>,
+    /// With `tell`: a picture in the notice, as the id of a photo kept on
+    /// the box, usually a variable such as `{shot.picture}`. The notice
+    /// goes out without one when it comes out empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
     /// With `show`: when the card goes away by itself; a length of time
     /// from now, or a moment. Without it the card stays until replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -698,8 +707,8 @@ impl Workflow {
                             "{at}: no source on this box brings in \"{kind}\", and no workflow keeps it as a record"
                         ));
                     }
-                    if c.args.is_some() {
-                        out.push(format!("{at}: args go with a tool"));
+                    if c.args.is_some() || c.optional {
+                        out.push(format!("{at}: args and optional go with a tool"));
                     }
                     if c.limit.is_some_and(|n| n == 0 || n > 50) {
                         out.push(format!("{at}: limit is 1 to 50"));
@@ -715,6 +724,7 @@ impl Workflow {
                 }
                 (None, Some(tool)) => {
                     match catalog.tool(tool) {
+                        None if c.optional => {}
                         None => out.push(format!("{at}: no plugin on this box has the tool \"{tool}\"")),
                         Some(true) => out.push(format!("{at}: \"{tool}\" changes things; a connection only reads")),
                         Some(false) => {}
@@ -1140,6 +1150,9 @@ impl Workflow {
         }
         if a.show.is_none() && a.tell.is_none() && a.map.is_some() {
             out.push(format!("{at}: a map goes with show or tell"));
+        }
+        if a.tell.is_none() && a.picture.is_some() {
+            out.push(format!("{at}: a picture goes with tell"));
         }
         if (a.sections.is_some() || a.with_sources) && a.show.is_none() {
             out.push(format!("{at}: sections go with show"));
