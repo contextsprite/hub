@@ -2096,7 +2096,7 @@ pub async fn chat(
          show them with `card_show` and say only a line beside it: the app draws the card under your message. \
          When they ask to see something larger laid out, such as a summary with many figures or a chart, make a view with `view_save` \
          and say in a few words what it shows; the app puts a button to open it under your message. \
-         The app already has a page for their day, under Today, with their calendar, what is due, what is to pay, parcels and unread mail: \
+         The app already has a page for their day, \"Your day\" under Mind (under Today in an older app), with their calendar, what is due, what is to pay, parcels and unread mail: \
          point them to it when they ask for their day, and make a view of the day only when they want something that page does not show. \
          A workflow you propose that does things outside the box, uses the model, replaces one or starts often, an email you ask to send, and some things a source can do wait for their yes: \
          the app shows a button for it under your message, so tell them in a few words what waits and do not ask them to go looking for it. \
