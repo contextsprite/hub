@@ -750,7 +750,9 @@ impl<'a> Engine<'a> {
                     let title = fill(tell, &run.vars, "?");
                     let text = laid.clone().or(a.text.as_deref().map(|t| fill(t, &run.vars, "?"))).unwrap_or_default();
                     let map = a.map.as_ref().map(|spec| self.map(run, spec));
-                    self.notices.push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices, map.as_ref())?);
+                    let picture = a.picture.as_deref().map(|p| fill(p, &run.vars, "")).unwrap_or_default();
+                    self.notices
+                        .push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices, map.as_ref(), &picture)?);
                     run.choices = a.choices.clone();
                     return Ok(format!("Told you: {title}"));
                 }
@@ -1084,7 +1086,7 @@ impl<'a> Engine<'a> {
             let question = fill(&ask.question, &run.vars, "?");
             let choices = vec!["yes".to_string(), "no".to_string()];
             let by = format!("workflow:{}", run.workflow_id);
-            match self.store.notice_ask(&question, "", &by, &run.id, &choices, None) {
+            match self.store.notice_ask(&question, "", &by, &run.id, &choices, None, "") {
                 Ok(seq) => self.notices.push(seq),
                 Err(e) => step(run, &format!("Could not ask you: {e}")),
             }
@@ -1917,6 +1919,7 @@ pub fn not_simple(w: &Workflow, replaces: &str) -> Vec<String> {
                 (a.call.is_some(), "calls a tool"),
                 (a.snooze.is_some(), "puts timers off"),
                 (a.map.is_some(), "shows a map"),
+                (a.picture.is_some(), "shows a picture"),
                 (a.with_sources, "shows what the connected sources bring, such as a bank's"),
                 (!a.choices.is_empty(), "asks for an answer"),
                 (a.urgent, "marks its card as urgent"),

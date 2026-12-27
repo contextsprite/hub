@@ -642,6 +642,9 @@ struct StoreBackend {
     /// The plugins it may have carry out actions; none for a plugin that
     /// is itself being used by another.
     uses: Vec<String>,
+    /// It takes pictures for notices only: what it hands over is a
+    /// picture, kept a week.
+    passing: bool,
 }
 
 impl Backend for StoreBackend {
@@ -680,10 +683,20 @@ impl Backend for StoreBackend {
         let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
         let name = if name.is_empty() { "file".to_string() } else { name };
         let read = crate::files::read(&name, &body, "");
+        if self.passing && read.kind != crate::files::PHOTO {
+            return Err(format!("{name} is not a picture, and this plugin hands over only those"));
+        }
         let file = self
             .store
             .file_add(&name, &read.kind, &body, &read.text, &read.about)
-            .and_then(|file| self.store.file_keep(&file.id).map(|_| file))
+            .and_then(|file| {
+                if self.passing {
+                    self.store.file_keep_a_week(&file.id)?;
+                } else {
+                    self.store.file_keep(&file.id)?;
+                }
+                Ok(file)
+            })
             .map_err(|e| format!("the box could not keep {name}: {e}"))?;
         Ok(sprite_wasm::Kept {
             id: file.id,
@@ -771,6 +784,7 @@ impl Hub {
                 settings,
                 keep: room.keep_mb << 20,
                 uses: if used { Vec::new() } else { info.uses.clone() },
+                passing: !info.writes.iter().any(|kind| kind == "file"),
             }),
             grants,
         )

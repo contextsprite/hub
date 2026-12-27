@@ -70,7 +70,8 @@ pub fn action_words(a: &Action) -> String {
             format!(" · you can answer {}", a.choices.join(", "))
         };
         let map = if a.map.is_some() { ", with a map" } else { "" };
-        return format!("tell you: “{}{more}”{map}{choices}", text_words(t));
+        let picture = if a.picture.is_some() { ", with a picture" } else { "" };
+        return format!("tell you: “{}{more}”{map}{picture}{choices}", text_words(t));
     }
     if let Some(name) = &a.show {
         let main = a.headline.as_ref().map(|h| format!(": “{}”", text_words(h))).unwrap_or_default();

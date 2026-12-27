@@ -1905,6 +1905,10 @@ pub struct Notice {
     /// A map to show with it: a route and marks along it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<CardMap>,
+    /// A picture to show with it: the id of a file on the box, which
+    /// `/v1/files/{id}` gives. Empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub picture: String,
 }
 
 /// A place marked on a card's map.

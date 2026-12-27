@@ -39,6 +39,7 @@ regex = "1"
 pdf-extract = "0.12"
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 sprite-testkit = { path = "../sprite-testkit" }
 sprite-wasm = { path = "../sprite-wasm", features = ["standin", "test-hooks"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }

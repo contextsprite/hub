@@ -132,6 +132,10 @@ CREATE TABLE IF NOT EXISTS access_log (
 
 const SCHEMA_VERSION: &str = "1";
 
+/// How long a picture a plugin took for a notice is kept.
+const PASSING_SECS: i64 = 7 * 86_400;
+const PASSING_GO: &str = "DELETE FROM files WHERE seq = -2 AND at < ?1";
+
 #[derive(Debug, Clone)]
 pub struct SourceRow {
     pub id: String,
@@ -317,6 +321,10 @@ impl Store {
         // Stores made before a plugin could ask for more room.
         if conn.prepare("SELECT map FROM notices LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE notices ADD COLUMN map TEXT NOT NULL DEFAULT '';")?;
+        }
+        // Stores made before a notice could carry a picture.
+        if conn.prepare("SELECT picture FROM notices LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE notices ADD COLUMN picture TEXT NOT NULL DEFAULT '';")?;
         }
         // Stores made before a notice could be done with.
         if conn.prepare("SELECT done FROM notices LIMIT 0").is_err() {
@@ -1366,6 +1374,7 @@ impl Store {
         let now = crate::now() as i64;
         let db = self.db();
         db.execute("DELETE FROM files WHERE seq = 0 AND at < ?1", [now - 86_400])?;
+        db.execute(PASSING_GO, [now - PASSING_SECS])?;
         db.execute(
             "INSERT INTO files (id, at, name, kind, size, body, text, about) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![id, now, name, kind, body.len() as i64, body, text, about],
@@ -1384,6 +1393,13 @@ impl Store {
     /// downloaded: it is not cleared away after a day.
     pub fn file_keep(&self, id: &str) -> Result<()> {
         self.db().execute("UPDATE files SET seq = -1 WHERE id = ?1 AND seq = 0", [id])?;
+        Ok(())
+    }
+
+    /// Keep a picture a plugin took for a notice, such as who rang: a
+    /// week, and no longer.
+    pub fn file_keep_a_week(&self, id: &str) -> Result<()> {
+        self.db().execute("UPDATE files SET seq = -2 WHERE id = ?1 AND seq = 0", [id])?;
         Ok(())
     }
 
@@ -2448,14 +2464,30 @@ impl Store {
     // ---- notices ----
 
     pub fn notice_add(&self, title: &str, text: &str, by: &str) -> Result<u64> {
-        self.notice_ask(title, text, by, "", &[], None)
+        self.notice_ask(title, text, by, "", &[], None, "")
     }
 
     /// A notice the person can answer: it names the run and the words.
-    pub fn notice_ask(&self, title: &str, text: &str, by: &str, run: &str, choices: &[String], map: Option<&sprite_proto::CardMap>) -> Result<u64> {
+    /// `picture` is a photo kept on the box to show with it, or empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notice_ask(
+        &self,
+        title: &str,
+        text: &str,
+        by: &str,
+        run: &str,
+        choices: &[String],
+        map: Option<&sprite_proto::CardMap>,
+        picture: &str,
+    ) -> Result<u64> {
         let db = self.db();
+        // Only a photo that is there is shown.
+        let photo: Option<i64> = db
+            .query_row("SELECT 1 FROM files WHERE id = ?1 AND kind = ?2", [picture, crate::files::PHOTO], |r| r.get(0))
+            .optional()?;
+        let picture = if photo.is_some() { picture } else { "" };
         db.execute(
-            "INSERT INTO notices (at, title, text, by, run, choices, map) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO notices (at, title, text, by, run, choices, map, picture) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 crate::now() as i64,
                 title,
@@ -2463,12 +2495,14 @@ impl Store {
                 by,
                 run,
                 choices.join(" "),
-                map.map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default()
+                map.map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default(),
+                picture
             ],
         )?;
         let seq = db.last_insert_rowid() as u64;
         // Keep the last 500.
         db.execute("DELETE FROM notices WHERE seq <= ?1", [seq as i64 - 500])?;
+        db.execute(PASSING_GO, [crate::now() as i64 - PASSING_SECS])?;
         drop(db);
         self.changed("notice", &seq.to_string(), "create");
         Ok(seq)
@@ -2539,7 +2573,7 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT seq, at, title, text, by, run,
                     CASE WHEN notices.run LIKE 'device:%' OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0)
-                         THEN choices ELSE '' END, map, done
+                         THEN choices ELSE '' END, map, done, picture
              FROM notices ORDER BY seq DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
@@ -2553,6 +2587,7 @@ impl Store {
                     run: r.get(5)?,
                     choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
                     map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
+                    picture: r.get(9)?,
                 },
                 r.get::<_, i64>(8)? != 0,
             ))

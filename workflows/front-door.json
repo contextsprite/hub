@@ -1,0 +1,356 @@
+{
+  "name": "Front door",
+  "events": {
+    "ring": {
+      "item": "doorbell_ring"
+    },
+    "yes": {
+      "reply": "yes"
+    },
+    "no": {
+      "reply": "no"
+    },
+    "all": {
+      "reply": "all"
+    },
+    "some": {
+      "reply": "some"
+    },
+    "none": {
+      "reply": "none"
+    }
+  },
+  "start": {
+    "on": [
+      "ring"
+    ]
+  },
+  "capture": {
+    "door": {
+      "field": "door"
+    },
+    "ring": {
+      "field": "event",
+      "default": ""
+    },
+    "at": {
+      "field": "at"
+    },
+    "today": {
+      "field": "at",
+      "pattern": "^(.{10})"
+    }
+  },
+  "connections": {
+    "due": {
+      "items": "parcel",
+      "where": {
+        "all": [
+          {
+            "any": [
+              {
+                "field": "delivered",
+                "op": "exists",
+                "value": false
+              },
+              {
+                "field": "delivered",
+                "op": "eq",
+                "value": "no"
+              }
+            ]
+          },
+          {
+            "not": {
+              "field": "received",
+              "op": "eq",
+              "value": "yes"
+            }
+          },
+          {
+            "any": [
+              {
+                "field": "at",
+                "op": "starts",
+                "value": "{today}"
+              },
+              {
+                "field": "at",
+                "op": "within",
+                "value": "3d"
+              },
+              {
+                "field": "status",
+                "op": "matches",
+                "value": "(?i)out for delivery|in delivery|being delivered|onderweg naar (je|jou|u)\\b|bezorger|wordt vandaag"
+              }
+            ]
+          }
+        ]
+      },
+      "limit": 3
+    }
+  },
+  "templates": {
+    "list": "Someone rang at {when.time}. Due about now:\n{#due}- {title}\n{/due}"
+  },
+  "initial": "LOOK",
+  "states": {
+    "LOOK": {
+      "entry": [
+        {
+          "set": {
+            "when": {
+              "from": "at",
+              "add": "0m"
+            },
+            "shot.picture": ""
+          }
+        },
+        {
+          "read": [
+            "due"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "due.count",
+            "op": "eq",
+            "value": 0
+          },
+          "target": "QUIET"
+        },
+        {
+          "if": {
+            "field": "ring",
+            "op": "ne",
+            "value": ""
+          },
+          "target": "SOON"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "QUIET": {
+      "final": true
+    },
+    "SOON": {
+      "after": [
+        {
+          "delay": "15s",
+          "target": "PICTURE"
+        }
+      ]
+    },
+    "PICTURE": {
+      "entry": [
+        {
+          "call": "home-assistant.door_picture",
+          "args": {
+            "door": "{door}",
+            "event": "{ring}"
+          },
+          "save": "shot"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "shot.picture",
+            "op": "ne",
+            "value": ""
+          },
+          "target": "ASK"
+        },
+        {
+          "target": "LATER"
+        }
+      ]
+    },
+    "LATER": {
+      "after": [
+        {
+          "delay": "30s",
+          "target": "LAST_TRY"
+        }
+      ]
+    },
+    "LAST_TRY": {
+      "entry": [
+        {
+          "call": "home-assistant.door_picture",
+          "args": {
+            "door": "{door}",
+            "event": "{ring}"
+          },
+          "save": "shot"
+        }
+      ],
+      "always": [
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "ASK": {
+      "always": [
+        {
+          "if": {
+            "field": "due.count",
+            "op": "eq",
+            "value": 1
+          },
+          "target": "ONE"
+        },
+        {
+          "target": "SEVERAL"
+        }
+      ]
+    },
+    "ONE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{due.0.key}",
+          "fields": {
+            "asked": "yes"
+          }
+        },
+        {
+          "tell": "Did it arrive? {due.0.title}",
+          "text": "Someone rang at {when.time}.",
+          "picture": "{shot.picture}",
+          "choices": [
+            "yes",
+            "no"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "yes",
+          "target": "ONE_HERE"
+        },
+        {
+          "event": "no",
+          "target": "NOT_IT"
+        }
+      ],
+      "stale": {
+        "after": "1d",
+        "target": "QUIET"
+      }
+    },
+    "ONE_HERE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{due.0.key}",
+          "fields": {
+            "received": "yes",
+            "delivered": "yes",
+            "status": "received"
+          }
+        }
+      ],
+      "final": true
+    },
+    "NOT_IT": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{due.0.key}",
+          "fields": {
+            "asked": "no"
+          }
+        }
+      ],
+      "final": true
+    },
+    "SEVERAL": {
+      "entry": [
+        {
+          "tell": "Did your parcels arrive?",
+          "template": "list",
+          "picture": "{shot.picture}",
+          "choices": [
+            "all",
+            "some",
+            "none"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "all",
+          "target": "ALL_HERE"
+        },
+        {
+          "event": "some",
+          "target": "QUIET"
+        },
+        {
+          "event": "none",
+          "target": "QUIET"
+        }
+      ],
+      "stale": {
+        "after": "1d",
+        "target": "QUIET"
+      }
+    },
+    "ALL_HERE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{due.0.key}",
+          "fields": {
+            "received": "yes",
+            "delivered": "yes",
+            "status": "received"
+          }
+        },
+        {
+          "record": "parcel",
+          "key": "{due.1.key}",
+          "fields": {
+            "received": "yes",
+            "delivered": "yes",
+            "status": "received"
+          }
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "due.count",
+            "op": "eq",
+            "value": 3
+          },
+          "target": "THIRD_HERE"
+        },
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "THIRD_HERE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "key": "{due.2.key}",
+          "fields": {
+            "received": "yes",
+            "delivered": "yes",
+            "status": "received"
+          }
+        }
+      ],
+      "final": true
+    }
+  }
+}
