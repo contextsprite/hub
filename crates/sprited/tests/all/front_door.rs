@@ -6,7 +6,7 @@
 //! Fetch the plugins first: scripts/fetch-plugins.sh
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -20,6 +20,8 @@ const SPRITED: &str = env!("CARGO_BIN_EXE_sprited");
 const FRONT_DOOR: &str = include_str!("../../../../workflows/front-door.json");
 const TRACKING: &str = include_str!("../../../../workflows/parcel-tracking.json");
 const TOKEN: &str = "a-long-lived-token";
+const HOUSE: &str = include_str!("../../../../workflows/house-check.json");
+const SINK: &str = "binary_sensor.sink";
 const BELL: &str = "event.front_door_chime";
 const GIF: &[u8] =
     b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
@@ -29,8 +31,8 @@ const GIF: &[u8] =
 fn connectors(dir: &std::path::Path) -> Option<String> {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
     let manifest = std::fs::read_to_string(from.join("home-assistant.json")).expect("fetch the plugins first: scripts/fetch-plugins.sh");
-    if !manifest.contains("doorbell_ring") {
-        eprintln!("SKIPPED: the pinned home-assistant plugin does not listen to doorbells yet");
+    if !manifest.contains("house_alert") {
+        eprintln!("SKIPPED: the pinned home-assistant plugin does not listen yet");
         return None;
     }
     std::fs::create_dir_all(dir).unwrap();
@@ -50,7 +52,7 @@ fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
 type Rung = (&'static str, i64);
 
 /// One phone or plugin on the live connection, as Home Assistant treats it.
-async fn live(mut socket: WebSocket, mut rings: broadcast::Receiver<Rung>, listening: Arc<AtomicU32>) {
+async fn live(mut socket: WebSocket, mut rings: broadcast::Receiver<Rung>, listening: Arc<AtomicU32>, wet: Arc<AtomicBool>) {
     let say = |v: Value| Message::Text(v.to_string().into());
     socket.send(say(json!({ "type": "auth_required", "ha_version": "2030.1.0" }))).await.unwrap();
     let Some(Ok(Message::Text(auth))) = socket.recv().await else { return };
@@ -59,7 +61,10 @@ async fn live(mut socket: WebSocket, mut rings: broadcast::Receiver<Rung>, liste
     socket.send(say(json!({ "type": "auth_ok" }))).await.unwrap();
     let Some(Ok(Message::Text(follow))) = socket.recv().await else { return };
     let follow: Value = serde_json::from_str(&follow).unwrap();
-    assert_eq!((follow["type"].as_str(), &follow["entity_ids"]), (Some("subscribe_entities"), &json!([BELL])));
+    assert_eq!(
+        (follow["type"].as_str(), &follow["entity_ids"]),
+        (Some("subscribe_entities"), &json!([BELL, SINK]))
+    );
     socket
         .send(say(json!({ "id": 1, "type": "result", "success": true, "result": null })))
         .await
@@ -68,6 +73,12 @@ async fn live(mut socket: WebSocket, mut rings: broadcast::Receiver<Rung>, liste
     socket.send(say(json!({ "id": 1, "type": "event", "event": first }))).await.unwrap();
     listening.fetch_add(1, Ordering::SeqCst);
     while let Ok((event, ago)) = rings.recv().await {
+        if event == "leak" {
+            wet.store(true, Ordering::SeqCst);
+            let change = json!({ "c": { SINK: { "+": { "s": "on", "lc": 2.0 } } } });
+            socket.send(say(json!({ "id": 1, "type": "event", "event": change }))).await.unwrap();
+            continue;
+        }
         let at = stamp(chrono::Utc::now() - chrono::Duration::seconds(ago));
         let change = json!({ "c": { BELL: { "+": { "s": at, "lc": 2.0, "a": { "event_type": "ring", "nest_event_id": event } } } } });
         socket.send(say(json!({ "id": 1, "type": "event", "event": change }))).await.unwrap();
@@ -79,13 +90,17 @@ async fn home(rings: broadcast::Sender<Rung>, listening: Arc<AtomicU32>) -> std:
         let good = headers.get("authorization").is_some_and(|v| v == format!("Bearer {TOKEN}").as_str());
         if good { Ok(()) } else { Err(StatusCode::UNAUTHORIZED) }
     }
+    let wet = Arc::new(AtomicBool::new(false));
+    let sink = wet.clone();
     let app = Router::new()
         .route("/api/", get(|| async { Json(json!({ "message": "API running." })) }))
         .route(
             "/api/states",
-            get(|headers: HeaderMap| async move {
+            get(move |headers: HeaderMap| async move {
+                let sink = if sink.load(Ordering::SeqCst) { "on" } else { "off" };
                 known(&headers).map(|_| {
                     Json(json!([
+                        { "entity_id": SINK, "state": sink, "attributes": { "device_class": "moisture", "friendly_name": "Under the sink" } },
                         { "entity_id": BELL, "state": "unknown", "attributes": { "device_class": "doorbell", "friendly_name": "Front door Chime" } },
                         { "entity_id": "event.front_door_motion", "state": stamp(chrono::Utc::now() - chrono::Duration::hours(9)), "attributes": { "device_class": "motion", "event_type": "camera_person", "friendly_name": "Front door Motion" } }
                     ]))
@@ -114,8 +129,8 @@ async fn home(rings: broadcast::Sender<Rung>, listening: Arc<AtomicU32>) -> std:
         .route(
             "/api/websocket",
             get(move |up: WebSocketUpgrade| {
-                let (rings, listening) = (rings.subscribe(), listening.clone());
-                async move { up.on_upgrade(move |socket| live(socket, rings, listening)) }
+                let (rings, listening, wet) = (rings.subscribe(), listening.clone(), wet.clone());
+                async move { up.on_upgrade(move |socket| live(socket, rings, listening, wet)) }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -230,4 +245,18 @@ async fn a_parcel_said_to_be_delivered_is_held_against_what_the_door_saw() {
     )
     .await;
     assert!(told[0].text.contains("neighbour"), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leak_is_told_the_moment_it_is_sensed() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(plugins) = connectors(&dir.path().join("connectors")) else { return };
+    let (rings, _) = broadcast::channel(8);
+    let (_sprite, phone, _) = connected(dir.path(), plugins, &rings).await;
+    let _: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(HOUSE).unwrap()).await;
+    assert!(phone.get::<Vec<Notice>>("/v1/notices").await.is_empty());
+    rings.send(("leak", 0)).unwrap();
+    let told = until("the leak", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
+    assert_eq!(told[0].title, "Under the sink is wet");
+    assert_eq!(told[0].text, "");
 }

@@ -26,7 +26,9 @@ async fn boxed() -> (tempfile::TempDir, BoxProc, Phone, Value) {
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
     assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
     // Something has to bring in transactions before a workflow can wait for one.
-    let _: WorkflowInfo = phone.post("/v1/workflows", payment("groceries", 1, "Betaling supermarkt", -20.0, json!({}))).await;
+    let _: WorkflowInfo = phone
+        .post("/v1/workflows", payment("groceries", 1, "Betaling supermarkt", -20.0, json!({})))
+        .await;
     // As shipped it looks again every hour.
     let mut card: Value = serde_json::from_str(CARD).unwrap();
     card["states"]["ASK"]["after"][0]["delay"] = json!("2s");
@@ -50,7 +52,9 @@ async fn a_paid_card_bill_asks_for_the_statement_until_it_is_there() {
     let card: WorkflowInfo = phone.post("/v1/workflows", card).await;
     // Paid with the card in a shop, or money back to it: not the bill.
     let _: WorkflowInfo = phone.post("/v1/workflows", payment("shop", 1, "Shop with creditcard", -9.0, json!({}))).await;
-    let _: WorkflowInfo = phone.post("/v1/workflows", payment("back", 1, "Incasso creditcard storno", 9.0, json!({}))).await;
+    let _: WorkflowInfo = phone
+        .post("/v1/workflows", payment("back", 1, "Incasso creditcard storno", 9.0, json!({})))
+        .await;
     // An older statement is there already: it is not this month's.
     let old = payment("old", 45, "Books", -12.0, json!({ "from_file": "last-month.pdf" }));
     let _: WorkflowInfo = phone.post("/v1/workflows", old).await;
