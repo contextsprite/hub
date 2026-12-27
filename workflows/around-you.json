@@ -1,0 +1,77 @@
+{
+  "name": "Around you",
+  "start": {
+    "every": {
+      "freq": "daily",
+      "at": "08:30"
+    }
+  },
+  "connections": {
+    "near": {
+      "items": "place",
+      "limit": 8
+    }
+  },
+  "initial": "LOOK",
+  "states": {
+    "LOOK": {
+      "entry": [
+        {
+          "read": [
+            "near"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "near.count",
+            "op": "eq",
+            "value": 0
+          },
+          "target": "QUIET"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "ASK": {
+      "entry": [
+        {
+          "call": "around-nl.look",
+          "args": {
+            "places": "{near.0.title};{near.0.lat};{near.0.lon}\n{near.1.title};{near.1.lat};{near.1.lon}\n{near.2.title};{near.2.lat};{near.2.lon}\n{near.3.title};{near.3.lat};{near.3.lon}\n{near.4.title};{near.4.lat};{near.4.lon}\n{near.5.title};{near.5.lat};{near.5.lon}\n{near.6.title};{near.6.lat};{near.6.lon}\n{near.7.title};{near.7.lat};{near.7.lon}\n",
+            "new": "yes"
+          },
+          "save": "look"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "look.tell_count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "TELL"
+        },
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "TELL": {
+      "entry": [
+        {
+          "tell": "Near you this week",
+          "text": "{look.text}"
+        }
+      ],
+      "final": true
+    },
+    "QUIET": {
+      "final": true
+    }
+  }
+}

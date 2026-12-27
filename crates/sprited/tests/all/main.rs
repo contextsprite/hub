@@ -1,6 +1,7 @@
 //! Single integration test binary for `sprited` so Cargo compiles and links
 //! all integration tests once instead of 32 separate binaries.
 
+mod around_you;
 mod ask;
 mod assistant;
 mod bank_source;
@@ -23,6 +24,7 @@ mod leave_on_time;
 mod location_source;
 mod mail_source;
 mod media;
+mod missing_invoices;
 mod more_room;
 mod morning_report;
 mod parcel_dhl_nl_source;
