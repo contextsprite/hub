@@ -558,6 +558,11 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     }
     part("plugins", "From their plugins", lines);
 
+    // What it carries from look to look, and what they said to go by.
+    let (held, by) = crate::mind::remembered(store);
+    part("mind", "On your mind (your own notes from earlier looks, by id)", held);
+    part("rules", "What they told you to go by, or said is right about them", by);
+
     // What it suggested before, titles only, with the answers: so it does
     // not repeat what was refused and can build on what was accepted.
     if suggests {
@@ -584,7 +589,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
 
     // The limit: lines go from the end of the longest part. Arrivals may
     // be longer than the others, as they were before there was a picture.
-    for p in parts.iter_mut().filter(|p| !["new", "suggestions"].contains(&p.name)) {
+    for p in parts.iter_mut().filter(|p| !["new", "suggestions", "mind", "rules"].contains(&p.name)) {
         if p.lines.len() > LINES {
             p.cut = p.lines.len() - LINES;
             p.lines.truncate(LINES);

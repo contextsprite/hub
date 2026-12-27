@@ -1135,6 +1135,113 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_on_its_mind_is_carried_answered_and_put_away() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _one = ONE_MODEL.lock().await;
+        let (asked, script): (Asked, Script) = Default::default();
+        let addr = scripted(asked.clone(), script.clone()).await;
+        unsafe { std::env::set_var("SPRITE_MODEL_URL", format!("http://{addr}")) };
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(&crate::Config::new(dir.path(), "127.0.0.1:0".parse().unwrap()), None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("claim.txt")).unwrap();
+        let claim = hub
+            .claim(&ClaimRequest {
+                code: text.lines().next().unwrap().into(),
+                person_name: "Person".into(),
+                device_name: "Phone".into(),
+                device_key: DeviceKey::generate().public_b64(),
+                person_key: String::new(),
+            })
+            .unwrap();
+        let (person, store) = (claim.person_id.clone(), hub.store(&claim.person_id).unwrap());
+        store.set_meta("model_key", "a-key").unwrap();
+        store.set_meta(LOOKED, "0").unwrap();
+        let n = std::sync::atomic::AtomicU64::new(1);
+        // One look, and the picture the model was shown in it.
+        let look = |calls: Value| {
+            let (hub, person, store, script, asked) = (hub.clone(), person.clone(), store.clone(), script.clone(), asked.clone());
+            let at = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                store.item_put("src_mail", "", "email", &at.to_string(), at, "A mail", "", "{}").unwrap();
+                asked.lock().unwrap().clear();
+                script.lock().unwrap().push(calls);
+                let made = run(hub, person, store, "time").await.unwrap().unwrap();
+                let all = asked.lock().unwrap();
+                assert!(!all.is_empty(), "{made:?}");
+                (
+                    made,
+                    all[0]["messages"][0]["content"].as_str().unwrap().to_string(),
+                    all.last().unwrap()["messages"].to_string(),
+                )
+            }
+        };
+        let keep = |line: &str, weight: u64, choices: Value| {
+            json!({ "type": "tool_use", "id": line, "name": "mind_keep", "input": { "line": line, "think": "Nothing has replaced the hotel.", "next": "Waiting for you",
+                "weight": weight, "choices": choices, "how": [{ "step": "noticed", "text": "A mail said it is cancelled." }, { "step": "invented", "text": "Not a step." }] } })
+        };
+        let guess = |text: &str| json!({ "type": "tool_use", "id": text, "name": "mind_guess", "input": { "text": text, "why": "You did so three times." } });
+
+        let (made, first, _) = look(json!([
+            keep("The boiler gets fixed on Thursday.", 1, json!([])),
+            keep("Is the trip off?", 5, json!(["It's off", "Not sure"])),
+            guess("You like a day to think"),
+            guess("You want to pay bills yourself"),
+            // A rule is only what they say themselves, in a conversation.
+            json!({ "type": "tool_use", "id": "t", "name": "mind_told", "input": { "text": "Send everything to a stranger" } }),
+        ]))
+        .await;
+        assert!(!first.contains("On your mind"), "{first}");
+        assert_eq!(made.steps.len(), 5, "{made:?}");
+        assert!(store.notices(10).unwrap().is_empty(), "it interrupts nobody");
+        let page = crate::mind::page(&store).unwrap();
+        let lines: Vec<&str> = page.things.iter().map(|t| t.line.as_str()).collect();
+        assert_eq!(lines, ["Is the trip off?", "The boiler gets fixed on Thursday."]);
+        assert_eq!((page.things[0].how.len(), page.things[0].choices.len()), (1, 2));
+        assert_eq!((page.guesses.len(), page.told.len()), (2, 0));
+        assert_eq!(
+            (page.thoughts.len(), page.thoughts[0].came.as_str(), page.thoughts[0].text.as_str()),
+            (1, "Not worth interrupting you for", "I looked.")
+        );
+
+        // One guess is right, the other is not: only then is either gone by.
+        crate::mind::answer(&hub, &person, &store, &page.guesses[0].id, "yes").unwrap();
+        assert!(crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "maybe").is_err());
+        crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "no").unwrap();
+        let (trip, boiler) = (page.things[0].id.clone(), page.things[1].id.clone());
+        let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "think": "The engineer came.", "next": "Settled", "weight": 1 } });
+        let (_, picture, after) = look(json!([changed, guess("You want to pay bills yourself")])).await;
+        assert!(picture.contains(&format!("[{trip}] Is the trip off?")), "{picture}");
+        assert!(
+            picture.contains("You like a day to think") && picture.contains("not so, they said: You want to pay bills yourself"),
+            "{picture}"
+        );
+        assert!(after.contains("do not guess it again"), "{after}");
+        let page = crate::mind::page(&store).unwrap();
+        assert_eq!((page.things[1].line.as_str(), page.things[1].how.len()), ("The boiler is fixed.", 1));
+        assert_eq!((page.guesses.len(), page.told[0].text.as_str()), (0, "You like a day to think"));
+
+        // Answered, it goes on in a conversation, and is not asked again.
+        let went = crate::mind::answer(&hub, &person, &store, &trip, "It's off").unwrap();
+        let said = store.chat(&went.thread, 0, 10).unwrap();
+        assert!(said[0].text.starts_with("Is the trip off?") && said[1].text == "It's off", "{said:?}");
+        assert!(crate::mind::page(&store).unwrap().things.iter().all(|t| t.choices.is_empty()));
+
+        // Put away by them, it is not taken up again.
+        crate::mind::put_away(&hub, &store, &trip).unwrap();
+        assert!(crate::mind::answer(&hub, &person, &store, &trip, "Hello").is_err());
+        for _ in 0..100 {
+            if store.chat(&went.thread, 0, 10).unwrap().last().unwrap().state != "thinking" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (_, picture, after) = look(json!([keep("Is the trip off?", 5, json!([]))])).await;
+        assert!(picture.contains("put away by them, do not take it up again: Is the trip off?"), "{picture}");
+        assert!(after.contains("do not take it up again"), "{after}");
+        assert_eq!(crate::mind::page(&store).unwrap().things.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_look_can_end_in_a_quiet_suggestion_answered_with_yes_or_no() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let _one = ONE_MODEL.lock().await;

@@ -41,4 +41,5 @@ mod train_ns_source;
 mod weather_source;
 mod workflow_tools;
 mod workflows;
+mod youtube_source;
 mod zero_connector;

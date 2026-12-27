@@ -120,6 +120,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
+        .route("/v1/mind", get(mind))
+        .route("/v1/mind/{id}", post(mind_answer).delete(mind_put_away))
         .route("/v1/goals", get(goals))
         .route("/v1/calendar/adds", get(calendar_adds).post(calendar_added))
         .route("/v1/todo", get(todo))
@@ -1168,6 +1170,30 @@ async fn round_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
 async fn decisions(State(hub): State<Arc<Hub>>, Query(q): Query<LogQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Decision>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     Ok(Json(store_for(&hub, &device)?.decisions(q.limit.unwrap_or(50).min(500))?))
+}
+
+/// What Sprite has on its mind for this person.
+async fn mind(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Mind> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(crate::mind::page(&*store_for(&hub, &device)?).map_err(ApiErr::bad)?))
+}
+
+/// The person's word on something that is on its mind.
+async fn mind_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<MindAnswer> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let reply: RunReply = parse(&body)?;
+    Ok(Json(
+        crate::mind::answer(&hub, &device.person_id, &store, &id, &reply.word).map_err(ApiErr::bad)?,
+    ))
+}
+
+/// The person wants it off its mind.
+async fn mind_put_away(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Mind> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    crate::mind::put_away(&hub, &store, &id).map_err(ApiErr::bad)?;
+    Ok(Json(crate::mind::page(&store).map_err(ApiErr::bad)?))
 }
 
 /// The person's open goals, as the box last counted them.
