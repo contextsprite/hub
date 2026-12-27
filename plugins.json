@@ -9,6 +9,15 @@
     "json_sha256": "1a8eeb2d29efbef04d2f14cd15d4bcfbc0138d3f02a1ca489abf1fcdf4672a57"
   },
   {
+    "id": "around-nl",
+    "name": "Around you in the Netherlands",
+    "about": "What is about to happen near the places you name: events, closed streets and roadworks from NDW, the road authorities' open data, and your council's public notices. No account needed.",
+    "repo": "contextsprite/plugin-around-nl",
+    "tag": "v0.1.0",
+    "wasm_sha256": "330c216e3f409f7e2e9d95bdc40a52929459892b11e3daea2af4dca30e5570fa",
+    "json_sha256": "5e42cd5e9a16550a73a858acd4a91f304d9147bc76159a0f1d685ffebfb47ea0"
+  },
+  {
     "id": "bank-enablebanking",
     "name": "Bank accounts",
     "about": "Brings in the transactions, booked and reserved, and the balances of your bank accounts, read-only, through Enable Banking. Needs your own Enable Banking application.",
@@ -38,11 +47,11 @@
   {
     "id": "home-assistant",
     "name": "Home Assistant",
-    "about": "Your home through your own Home Assistant: what is on, open, running or how warm, by room, and switching things. Risky things such as unlocking wait for your yes.",
+    "about": "Your home through your own Home Assistant: what is on, open, running or how warm, by room, and switching things. Everyday things such as lights, heating and the vacuum happen at once; unlocking, opening, buttons, alarms, ovens, garage doors and a car's guards wait for your yes. It also notices when your doorbell rings, and when something at home seems off, such as a leak or a freezer that warms up.",
     "repo": "contextsprite/plugin-home-assistant",
-    "tag": "v0.1.0",
-    "wasm_sha256": "429153dd0068ada3f8b1b38af1ef647dc44da87d34b31e4a15decd46b8c08bc2",
-    "json_sha256": "a286d97130c5a252cd092d201a9cdf0a382fd690201bb2fe4600ac827311b752"
+    "tag": "v0.2.0",
+    "wasm_sha256": "06d3059fbf5372d1f3a98284793ca58b69b8159cbb30bd95bc7f2df7f49d53ac",
+    "json_sha256": "c7b20edad14e5c254191ba80166e8dca37bbe342cf7a4798c148b7d71402504a"
   },
   {
     "id": "location",
