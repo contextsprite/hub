@@ -17,6 +17,66 @@ pub const OWN_TYPES: [&str; 6] = ["note", "task", "list_item", "reminder", "chor
 /// a workflow can start from.
 pub const OWN_EVENTS: [&str; 4] = ["reminder", "chore", "task", "goal"];
 
+/// Plugins whose items stay on the box, by id. What their sources bring
+/// in is given to the person's own app by `source_items` and to nothing
+/// else, kind by kind, until the person shares that kind of that source
+/// (`source_share`). Every other way of reading items here passes the
+/// rest over, whoever asks: so no model, no assistant and no workflow
+/// reads it. It is a list in the box and not a word in a manifest, so
+/// that no plugin's update can take itself off it.
+pub const HOME_ONLY: [&str; 1] = ["health"];
+
+/// For a query over `items` (or anything with a `source` and a `type`):
+/// leaves out what the person did not share of those plugins. `of` is the
+/// table's name in the query with its dot, or empty.
+fn open_only(of: &str) -> String {
+    let home = HOME_ONLY.map(|id| format!("'{id}'")).join(", ");
+    format!(
+        "({of}source NOT IN (SELECT id FROM sources WHERE connector IN ({home}))
+          OR {of}source || ':' || {of}type IN (SELECT source || ':' || kind FROM shared_kinds))"
+    )
+}
+
+/// How many earlier versions of one item are kept, and for how long.
+const VERSIONS: i64 = 40;
+const VERSIONS_SECS: i64 = 400 * 86_400;
+/// Kinds that are remembered when their source drops them. Of any other
+/// kind nothing stays: a mail deleted or a place forgotten is gone.
+const REMEMBERED: [&str; 3] = ["event", "bill", "parcel"];
+/// Kinds of which no earlier version is kept: each is a moment by itself.
+const UNVERSIONED: [&str; 1] = ["location"];
+
+/// What an item was before a source changed it or dropped it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Earlier {
+    pub item: String,
+    /// When it happened, as it stood then.
+    pub at: u64,
+    pub title: String,
+    /// The fields that changed, as they were; null for one it did not
+    /// have. For an item that was dropped, all its fields.
+    pub was: serde_json::Map<String, serde_json::Value>,
+    /// When the box learnt that it was no longer so.
+    pub until: u64,
+    /// The source dropped it, rather than changing it.
+    pub gone: bool,
+}
+
+/// Something the box told the person of its own accord.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    pub at: u64,
+    pub title: String,
+    /// `useful`, `later`, `less`, or empty.
+    pub answer: String,
+    /// They wrote back in its thread.
+    pub replied: bool,
+}
+
+/// The notices whose usefulness the person can judge: what the box or a
+/// workflow told them unasked, and not a question that wants an answer.
+const JUDGED: &str = "((by LIKE 'chat:%' OR by LIKE 'workflow:%') AND choices = '')";
+
 /// One stored item: `(type, title, occurred_at, source id, payload)`.
 pub type ItemRow = (String, String, u64, String, String);
 
@@ -43,6 +103,19 @@ CREATE TABLE IF NOT EXISTS items (
   deleted INTEGER NOT NULL DEFAULT 0,
   UNIQUE (source, external_id)
 );
+
+-- What an item was before its source changed or dropped it: `was` holds
+-- the fields that differ, as they were (null: not there).
+CREATE TABLE IF NOT EXISTS item_versions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL,
+  occurred_at INTEGER NOT NULL, title TEXT NOT NULL, was TEXT NOT NULL,
+  known_from INTEGER NOT NULL, known_until INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS item_versions_item ON item_versions (item, seq);
+CREATE INDEX IF NOT EXISTS item_versions_until ON item_versions (known_until);
+
+-- Of the sources whose items stay on the box: the kinds the person shares.
+CREATE TABLE IF NOT EXISTS shared_kinds (source TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (source, kind));
 
 -- Layer 2, the types a person writes themselves: note, task, list_item.
 -- Each is a Loro document; title and body are rendered from it for search.
@@ -289,6 +362,60 @@ pub fn column_name(name: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// The fields of `old` that are not the same in `new`, as they were.
+fn differs(old: &str, new: &str) -> serde_json::Map<String, serde_json::Value> {
+    let fields = |raw: &str| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).unwrap_or_default();
+    let (old, new) = (fields(old), fields(new));
+    let mut was: serde_json::Map<_, _> = old
+        .iter()
+        .filter(|(k, v)| new.get(*k) != Some(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    was.extend(new.keys().filter(|k| !old.contains_key(*k)).map(|k| (k.clone(), serde_json::Value::Null)));
+    was
+}
+
+/// Keep what an item was. Nothing of a `HOME_ONLY` source is kept twice.
+#[allow(clippy::too_many_arguments)]
+fn version_keep(
+    db: &Connection,
+    id: &str,
+    source: &str,
+    kind: &str,
+    at: i64,
+    title: &str,
+    was: &serde_json::Map<String, serde_json::Value>,
+    since: i64,
+    now: i64,
+    gone: bool,
+) -> Result<()> {
+    let kept = db.execute(
+        "INSERT INTO item_versions (item, source, type, occurred_at, title, was, known_from, known_until, gone)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+         WHERE NOT EXISTS (SELECT 1 FROM sources WHERE id = ?2 AND connector IN (SELECT value FROM json_each(?10)))",
+        params![
+            id,
+            source,
+            kind,
+            at,
+            title,
+            serde_json::to_string(was)?,
+            since,
+            now,
+            gone,
+            serde_json::to_string(&HOME_ONLY)?
+        ],
+    )?;
+    if kept > 0 {
+        db.execute(
+            "DELETE FROM item_versions WHERE item = ?1 AND seq NOT IN (SELECT seq FROM item_versions WHERE item = ?1 ORDER BY seq DESC LIMIT ?2)",
+            params![id, VERSIONS],
+        )?;
+        db.execute("DELETE FROM item_versions WHERE known_until < ?1", [now - VERSIONS_SECS])?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Open (or create) an encrypted database with a 32-byte key. Fails when
     /// the key is wrong.
@@ -321,6 +448,13 @@ impl Store {
         // Stores made before a notice could be done with.
         if conn.prepare("SELECT done FROM notices LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE notices ADD COLUMN done INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // Stores made before a notice could be answered with how useful it was.
+        if conn.prepare("SELECT answer FROM notices LIMIT 0").is_err() {
+            conn.execute_batch(
+                "ALTER TABLE notices ADD COLUMN answer TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE notices ADD COLUMN back_at INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         if conn.prepare("SELECT room FROM sources LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE sources ADD COLUMN room TEXT NOT NULL DEFAULT ''")?;
@@ -694,13 +828,26 @@ impl Store {
         let hash = hex::encode(sha2::Sha256::digest(format!("{at}\n{title}\n{text}\n{payload}")));
         let mut db = self.db();
         let tx = db.transaction()?;
-        let old: Option<String> = tx
-            .query_row("SELECT hash FROM items WHERE id = ?1 AND deleted = 0", [&id], |r| r.get(0))
+        let old: Option<(String, i64, String, String, i64)> = tx
+            .query_row(
+                "SELECT hash, coalesce(occurred_at, 0), title, payload, ingested_at FROM items WHERE id = ?1 AND deleted = 0",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
             .optional()?;
-        if old.as_deref() == Some(hash.as_str()) {
+        if old.as_ref().is_some_and(|(was, ..)| *was == hash) {
             return Ok(None);
         }
         let now = crate::now() as i64;
+        if let Some((_, old_at, old_title, old_payload, since)) = &old
+            && !UNVERSIONED.contains(&kind)
+        {
+            let was = differs(old_payload, payload);
+            // What only a search sees changed: there is nothing to look back on.
+            if *old_at != at as i64 || old_title != title || !was.is_empty() {
+                version_keep(&tx, &id, source, kind, *old_at, old_title, &was, *since, now, false)?;
+            }
+        }
         tx.execute(
             "INSERT INTO items (id, source, account, external_id, type, occurred_at, payload, schema_version, ingested_at, hash, title, deleted)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, 0)
@@ -743,6 +890,17 @@ impl Store {
         };
         let now = crate::now() as i64;
         for id in &gone {
+            if REMEMBERED.contains(&kind) {
+                let (at, title, payload, since): (i64, String, String, i64) = tx.query_row(
+                    "SELECT coalesce(occurred_at, 0), title, payload, ingested_at FROM items WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let was = serde_json::from_str(&payload).unwrap_or_default();
+                version_keep(&tx, id, source, kind, at, &title, &was, since, now, true)?;
+            } else {
+                tx.execute("DELETE FROM item_versions WHERE item = ?1", [id])?;
+            }
             tx.execute(
                 "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, 'delete', ?3, 'source')",
                 rusqlite::params![kind, id, now],
@@ -754,6 +912,80 @@ impl Store {
         Ok(gone.len())
     }
 
+    /// Which kinds of a source of `HOME_ONLY` the person shares.
+    pub fn source_shared(&self, id: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT kind FROM shared_kinds WHERE source = ?1 ORDER BY kind")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The person chooses what of such a source may be read by their
+    /// models, and by the assistants and workflows they let: these kinds
+    /// and no others, from now on.
+    pub fn source_share(&self, id: &str, kinds: &[String]) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM shared_kinds WHERE source = ?1", [id])?;
+        for kind in kinds {
+            tx.execute("INSERT OR IGNORE INTO shared_kinds (source, kind) VALUES (?1, ?2)", [id, kind.as_str()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The sources a kind is not to be read from: those named, and those
+    /// of `HOME_ONLY` that do not share it. For a query that cannot ask
+    /// `sources` itself; to be called before the database is taken.
+    fn closed(&self, kind: &str, without: &[String]) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id FROM sources WHERE connector IN (SELECT value FROM json_each(?1))
+             AND id NOT IN (SELECT source FROM shared_kinds WHERE kind = ?2)",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![serde_json::to_string(&HOME_ONLY)?, kind], |r| r.get::<_, String>(0))?;
+        let mut all: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+        all.extend(without.iter().cloned());
+        Ok(all)
+    }
+
+    /// What an item was before, the latest first.
+    pub fn item_earlier(&self, id: &str, limit: usize) -> Result<Vec<Earlier>> {
+        self.earlier("item = ?1", id, limit, &[])
+    }
+
+    /// What items of a kind were before a source changed or dropped them,
+    /// for what the box learnt after a moment; the latest first.
+    pub fn earlier_since(&self, kind: &str, after: u64, limit: usize, without: &[String]) -> Result<Vec<Earlier>> {
+        let kind = kind.replace('\'', "''");
+        self.earlier(
+            &format!("type = '{kind}' AND known_until > CAST(?1 AS INTEGER)"),
+            &after.to_string(),
+            limit,
+            without,
+        )
+    }
+
+    fn earlier(&self, of: &str, value: &str, limit: usize, without: &[String]) -> Result<Vec<Earlier>> {
+        let open = open_only("");
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT item, occurred_at, title, was, known_until, gone FROM item_versions
+             WHERE {of} AND source NOT IN (SELECT value FROM json_each(?2)) AND {open} ORDER BY seq DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![value, serde_json::to_string(without)?, limit as i64], |r| {
+            Ok(Earlier {
+                item: r.get(0)?,
+                at: r.get::<_, i64>(1)? as u64,
+                title: r.get(2)?,
+                was: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                until: r.get::<_, i64>(4)? as u64,
+                gone: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Items dated from `since` up to, not including, `until` (0: no end).
     /// With an end the soonest come first; without, the latest.
     pub fn items_search(&self, query: &str, kinds: &[String], since: u64, until: u64, limit: usize) -> Result<Vec<SearchHit>> {
@@ -762,6 +994,7 @@ impl Store {
 
     /// The same, without what the sources in `without` brought in.
     pub fn items_search_without(&self, query: &str, kinds: &[String], since: u64, until: u64, limit: usize, without: &[String]) -> Result<Vec<SearchHit>> {
+        let open = open_only("i.");
         if kinds.is_empty() {
             return Ok(Vec::new());
         }
@@ -775,7 +1008,7 @@ impl Store {
             format!(
                 "SELECT i.id, i.type, i.title, substr(json_extract(i.payload, '$.text'), 1, 200), i.occurred_at FROM items i
                  WHERE i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks})
-                 AND i.source NOT IN (SELECT value FROM json_each(?)) ORDER BY i.occurred_at {order} LIMIT ?"
+                 AND i.source NOT IN (SELECT value FROM json_each(?)) AND {open} ORDER BY i.occurred_at {order} LIMIT ?"
             )
         } else {
             values.push(Box::new(terms.join(" ")));
@@ -783,7 +1016,7 @@ impl Store {
                 "SELECT i.id, i.type, i.title, snippet(items_fts, 2, '', '', ' … ', 30), i.occurred_at
                  FROM items_fts JOIN items i ON i.id = items_fts.id
                  WHERE items_fts MATCH ? AND i.deleted = 0 AND i.occurred_at >= ? AND i.occurred_at < ? AND i.type IN ({marks})
-                 AND i.source NOT IN (SELECT value FROM json_each(?)) ORDER BY i.occurred_at {order} LIMIT ?"
+                 AND i.source NOT IN (SELECT value FROM json_each(?)) AND {open} ORDER BY i.occurred_at {order} LIMIT ?"
             )
         };
         values.push(Box::new(since as i64));
@@ -863,6 +1096,7 @@ impl Store {
             let id = format!("{kind}_{}", &hex::encode(sha2::Sha256::digest(format!("{RECORDS}\n{key}")))[..20]);
             if tx.execute("DELETE FROM items WHERE id = ?1 AND source = ?2", [&id, RECORDS])? > 0 {
                 tx.execute("DELETE FROM items_fts WHERE id = ?1", [&id])?;
+                tx.execute("DELETE FROM item_versions WHERE item = ?1", [&id])?;
                 tx.execute(
                     "INSERT INTO changes (type, id, op, at, by) VALUES (?1, ?2, 'delete', ?3, 'source')",
                     rusqlite::params![kind, id, now],
@@ -876,8 +1110,11 @@ impl Store {
 
     /// The titles of the items of a kind whose own time lies between two moments.
     pub fn titles_between(&self, kind: &str, from: u64, to: u64) -> Result<Vec<String>> {
+        let open = open_only("");
         let db = self.db();
-        let mut stmt = db.prepare("SELECT title FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at <= ?3 LIMIT 200")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT title FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at <= ?3 AND {open} LIMIT 200"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![kind, from as i64, to as i64], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -890,12 +1127,13 @@ impl Store {
 
     /// The same, without what the sources in `without` brought in.
     pub fn items_between_without(&self, kind: &str, from: u64, to: u64, limit: usize, without: &[String]) -> Result<Vec<(String, u64, String)>> {
+        let open = open_only("");
         let db = self.db();
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND occurred_at >= ?2 AND occurred_at < ?3
-             AND source NOT IN (SELECT value FROM json_each(?5))
-             ORDER BY occurred_at, ingested_at LIMIT ?4",
-        )?;
+             AND source NOT IN (SELECT value FROM json_each(?5)) AND {open}
+             ORDER BY occurred_at, ingested_at LIMIT ?4"
+        ))?;
         let rows = stmt.query_map(
             rusqlite::params![
                 kind,
@@ -919,10 +1157,11 @@ impl Store {
 
     /// One item: (type, title, when, source id, payload).
     pub fn item(&self, id: &str) -> Result<Option<ItemRow>> {
+        let open = open_only("");
         Ok(self
             .db()
             .query_row(
-                "SELECT type, title, occurred_at, source, payload FROM items WHERE id = ?1 AND deleted = 0",
+                &format!("SELECT type, title, occurred_at, source, payload FROM items WHERE id = ?1 AND deleted = 0 AND {open}"),
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?, r.get(4)?)),
             )
@@ -936,8 +1175,11 @@ impl Store {
 
     /// The same, without what the sources in `without` brought in.
     pub fn item_counts_without(&self, without: &[String]) -> Result<Vec<(String, u64)>> {
+        let open = open_only("");
         let db = self.db();
-        let mut stmt = db.prepare("SELECT type, count(*) FROM items WHERE deleted = 0 AND source NOT IN (SELECT value FROM json_each(?1)) GROUP BY type")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT type, count(*) FROM items WHERE deleted = 0 AND source NOT IN (SELECT value FROM json_each(?1)) AND {open} GROUP BY type"
+        ))?;
         let rows = stmt.query_map([serde_json::to_string(without)?], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1016,6 +1258,8 @@ impl Store {
         )?;
         tx.execute("DELETE FROM items_fts WHERE id IN (SELECT id FROM items WHERE source = ?1)", [id])?;
         tx.execute("DELETE FROM items WHERE source = ?1", [id])?;
+        tx.execute("DELETE FROM item_versions WHERE source = ?1", [id])?;
+        tx.execute("DELETE FROM shared_kinds WHERE source = ?1", [id])?;
         tx.execute("DELETE FROM source_state WHERE source_id = ?1", [id])?;
         tx.execute("DELETE FROM source_log WHERE source_id = ?1", [id])?;
         tx.execute("DELETE FROM approvals WHERE source_id = ?1 AND state = 'waiting'", [id])?;
@@ -1180,12 +1424,13 @@ impl Store {
 
     /// The same, without what the sources in `without` brought in.
     pub fn kind_columns_without(&self, kind: &str, without: &[String]) -> Result<Vec<TableColumn>> {
+        let open = open_only("");
         let mut all = self.table(kind)?.map(|t| t.columns).unwrap_or_default();
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT DISTINCT f.key FROM (SELECT payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?2)) ORDER BY ingested_at DESC LIMIT 200) i,
-             json_each(i.payload) f WHERE f.type NOT IN ('object', 'array') ORDER BY f.key",
-        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT DISTINCT f.key FROM (SELECT payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?2)) AND {open} ORDER BY ingested_at DESC LIMIT 200) i,
+             json_each(i.payload) f WHERE f.type NOT IN ('object', 'array') ORDER BY f.key"
+        ))?;
         let found = stmt.query_map(rusqlite::params![kind, serde_json::to_string(without)?], |r| r.get::<_, String>(0))?;
         for name in found.flatten().filter(|n| column_name(n) && !["id", "title", "at"].contains(&n.as_str())) {
             if !all.iter().any(|c| c.name == name) {
@@ -1207,9 +1452,11 @@ impl Store {
     /// The same, where the rows the sources in `without` brought in are
     /// not there to be read.
     pub fn ask_sql_without(&self, sql: &str, kinds: &[String], own: &[String], without: &[String]) -> Result<SqlAnswer> {
-        let not: String = without.iter().map(|id| format!(" AND source <> '{}'", id.replace('\'', "''"))).collect();
         let mut views: Vec<(String, String)> = Vec::new();
         for kind in kinds.iter().filter(|k| column_name(k)) {
+            // Written out, for the view may read no table but `items`.
+            let closed = self.closed(kind, without)?;
+            let not: String = closed.iter().map(|id| format!(" AND source <> '{}'", id.replace('\'', "''"))).collect();
             let mut select = "SELECT id, title, CASE WHEN occurred_at > 0 THEN datetime(occurred_at, 'unixepoch') END AS at".to_string();
             for column in self.kind_columns_without(kind, without)? {
                 let field = format!("json_extract(payload, '$.\"{}\"')", column.name);
@@ -1652,8 +1899,11 @@ impl Store {
     /// Every item of a kind, whoever brought it in: its external id and
     /// its fields as JSON, the latest first.
     pub fn items_of(&self, kind: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let open = open_only("");
         let db = self.db();
-        let mut stmt = db.prepare("SELECT external_id, payload FROM items WHERE type = ?1 AND deleted = 0 ORDER BY occurred_at DESC LIMIT ?2")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT external_id, payload FROM items WHERE type = ?1 AND deleted = 0 AND {open} ORDER BY occurred_at DESC LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![kind, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1661,12 +1911,13 @@ impl Store {
     /// The external ids of the items of a kind that sources brought in
     /// between two change numbers.
     pub fn news_ids(&self, kind: &str, after: u64, upto: u64, without: &[String]) -> Result<Vec<String>> {
+        let open = open_only("i.");
         let db = self.db();
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT i.external_id FROM changes c JOIN items i ON i.id = c.id
              WHERE c.seq > ?2 AND c.seq <= ?3 AND c.type = ?1 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0
-             AND i.source NOT IN (SELECT value FROM json_each(?4))",
-        )?;
+             AND i.source NOT IN (SELECT value FROM json_each(?4)) AND {open}"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![kind, after as i64, upto as i64, serde_json::to_string(without)?], |r| {
             r.get(0)
         })?;
@@ -1892,11 +2143,12 @@ impl Store {
 
     /// The same, without what the sources in `without` brought in.
     pub fn items_latest_without(&self, kind: &str, limit: usize, without: &[String]) -> Result<Vec<(String, u64, String)>> {
+        let open = open_only("");
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?3))
-             ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?2",
-        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT title, occurred_at, payload FROM items WHERE type = ?1 AND deleted = 0 AND source NOT IN (SELECT value FROM json_each(?3)) AND {open}
+             ORDER BY occurred_at DESC, ingested_at DESC LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![kind, limit as i64, serde_json::to_string(without)?], |r| {
             Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
         })?;
@@ -2110,14 +2362,15 @@ impl Store {
     /// and the titles of the latest few. Returns the number to look from
     /// next time.
     pub fn news_since(&self, seq: u64, titles: usize, without: &[String]) -> Result<(Vec<NewsKind>, u64)> {
+        let open = open_only("i.");
         let db = self.db();
         let last = last_seq(&db)?;
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT c.type, i.title FROM changes c JOIN items i ON i.id = c.id
              WHERE c.seq > ?1 AND c.seq <= ?2 AND c.op = 'create' AND c.by LIKE 'source:%' AND i.deleted = 0
-             AND i.source NOT IN (SELECT value FROM json_each(?3))
-             ORDER BY c.seq DESC LIMIT 2000",
-        )?;
+             AND i.source NOT IN (SELECT value FROM json_each(?3)) AND {open}
+             ORDER BY c.seq DESC LIMIT 2000"
+        ))?;
         let rows = stmt.query_map(rusqlite::params![seq as i64, last as i64, serde_json::to_string(without)?], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -2483,6 +2736,56 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// The person says how useful a notice was. `useful` is remembered and
+    /// it stays; `later` takes it away until `back_at`; `less` is
+    /// remembered and it goes. False when there is no such notice, or it
+    /// is not one that can be judged.
+    pub fn notice_judge(&self, seq: u64, answer: &str, back_at: u64) -> Result<bool> {
+        let back_at = if answer == "later" { back_at as i64 } else { 0 };
+        let n = self.db().execute(
+            &format!("UPDATE notices SET answer = ?2, back_at = ?3, done = CASE WHEN ?2 = 'less' THEN 1 ELSE done END WHERE seq = ?1 AND {JUDGED}"),
+            rusqlite::params![seq as i64, answer, back_at],
+        )?;
+        if n > 0 {
+            self.changed("notice", &seq.to_string(), "update");
+        }
+        Ok(n > 0)
+    }
+
+    /// What the box told them by itself in its looks since a moment, the
+    /// latest first: titles, and what they made of it.
+    pub fn told_since(&self, since: u64, limit: usize) -> Result<Vec<Told>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT d.at, coalesce(n.title, t.title, ''), coalesce(n.answer, ''),
+                    EXISTS (SELECT 1 FROM chat c WHERE c.thread = d.thread AND c.who = 'you')
+             FROM decisions d LEFT JOIN threads t ON t.id = d.thread
+             LEFT JOIN notices n ON n.seq = (SELECT min(seq) FROM notices WHERE by = 'chat:' || d.thread)
+             WHERE d.thread <> '' AND d.why IN ('time', 'news', 'asked') AND d.at >= ?1 ORDER BY d.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map([since as i64, limit as i64], |r| {
+            Ok(Told {
+                at: r.get::<_, i64>(0)? as u64,
+                title: r.get(1)?,
+                answer: r.get(2)?,
+                replied: r.get(3)?,
+            })
+        })?;
+        let all: Vec<Told> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(all.into_iter().filter(|t| !t.title.is_empty()).collect())
+    }
+
+    /// The workflows whose messages the person asked for less of since a
+    /// moment, by id, the latest first.
+    pub fn less_of(&self, since: u64) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT substr(by, 10) FROM notices WHERE by LIKE 'workflow:%' AND answer = 'less' AND at >= ?1 GROUP BY by ORDER BY max(seq) DESC LIMIT 5",
+        )?;
+        let rows = stmt.query_map([since as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What was asked under this name is answered or over: its notices
     /// are done with and offer no answers any more.
     pub fn notices_close(&self, run: &str) -> Result<()> {
@@ -2521,12 +2824,13 @@ impl Store {
     }
 
     /// What the person still has before them: notices they are not done
-    /// with, of the last day, newest first.
+    /// with, of the last day, newest first. One put off for later is
+    /// away until then, and there for a day after.
     pub fn notices(&self, limit: usize) -> Result<Vec<Notice>> {
         Ok(self
             .notices_all(500)?
             .into_iter()
-            .filter(|(n, done)| !done && n.at + 86_400 > crate::now())
+            .filter(|(n, done)| !done && n.at.max(n.back_at) + 86_400 > crate::now() && n.back_at <= crate::now())
             .map(|(n, _)| n)
             .take(limit)
             .collect())
@@ -2536,13 +2840,14 @@ impl Store {
     /// done with it.
     pub fn notices_all(&self, limit: usize) -> Result<Vec<(Notice, bool)>> {
         let db = self.db();
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT seq, at, title, text, by, run,
                     CASE WHEN notices.run LIKE 'device:%' OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0)
-                         THEN choices ELSE '' END, map, done
-             FROM notices ORDER BY seq DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit as i64], |r| {
+                         THEN choices ELSE '' END, map, done,
+                    CASE WHEN answer = 'later' AND back_at <= ?2 THEN '' ELSE answer END, back_at, {JUDGED}
+             FROM notices ORDER BY seq DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit as i64, crate::now() as i64], |r| {
             Ok((
                 Notice {
                     seq: r.get::<_, i64>(0)? as u64,
@@ -2553,6 +2858,9 @@ impl Store {
                     run: r.get(5)?,
                     choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
                     map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
+                    answer: r.get(9)?,
+                    back_at: r.get::<_, i64>(10)? as u64,
+                    judged: r.get(11)?,
                 },
                 r.get::<_, i64>(8)? != 0,
             ))
@@ -2763,4 +3071,160 @@ fn view_vv(view: &NoteView) -> Result<Vec<u8>> {
 
 fn last_seq(db: &Connection) -> Result<u64> {
     Ok(db.query_row("SELECT coalesce(max(seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))? as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(dir: &Path) -> Store {
+        Store::open(&dir.join("p.db"), &[7; 32], true).unwrap()
+    }
+
+    #[test]
+    fn what_an_item_was_is_kept_when_it_changes_or_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let put = |kind: &str, at: u64, title: &str, fields: &str| store.item_put("src_a", "", kind, "1", at, title, "words", fields).unwrap();
+        let id = put("event", 1000, "Dentist", r#"{"place":"Elm Street","room":2}"#).unwrap();
+        assert!(store.item_earlier(&id, 10).unwrap().is_empty());
+        // The same again is no change; another time and place are.
+        assert!(put("event", 1000, "Dentist", r#"{"place":"Elm Street","room":2}"#).is_none());
+        put("event", 5000, "Dentist", r#"{"place":"Oak Lane","room":2,"note":"early"}"#).unwrap();
+        let was = store.item_earlier(&id, 10).unwrap();
+        assert_eq!((was.len(), was[0].at, was[0].title.as_str(), was[0].gone), (1, 1000, "Dentist", false));
+        assert_eq!(
+            serde_json::Value::Object(was[0].was.clone()),
+            serde_json::json!({ "place": "Elm Street", "note": null })
+        );
+        assert_eq!(store.earlier_since("event", 0, 10, &[]).unwrap(), was);
+        assert!(store.earlier_since("event", 0, 10, &["src_a".into()]).unwrap().is_empty());
+        assert!(store.earlier_since("bill", 0, 10, &[]).unwrap().is_empty());
+
+        // An event its source drops is remembered; a mail is not, nor what it was before.
+        store.items_keep("src_a", "event", &[]).unwrap();
+        let was = store.item_earlier(&id, 10).unwrap();
+        assert_eq!(
+            (was.len(), was[0].at, was[0].gone, was[0].was["place"].as_str()),
+            (2, 5000, true, Some("Oak Lane"))
+        );
+        assert!(store.item(&id).unwrap().is_none());
+        let mail = put("email", 1, "Hello", r#"{"text":"private","unread":true}"#).unwrap();
+        put("email", 1, "Hello", r#"{"text":"private","unread":false}"#).unwrap();
+        assert_eq!(store.item_earlier(&mail, 10).unwrap()[0].was.len(), 1, "only what changed is kept");
+        store.items_keep("src_a", "email", &[]).unwrap();
+        assert!(store.item_earlier(&mail, 10).unwrap().is_empty());
+
+        // One that changes all day keeps the latest few; a source removed takes all of it along.
+        let id = put("reading", 1, "Barrel", r#"{"n":0}"#).unwrap();
+        for n in 1..60 {
+            put("reading", 1, "Barrel", &format!(r#"{{"n":{n}}}"#)).unwrap();
+        }
+        let was = store.item_earlier(&id, 100).unwrap();
+        assert_eq!((was.len() as i64, was[0].was["n"].as_i64()), (VERSIONS, Some(58)));
+        store.source_remove("src_a").unwrap();
+        let left: i64 = store.db().query_row("SELECT count(*) FROM item_versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Every way of reading items but the person's own app passes health
+    /// over, but for the kinds they share.
+    #[test]
+    fn what_stays_on_the_box_is_read_only_where_the_person_shares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.source_add("src_h", "health", "Health", "{}", "").unwrap();
+        store.source_add("src_o", "other", "Other", "{}", "").unwrap();
+        let put = |source: &str, kind: &str, n: u64| {
+            let fields = format!(r#"{{"n":{n},"by_{source}":1}}"#);
+            store.item_put(source, "", kind, kind, 1000, source, "walking", &fields).unwrap().unwrap()
+        };
+        put("src_h", "sleep", 1);
+        let sleep = put("src_h", "sleep", 2);
+        let heart = put("src_h", "health_heart", 4);
+        let other = put("src_o", "sleep", 8);
+        put("src_o", "health_heart", 16);
+        // What each way of reading finds of a kind: how many, and from health.
+        let sees = |kind: &str| {
+            let kinds = [kind.to_string()];
+            let mut found = vec![
+                store.items_search("", &kinds, 0, 0, 10).unwrap().len(),
+                store.items_search("walking", &kinds, 0, 0, 10).unwrap().len(),
+                store.items_between(kind, 0, 9999, 10).unwrap().len(),
+                store.items_latest(kind, 10).unwrap().len(),
+                store.items_of(kind, 10).unwrap().len(),
+                store.titles_between(kind, 0, 9999).unwrap().len(),
+                store.item_counts().unwrap().iter().find(|(k, _)| k == kind).map_or(0, |(_, n)| *n as usize),
+                store
+                    .news_since(0, 10, &[])
+                    .unwrap()
+                    .0
+                    .iter()
+                    .find(|(k, ..)| k == kind)
+                    .map_or(0, |(_, n, _)| *n as usize),
+                store.news_ids(kind, 0, 9999, &[]).unwrap().len(),
+                store.ask_sql(&format!("SELECT n FROM {kind}"), &kinds, &[]).unwrap().rows.len(),
+                1 + store.kind_columns(kind).unwrap().iter().filter(|c| c.name == "by_src_h").count(),
+            ];
+            found.dedup();
+            found
+        };
+        // Nothing is shared at first.
+        assert_eq!((sees("sleep"), sees("health_heart")), (vec![1], vec![1]));
+        assert!(store.item(&sleep).unwrap().is_none() && store.item(&other).unwrap().is_some());
+        assert_eq!(store.source_items("src_h", "sleep", 10).unwrap().len(), 1);
+
+        // Sleep is shared: that, and not the heart rate beside it.
+        store.source_share("src_h", &["sleep".into()]).unwrap();
+        assert_eq!((sees("sleep"), sees("health_heart")), (vec![2], vec![1]));
+        assert!(store.item(&sleep).unwrap().is_some() && store.item(&heart).unwrap().is_none());
+        let left_out = ["src_h".to_string()];
+        assert_eq!(store.items_latest_without("sleep", 10, &left_out).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .ask_sql_without("SELECT n FROM sleep", &["sleep".into()], &[], &left_out)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+
+        // Taken back, it is closed again; and it was never kept twice.
+        store.source_share("src_h", &[]).unwrap();
+        assert_eq!(sees("sleep"), [1]);
+        let kept: i64 = store.db().query_row("SELECT count(*) FROM item_versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0);
+        store.source_share("src_h", &["sleep".into()]).unwrap();
+        store.source_remove("src_h").unwrap();
+        assert!(store.source_shared("src_h").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_notice_is_judged_put_off_or_wanted_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let told = store.notice_add("The bin goes out", "", "workflow:wf_1").unwrap();
+        let update = store.notice_add("An update is ready", "", "update").unwrap();
+        let asks = store.notice_ask("Pay it?", "", "workflow:wf_1", "run_1", &["yes".into()], None).unwrap();
+        let shown = || store.notices(10).unwrap().into_iter().map(|n| (n.seq, n.judged, n.answer)).collect::<Vec<_>>();
+        assert_eq!(
+            shown().iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(),
+            [(asks, false), (update, false), (told, true)]
+        );
+        assert!(!store.notice_judge(update, "less", 0).unwrap() && !store.notice_judge(asks, "less", 0).unwrap());
+
+        assert!(store.notice_judge(told, "useful", 0).unwrap());
+        assert_eq!(shown().last().unwrap(), &(told, true, "useful".to_string()));
+        // Later: away, then back and open to another answer, also past its first day.
+        assert!(store.notice_judge(told, "later", crate::now() + 60).unwrap());
+        assert_eq!(shown().len(), 2);
+        store
+            .db()
+            .execute("UPDATE notices SET at = at - 100000, back_at = back_at - 61 WHERE seq = ?1", [told as i64])
+            .unwrap();
+        assert_eq!(shown().last().unwrap(), &(told, true, String::new()));
+        assert!(store.less_of(0).unwrap().is_empty());
+        assert!(store.notice_judge(told, "less", 0).unwrap());
+        assert_eq!((shown().len(), store.less_of(0).unwrap()), (2, vec!["wf_1".to_string()]));
+    }
 }

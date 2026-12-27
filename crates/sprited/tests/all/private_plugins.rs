@@ -145,7 +145,7 @@ async fn a_private_plugin_is_installed_from_files_once_approved_marked_and_remov
     let approve = said["approve"].as_str().unwrap().to_string();
     assert!(!data.join("plugins/own/weather").exists(), "nothing was kept");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
     let (_, all) = phone.send("GET", "/v1/notices", None).await;
     assert!(!all.as_array().unwrap().iter().any(|n| n["by"] == "plugins"), "{all}");
     // The approval is of these two files. It is none of another component
@@ -316,7 +316,7 @@ async fn a_private_plugin_is_installed_from_files_once_approved_marked_and_remov
     assert!(names_in(&own).is_empty(), "nothing of it is left");
     assert_eq!(names_in(&data.join("plugins")), ["own"], "nothing of it among the index's plugins");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
     let (status, gone) = phone.send("DELETE", "/v1/plugins/own-weather", None).await;
     assert_eq!((status, gone["removed"].as_bool()), (200, Some(false)), "{gone}");
 
@@ -331,7 +331,7 @@ async fn a_private_plugin_is_installed_from_files_once_approved_marked_and_remov
     }
     assert!(names_in(&own).is_empty(), "nothing was installed");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
     // An approval of the earlier files is none of the newer ones.
     let mut files = PluginFiles::new(&newer, &built("weather.wasm"));
     files.approve = approve;
@@ -683,7 +683,7 @@ async fn removing_stops_what_runs_and_surviving_sources_wait_for_the_next_approv
     let rests = trouble(&gone).await;
     assert!(gone(&rests), "the run was stopped and the source rests: {rests}");
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
     let sources: Vec<SourceInfo> = phone.get("/v1/sources").await;
     assert_eq!(sources.len(), 1, "the source survives");
     // Removing again: there is nothing more to remove, and that is no error.

@@ -1,0 +1,13 @@
+{
+  "id": "health",
+  "name": "Health",
+  "version": "1",
+  "about": "Activity, sleep, workouts, heart rate and weight from Apple Health on your iPhone, as a summary of each day. It stays on your box: no AI model, assistant or workflow can read any of it until you choose what to share.",
+  "runs": false,
+  "fed_by": "phone",
+  "writes": ["health_activity", "health_heart", "health_weight", "sleep", "workout"],
+  "hosts": [],
+  "memory_mb": 8,
+  "settings": [],
+  "actions": []
+}

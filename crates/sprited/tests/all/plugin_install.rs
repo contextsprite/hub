@@ -58,9 +58,9 @@ async fn a_plugin_is_installed_checked_removed_and_fetched_again() {
     let sprite = BoxProc::start_with(SPRITED, &data, &env).await;
     let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
 
-    // A fresh box has no plugins; the index offers two.
+    // A fresh box has no plugins but its own; the index offers two.
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
     let list: PluginList = phone.get("/v1/plugins").await;
     assert_eq!(list.problem, "");
     let offered: Vec<(&str, &str, &str)> = list
@@ -68,7 +68,7 @@ async fn a_plugin_is_installed_checked_removed_and_fetched_again() {
         .iter()
         .map(|p| (p.id.as_str(), p.installed.as_str(), p.available.as_str()))
         .collect();
-    assert_eq!(offered, [("mail", "", "0.1.0"), ("weather", "", "0.1.0")]);
+    assert_eq!(offered, [("health", "1", ""), ("mail", "", "0.1.0"), ("weather", "", "0.1.0")]);
 
     // Installed: checked, kept in the data folder, usable at once.
     let (status, got) = phone.send("POST", "/v1/plugins/weather", Some(json!({}))).await;
@@ -111,7 +111,7 @@ async fn a_plugin_is_installed_checked_removed_and_fetched_again() {
     let (status, gone): (u16, Value) = phone.send("DELETE", "/v1/plugins/weather", None).await;
     assert_eq!((status, gone["removed"].as_bool()), (200, Some(true)));
     let have: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(have.is_empty());
+    assert!(have.iter().all(|c| c.id == "health"), "only what the box has itself");
 }
 
 #[tokio::test(flavor = "multi_thread")]

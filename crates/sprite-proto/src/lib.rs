@@ -929,12 +929,16 @@ pub struct SourceInfo {
     /// The room the person allowed it above the usual; zeros for none.
     #[serde(default)]
     pub room: Room,
+    /// For a source whose items stay on the box: the types the person
+    /// shares with their models, assistants and workflows.
+    #[serde(default)]
+    pub shared: Vec<String>,
     #[serde(default)]
     pub log: Vec<LogLine>,
 }
 
-/// `{"paused": true}`, `{"paused": false}`, `{"refresh": true}` or
-/// `{"room": {...}}` to allow it more room.
+/// `{"paused": true}`, `{"paused": false}`, `{"refresh": true}`,
+/// `{"room": {...}}` to allow it more room, or `{"shared": ["sleep"]}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceChange {
     #[serde(default)]
@@ -943,6 +947,10 @@ pub struct SourceChange {
     pub refresh: bool,
     #[serde(default)]
     pub room: Option<Room>,
+    /// The types of it to share, and no others: only for a source whose
+    /// items stay on the box unless the person shares them.
+    #[serde(default)]
+    pub shared: Option<Vec<String>>,
 }
 
 /// Something an assistant asked to do that waits for the person.
@@ -1905,6 +1913,24 @@ pub struct Notice {
     /// A map to show with it: a route and marks along it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<CardMap>,
+    /// Whether the person can say how useful it was, with
+    /// `POST /v1/notices/{seq}/answer`: it told them something unasked.
+    #[serde(default)]
+    pub judged: bool,
+    /// What they said of it: `useful`, `later`, `less`, or empty.
+    #[serde(default)]
+    pub answer: String,
+    /// Put off for later: when it is back on their dashboard; else 0.
+    #[serde(default)]
+    pub back_at: u64,
+}
+
+/// `POST /v1/notices/{seq}/answer`: how useful a notice was.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoticeAnswer {
+    /// `useful`: more like it. `later`: not now, show it again tomorrow.
+    /// `less`: less of this; it leaves the dashboard.
+    pub answer: String,
 }
 
 /// A place marked on a card's map.

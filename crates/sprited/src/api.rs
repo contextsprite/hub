@@ -130,6 +130,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/notices", get(notices))
         .route("/v1/cards", get(cards))
         .route("/v1/notices/{seq}", get(notice).delete(notice_done))
+        .route("/v1/notices/{seq}/answer", post(notice_answer))
         .route("/v1/model/calls", get(model_calls))
         .route("/v1/model/calls/{id}", get(model_call))
         .route("/v1/model/measurements", get(measurements))
@@ -696,6 +697,16 @@ async fn source_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, meth
         && !store.source_room(&id, &serde_json::to_string(&room).unwrap_or_default())?
     {
         return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such source"));
+    }
+    // What stays on the box is shared by the person alone, from their own
+    // device: no assistant and no model has a way here.
+    if let Some(shared) = &change.shared {
+        let row = store.source(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such source"))?;
+        let writes = hub.connectors.info(&row.connector).map(|i| i.writes).unwrap_or_default();
+        if !crate::store::HOME_ONLY.contains(&row.connector.as_str()) || shared.iter().any(|kind| !writes.contains(kind)) {
+            return Err(ApiErr::bad("this source has no such thing to share here"));
+        }
+        store.source_share(&id, shared)?;
     }
     // Either way the connector starts afresh, or stops.
     hub.source_restart(&device.person_id, &id);
@@ -1339,6 +1350,22 @@ async fn notice(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Metho
         .find(|(n, _)| n.seq == seq)
         .map(|(n, _)| Json(n))
         .ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such notice"))
+}
+
+/// The person says how useful something the box told them was.
+async fn notice_answer(State(hub): State<Arc<Hub>>, Path(seq): Path<u64>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let said: sprite_proto::NoticeAnswer = parse(&body)?;
+    if !["useful", "later", "less"].contains(&said.answer.as_str()) {
+        return Err(ApiErr::bad("the answer is useful, later or less"));
+    }
+    let back_at = crate::rounds::tomorrow(&store, crate::now());
+    if !store.notice_judge(seq, &said.answer, back_at)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such notice, or it asks for another answer"));
+    }
+    hub.bump();
+    Ok(Json(serde_json::json!({ "answer": said.answer })))
 }
 
 /// The person is done with a notice: it leaves their dashboard.

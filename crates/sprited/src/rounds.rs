@@ -52,7 +52,17 @@ const RETRY_SECS: u64 = 300;
 /// Titles shown to the model of each kind that came in.
 const TITLES: usize = 15;
 /// Kinds that arrive all day and say nothing by arriving.
-const QUIET: [&str; 3] = ["location", "place", "balance"];
+const QUIET: [&str; 8] = [
+    "location",
+    "place",
+    "balance",
+    // A day's numbers change each hour. Where they are shared, a look can ask for them.
+    "health_activity",
+    "health_heart",
+    "health_weight",
+    "sleep",
+    "workout",
+];
 
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -155,6 +165,12 @@ pub fn locked() -> (&'static str, &'static str) {
 fn midnight(now: u64, offset: i64) -> u64 {
     let local = now as i64 + offset * 60;
     (local - local.rem_euclid(86_400) - offset * 60).max(0) as u64
+}
+
+/// When something put off for later comes back: the next day, at the hour
+/// the box starts looking.
+pub fn tomorrow(store: &Store, now: u64) -> u64 {
+    midnight(now, offset_min(store)) + 86_400 + settings(store).from_hour as u64 * 3600
 }
 
 /// The tokens the box's own looks used today, by the person's calendar.
@@ -384,7 +400,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         .unwrap_or_default();
     // Something new came in, or the picture is another one than the
     // model last saw. Before the first picture there is none to differ from.
-    let changed = !news.is_empty() || crate::picture::changed(&before, &picture.facts);
+    let changed = !news.is_empty() || picture.moved || crate::picture::changed(&before, &picture.facts);
     // Looked at from here on, but only once the look has ended: the
     // model answered, or there was nothing to show it. What the model
     // saw is then what later pictures are held against, whatever it said.
@@ -452,6 +468,12 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
                 return Err("you already told them something in this round; one message is enough".into());
             }
             let title = if title.is_empty() { "Sprite noticed something" } else { title };
+            if let Some(before) = crate::picture::told_before(&store, title, crate::now()) {
+                return Err(format!(
+                    "not told: you told them “{}” already, on {before}. Tell them again only if something about it changed, with a title that says what changed.",
+                    title.trim()
+                ));
+            }
             let id = store.thread_add(title, "sprite").map_err(|e| e.to_string())?;
             store.chat_tell(&id, text).map_err(|e| e.to_string())?;
             hub.tell(&person_id, &store, title, &text.chars().take(300).collect::<String>(), &format!("chat:{id}"))
@@ -923,6 +945,8 @@ mod tests {
             ("An invoice is overdue", format!("chat:{}", made.thread))
         );
 
+        assert!(notices[0].judged && notices[0].answer.is_empty());
+
         // Nothing new: the model is not asked, unless the person asks for a round.
         let calls = asked.lock().unwrap().len();
         store.set_meta(LAST, "1").unwrap();
@@ -1037,7 +1061,7 @@ mod tests {
         let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
         assert_eq!(
             (failed.found.as_str(), failed.state.as_str(), failed.thread.as_str()),
-            ("1 email; saw: time, place, new", "failed", "")
+            ("1 email; saw: time, place, told, new", "failed", "")
         );
         assert!(failed.said.starts_with("I could not look at what came in: "), "{failed:?}");
         assert!(failed.said.ends_with("I will look at the same things again in about 5 minutes."), "{failed:?}");
@@ -1055,7 +1079,10 @@ mod tests {
         store.set_meta(RETRY, "0").unwrap();
         assert_eq!(due(&store), Some("time"));
         let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
-        assert_eq!((failed.found.as_str(), failed.state.as_str()), ("2 email; saw: time, place, new", "failed"));
+        assert_eq!(
+            (failed.found.as_str(), failed.state.as_str()),
+            ("2 email; saw: time, place, told, new", "failed")
+        );
         assert!(failed.said.ends_with("again in about 20 minutes."), "{failed:?}");
         let shown = asked.lock().unwrap().last().cloned().unwrap()["messages"][0]["content"]
             .as_str()
@@ -1070,7 +1097,10 @@ mod tests {
         store.set_meta(RETRY, "0").unwrap();
         let calls = asked.lock().unwrap().len();
         let given_up = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
-        assert_eq!((given_up.found.as_str(), given_up.state.as_str()), ("2 email; saw: time, place, new", "failed"));
+        assert_eq!(
+            (given_up.found.as_str(), given_up.state.as_str()),
+            ("2 email; saw: time, place, told, new", "failed")
+        );
         assert!(
             given_up
                 .said
@@ -1085,6 +1115,19 @@ mod tests {
         store.set_meta(LAST, "1").unwrap();
         assert!(run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().is_none());
         assert_eq!(asked.lock().unwrap().len(), calls + 1);
+
+        // Shown the same kind of thing again, the model would tell them the
+        // same: it sees that it did, and is refused.
+        store.item_put("src_mail", "", "email", "8", 8, "Invoice overdue", "", "{}").unwrap();
+        store.set_meta(LAST, "1").unwrap();
+        let again = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!((again.thread.as_str(), store.threads().unwrap().len()), ("", 1), "{again:?}");
+        {
+            let asked = asked.lock().unwrap();
+            let (first, answered) = (&asked[asked.len() - 2]["messages"], &asked[asked.len() - 1]["messages"]);
+            assert!(first[0]["content"].as_str().unwrap().contains("“An invoice is overdue”"), "{first}");
+            assert!(answered[2]["content"].to_string().contains("not told: you told them"), "{answered}");
+        }
 
         // Read, it is no longer unread; forgotten, the thread is gone.
         store.thread_seen(&made.thread).unwrap();
