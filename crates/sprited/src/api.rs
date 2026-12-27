@@ -95,6 +95,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/approvals/{id}", post(approval_answer))
         .route("/v1/workflows", get(workflows).post(workflow_add))
         .route("/v1/workflows/review", get(workflows_review).post(workflow_review))
+        .route("/v1/workflows/ready", get(workflows_ready))
+        .route("/v1/workflows/ready/{id}", post(workflow_ready_on))
         .route("/v1/workflows/{id}", get(workflow).post(workflow_change).delete(workflow_remove))
         .route("/v1/runs/{id}/reply", post(run_reply))
         .route("/v1/zone", put(zone))
@@ -854,6 +856,25 @@ async fn workflow_add(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, hea
     let store = store_for(&hub, &device)?;
     let def: serde_json::Value = parse(&body)?;
     Ok(Json(hub.workflow_add(&store, &def).map_err(|e| ApiErr::bad(e.to_string()))?))
+}
+
+/// The workflows that come with the box and this person does not have on.
+async fn workflows_ready(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ReadyWorkflow>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.workflows_ready(&*store_for(&hub, &device)?)?))
+}
+
+async fn workflow_ready_on(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<WorkflowInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(hub.workflow_ready_on(&store, &id).map_err(|e| ApiErr::bad(e.to_string()))?))
 }
 
 /// The workflows somebody other than the person made that the person

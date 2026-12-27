@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod presence;
 pub mod problems;
 pub mod push;
+pub mod ready;
 pub mod rounds;
 pub mod sources;
 pub mod store;
