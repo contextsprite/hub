@@ -174,6 +174,14 @@ fn parcel(name: &str, fields: Value) -> Value {
         "entry": [{ "record": "parcel", "key": "bell", "title": "The Bike Shop: a bell", "fields": fields }], "final": true } } })
 }
 
+/// Have it written down, and wait until it is: the box answers before a
+/// workflow that starts now has run.
+async fn written(phone: &Phone, note: Value) {
+    let note: WorkflowInfo = phone.post("/v1/workflows", note).await;
+    let runs = async || phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", note.id)).await.recent;
+    until("the parcel to be written down", runs, |r| r.iter().any(|r| r.outcome == "done")).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ring_with_a_parcel_due_asks_whether_it_came_and_shows_who_rang() {
     let dir = tempfile::tempdir().unwrap();
@@ -190,12 +198,15 @@ async fn a_ring_with_a_parcel_due_asks_whether_it_came_and_shows_who_rang() {
 
     // Now a parcel is out for delivery.
     let out = json!({ "delivered": "no", "status": "Out for delivery" });
-    let _: WorkflowInfo = phone.post("/v1/workflows", parcel("Shipped", out)).await;
+    written(&phone, parcel("Shipped", out)).await;
 
     // The same visitor rings again within the minute: that is not another ring.
     // Then somebody rings now.
     rings.send(("again", 90)).unwrap();
     rings.send(("Wy/+=", 0)).unwrap();
+    until("the second ring", runs, |r| r.len() == 2).await;
+    let second = runs().await.remove(0);
+    assert_ne!(second.outcome, "done", "it ended without asking: {second:?}");
     let asked = until("the question", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
     assert_eq!(asked[0].title, "Did it arrive? The Bike Shop: a bell");
     assert!(asked[0].text.starts_with("Someone rang at "), "{}", asked[0].text);
@@ -223,9 +234,9 @@ async fn a_parcel_said_to_be_delivered_is_held_against_what_the_door_saw() {
     tracking["states"]["BY_MAIL"]["after"][0]["delay"] = json!("3s");
     let _: WorkflowInfo = phone.post("/v1/workflows", tracking).await;
     let out = json!({ "delivered": "no", "status": "shipped", "carrier": "other", "shop": "The Bike Shop", "item": "a bell" });
-    let _: WorkflowInfo = phone.post("/v1/workflows", parcel("Shipped", out)).await;
+    written(&phone, parcel("Shipped", out)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let _: WorkflowInfo = phone.post("/v1/workflows", parcel("Came", json!({ "delivered": "yes" }))).await;
+    written(&phone, parcel("Came", json!({ "delivered": "yes" }))).await;
 
     let asked = until("the question", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
     assert!(asked[0].title.starts_with("Delivered: "), "{asked:?}");
