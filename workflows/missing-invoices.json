@@ -1,0 +1,208 @@
+{
+  "name": "Missing invoices",
+  "events": {
+    "paid": {
+      "item": "transaction",
+      "where": {
+        "all": [
+          {
+            "field": "amount",
+            "op": "lt",
+            "value": 0
+          },
+          {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "(?i)^(?:(?:the|de|het|stichting|gemeente|coop|paypal|mollie|stripe|www|via)\\W+)*(\\w[\\w-]{3,})"
+          }
+        ]
+      }
+    },
+    "skip": {
+      "reply": "skip"
+    }
+  },
+  "start": {
+    "on": [
+      "paid"
+    ],
+    "fresh": "7d"
+  },
+  "capture": {
+    "day": {
+      "field": "at"
+    },
+    "who": {
+      "field": "counterparty"
+    },
+    "word": {
+      "field": "counterparty",
+      "pattern": "(?i)^(?:(?:the|de|het|stichting|gemeente|coop|paypal|mollie|stripe|www|via)\\W+)*(\\w[\\w-]{3,})"
+    },
+    "amount": {
+      "field": "amount",
+      "pattern": "^-?(.*)$"
+    },
+    "currency": {
+      "field": "currency",
+      "default": "EUR"
+    }
+  },
+  "connections": {
+    "before": {
+      "items": "bill",
+      "where": {
+        "field": "payee",
+        "op": "matches",
+        "value": "\\b{word}\\b"
+      },
+      "from": "{long_ago}",
+      "until": "{near}",
+      "limit": 2
+    },
+    "here": {
+      "items": "bill",
+      "where": {
+        "field": "payee",
+        "op": "matches",
+        "value": "\\b{word}\\b"
+      },
+      "from": "{near}",
+      "until": "{far}",
+      "limit": 1
+    }
+  },
+  "initial": "NEW",
+  "states": {
+    "NEW": {
+      "entry": [
+        {
+          "set": {
+            "long_ago": {
+              "from": "day",
+              "add": "-400d"
+            },
+            "near": {
+              "from": "day",
+              "add": "-20d"
+            },
+            "far": {
+              "from": "day",
+              "add": "35d"
+            },
+            "on": {
+              "from": "day",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "read": [
+            "before",
+            "here"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "before.count",
+            "op": "lt",
+            "value": 2
+          },
+          "target": "DONE"
+        },
+        {
+          "if": {
+            "field": "here.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        },
+        {
+          "target": "WAIT"
+        }
+      ]
+    },
+    "WAIT": {
+      "after": [
+        {
+          "delay": "4d",
+          "do": [
+            {
+              "read": [
+                "here"
+              ]
+            }
+          ],
+          "target": "LOOK"
+        }
+      ]
+    },
+    "LOOK": {
+      "always": [
+        {
+          "if": {
+            "field": "here.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "ASK": {
+      "entry": [
+        {
+          "tell": "No invoice yet: {who}, {amount} {currency}",
+          "text": "You paid it on {on.day}. Their earlier invoices came by mail and this one did not. If you have it, send it to me in our chat.",
+          "choices": [
+            "skip"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "skip",
+          "target": "DONE"
+        }
+      ],
+      "after": [
+        {
+          "delay": "1d",
+          "do": [
+            {
+              "read": [
+                "here"
+              ]
+            }
+          ],
+          "repeat": {
+            "every": "1d"
+          }
+        }
+      ],
+      "checks": [
+        {
+          "if": {
+            "field": "here.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "DONE"
+      }
+    },
+    "DONE": {
+      "final": true
+    }
+  }
+}
