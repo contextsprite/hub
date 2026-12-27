@@ -68,6 +68,11 @@ async fn only_a_company_that_sends_invoices_is_asked_about_and_only_when_one_is_
     let asked = until("the question", &|_, n| !n.is_empty()).await;
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].title, "No invoice yet: EXAMPLE Hosting Online GmbH, 23.5 EUR");
+    // The Mind page has it under what Sprite is missing.
+    let mind: Mind = phone.get("/v1/mind").await;
+    assert_eq!((mind.missing.len(), mind.things.len()), (1, 0), "{mind:?}");
+    assert_eq!(mind.missing[0].line, asked[0].title);
+    assert!(mind.missing[0].think.contains("send it to me in our chat"), "{mind:?}");
     // It comes after all: the question is closed.
     let late = [("bill", "host 3", 7, bill("Example Hosting"))];
     let _: WorkflowInfo = phone.post("/v1/workflows", keep("Late", &late)).await;

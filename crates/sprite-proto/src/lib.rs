@@ -1481,6 +1481,78 @@ pub struct Decision {
     pub tokens: u64,
 }
 
+/// What Sprite has on its mind for the person: the Mind page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mind {
+    /// What is going on, those that ask something first, then by weight.
+    pub things: Vec<MindThing>,
+    /// What it waits to be handed: a statement, an invoice, a photo.
+    pub missing: Vec<MindThing>,
+    /// What went through its head in its latest looks, newest first.
+    pub thoughts: Vec<MindThought>,
+    /// What it worked out about the person and waits to hear is right.
+    pub guesses: Vec<MindNote>,
+    /// What it goes by: what they told it, and what they said is right.
+    pub told: Vec<MindNote>,
+    /// Whether the box has a model key: without one it thinks nothing.
+    pub model: bool,
+}
+
+/// One thing on its mind. It is answered by its id with one of
+/// `choices`; about a matter of its own anything can be said.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MindThing {
+    pub id: String,
+    pub line: String,
+    pub think: String,
+    pub next: String,
+    /// 1, settled for now, to 5, needs the person.
+    pub weight: u8,
+    pub since: u64,
+    pub at: u64,
+    pub choices: Vec<String>,
+    /// How it got there; empty for a workflow's question or a suggestion.
+    pub how: Vec<MindStep>,
+    /// The file id of a picture that goes with a question.
+    pub picture: String,
+}
+
+/// `step` is `noticed`, `wondered`, `looked`, `think`, `unsure` or `so`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MindStep {
+    pub step: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MindThought {
+    pub at: u64,
+    pub text: String,
+    /// What it came to, in a few words.
+    pub came: String,
+    /// The thread it told the person in; empty: it told nothing.
+    pub thread: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MindNote {
+    pub id: String,
+    pub text: String,
+    pub why: String,
+}
+
+/// What the person's word led to: the thread it goes on in, if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MindAnswer {
+    pub thread: String,
+}
+
 /// The conversation, oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {

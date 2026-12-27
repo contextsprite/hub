@@ -397,6 +397,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS suggestions (
                id TEXT PRIMARY KEY, at INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
                def TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS mind (
+               id TEXT PRIMARY KEY, kind TEXT NOT NULL, at INTEGER NOT NULL, touched INTEGER NOT NULL,
+               state TEXT NOT NULL DEFAULT '', kept TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS model_calls (
                id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, task TEXT NOT NULL, step TEXT NOT NULL,
                run TEXT NOT NULL, model TEXT NOT NULL, maker TEXT NOT NULL, tokens_in INTEGER NOT NULL,
@@ -2120,6 +2123,57 @@ impl Store {
             )?;
         }
         Ok(n > 0)
+    }
+
+    // ---- what is on its mind ----
+
+    /// Everything of one kind, `matter`, `guess` or `told`, oldest first.
+    pub fn mind_rows(&self, kind: &str) -> Result<Vec<crate::mind::Row>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, kind, at, touched, state, kept FROM mind WHERE kind = ?1 ORDER BY at, rowid")?;
+        let rows = stmt.query_map([kind], |r| {
+            Ok(crate::mind::Row {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                at: r.get::<_, i64>(2)? as u64,
+                touched: r.get::<_, i64>(3)? as u64,
+                state: r.get(4)?,
+                kept: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep one, or change what is kept of it.
+    pub fn mind_put(&self, id: &str, kind: &str, kept: &crate::mind::Kept) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO mind (id, kind, at, touched, kept) VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET touched = ?3, kept = ?4",
+            rusqlite::params![id, kind, crate::now() as i64, serde_json::to_string(kept)?],
+        )?;
+        // What was put away or left untouched for half a year is gone.
+        self.db().execute(
+            "DELETE FROM mind WHERE kind = 'matter' AND touched < ?1",
+            [crate::now().saturating_sub(180 * 86_400) as i64],
+        )?;
+        self.changed("mind", id, "update");
+        Ok(())
+    }
+
+    /// The person's word on one: `yes` or `no`.
+    pub fn mind_state(&self, id: &str, state: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE mind SET state = ?2, touched = ?3 WHERE id = ?1",
+            rusqlite::params![id, state, crate::now() as i64],
+        )?;
+        self.changed("mind", id, "update");
+        Ok(())
+    }
+
+    pub fn mind_remove(&self, id: &str) -> Result<()> {
+        self.db().execute("DELETE FROM mind WHERE id = ?1", [id])?;
+        self.changed("mind", id, "delete");
+        Ok(())
     }
 
     /// What sources brought in after a change number, by kind: how many
