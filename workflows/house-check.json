@@ -1,0 +1,56 @@
+{
+  "name": "Something at home seems off",
+  "events": {
+    "off": {
+      "item": "house_alert"
+    }
+  },
+  "start": {
+    "on": [
+      "off"
+    ]
+  },
+  "capture": {
+    "what": {
+      "field": "title"
+    },
+    "all": {
+      "field": "about",
+      "default": ""
+    }
+  },
+  "initial": "LOOK",
+  "states": {
+    "LOOK": {
+      "always": [
+        {
+          "if": {
+            "field": "all",
+            "op": "exists"
+          },
+          "target": "SEVERAL"
+        },
+        {
+          "target": "ONE"
+        }
+      ]
+    },
+    "ONE": {
+      "entry": [
+        {
+          "tell": "{what}"
+        }
+      ],
+      "final": true
+    },
+    "SEVERAL": {
+      "entry": [
+        {
+          "tell": "{what}",
+          "text": "{all}"
+        }
+      ],
+      "final": true
+    }
+  }
+}
