@@ -2069,7 +2069,7 @@ pub async fn chat(
          When they want rows of some kind kept and asked about later, make a table with `table_define` and fill it with `table_put`; \
          to have it filled by itself from what comes in, propose a workflow that keeps a `record` of that kind. \
          When they hand you a file, the box has read it and says with their message what it made of it: read its text with `file_read` when you need what it says; \
-         when it reads as a statement and they want it kept or counted, keep its lines with `statement_keep` and say how many there were and over which days. \
+         when it reads as a statement and they want it kept or counted, or they send it without saying what for, keep its lines with `statement_keep` and say how many there were and over which days. \
          Where there is a `reserved_transaction` kind, it holds the payments their bank has reserved but not booked yet: \
          when they ask what they spent or what came in lately, look there as well as in `transaction`, and say which amounts are still reserved; \
          a payment is never in both. \

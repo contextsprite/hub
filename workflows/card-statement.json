@@ -1,0 +1,173 @@
+{
+  "name": "Credit card statement",
+  "events": {
+    "paid": {
+      "item": "transaction",
+      "where": {
+        "all": [
+          {
+            "field": "amount",
+            "op": "lt",
+            "value": 0
+          },
+          {
+            "field": "from_file",
+            "op": "exists",
+            "value": false
+          },
+          {
+            "any": [
+              {
+                "field": "description",
+                "op": "matches",
+                "value": "(?i)(incasso|afschrijving|afrekening|aflossing|betaling|payment|repayment|collection|direct debit)\\b.{0,30}\\bcredit ?card|credit ?card.{0,30}\\b(incasso|afrekening|aflossing|bill|repayment|direct debit)|international card services"
+              },
+              {
+                "field": "counterparty",
+                "op": "matches",
+                "value": "(?i)(incasso|afschrijving|afrekening|aflossing|betaling|payment|repayment|collection|direct debit)\\b.{0,30}\\bcredit ?card|credit ?card.{0,30}\\b(incasso|afrekening|aflossing|bill|repayment|direct debit)|international card services"
+              },
+              {
+                "field": "title",
+                "op": "matches",
+                "value": "(?i)(incasso|afschrijving|afrekening|aflossing|betaling|payment|repayment|collection|direct debit)\\b.{0,30}\\bcredit ?card|credit ?card.{0,30}\\b(incasso|afrekening|aflossing|bill|repayment|direct debit)|international card services"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "skip": {
+      "reply": "skip"
+    }
+  },
+  "start": {
+    "on": [
+      "paid"
+    ],
+    "fresh": "7d"
+  },
+  "capture": {
+    "day": {
+      "field": "at"
+    },
+    "amount": {
+      "field": "amount",
+      "pattern": "^-?(.*)$"
+    },
+    "currency": {
+      "field": "currency",
+      "default": "EUR"
+    }
+  },
+  "connections": {
+    "kept": {
+      "items": "transaction",
+      "where": {
+        "field": "from_file",
+        "op": "exists",
+        "value": true
+      },
+      "from": "{since}",
+      "limit": 1
+    }
+  },
+  "initial": "NEW",
+  "states": {
+    "NEW": {
+      "entry": [
+        {
+          "set": {
+            "since": {
+              "from": "day",
+              "add": "-30d"
+            },
+            "on": {
+              "from": "day",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "read": [
+            "kept"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "kept.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "ASK": {
+      "entry": [
+        {
+          "tell": "Your credit card bill was paid: {amount} {currency}",
+          "text": "It left your account on {on.day}. I can't see what the card was used for. Send me the statement in our chat, as a PDF or CSV.",
+          "choices": [
+            "skip"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "skip",
+          "target": "DONE"
+        }
+      ],
+      "after": [
+        {
+          "delay": "1h",
+          "do": [
+            {
+              "read": [
+                "kept"
+              ]
+            }
+          ],
+          "repeat": {
+            "every": "1h"
+          }
+        },
+        {
+          "delay": "5d",
+          "do": [
+            {
+              "tell": "Still missing: your credit card statement",
+              "text": "It is for the {amount} {currency} paid on {on.day}. I will not ask for this one again.",
+              "choices": [
+                "skip"
+              ]
+            }
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "if": {
+            "field": "kept.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        }
+      ],
+      "stale": {
+        "after": "25d",
+        "target": "DONE"
+      }
+    },
+    "DONE": {
+      "final": true
+    }
+  }
+}

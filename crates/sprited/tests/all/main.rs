@@ -8,6 +8,7 @@ mod bills;
 mod browse;
 mod browser;
 mod calendar_source;
+mod card_statement;
 mod cards;
 mod chat;
 mod chores;
