@@ -252,3 +252,61 @@ async fn a_late_delivered_mail_without_a_code_lands_on_the_parcel_it_is_about() 
         both.recent
     );
 }
+
+/// A shop's mail is mostly a web page: the text of it says "follow your
+/// parcel", and the address behind those words has to come along.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_link_behind_the_words_of_a_mail_is_kept_on_the_parcel() {
+    let link = "https://carrier.example/follow/77?a=1&b=2";
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(move |Json(body): Json<Value>| async move {
+                // The model can only copy what it is shown.
+                let shown = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(&format!("Follow your parcel: {link}"));
+                let answer = json!({ "fits": true, "shop": "The Lamp Shop", "item": "a lamp", "carrier": "other", "code": null, "expected": null,
+                    "delivered": "no", "status": "on its way", "link": if shown { link } else { "" }, "known": "" });
+                Json(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": answer.to_string() }] }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let server = MailServer::start(USER, PASSWORD, &[]).await;
+    let env = [
+        ("SPRITE_CONNECTORS", connectors(&dir.path().join("connectors"), addr)),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+        ("SPRITE_MODEL_URL", format!("http://{addr}")),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let _: SourceInfo = phone
+        .post(
+            "/v1/sources",
+            json!({ "connector": "mail", "settings": { "user": USER, "password": PASSWORD, "imap_host": "127.0.0.1", "imap_port": server.imap_port.to_string(), "smtp_host": "127.0.0.1", "smtp_port": server.smtp_port.to_string(), "name": "Noor" } }),
+        )
+        .await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    let from_mail: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(FROM_MAIL).unwrap()).await;
+    server.mailbox.deliver(&format!(
+        "From: The Lamp Shop <shop@example.org>\r\nTo: Noor <{USER}>\r\nSubject: Your parcel is on its way\r\nDate: {}\r\nMessage-ID: <lamp@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Your lamp is on its way.</p><a href=\"{}\"><b>Follow</b> your parcel</a> <a href=\"https://shop.example/sale\">Sale</a>\r\n",
+        chrono::Utc::now().to_rfc2822(),
+        link.replace('&', "&amp;")
+    ));
+    let done = until(
+        "the parcel",
+        async || phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", from_mail.id)).await,
+        |w| w.recent.first().is_some_and(|r| !r.outcome.is_empty()),
+    )
+    .await;
+    assert_eq!(done.recent[0].vars["link"], link, "{:?}", done.recent[0]);
+    // An app that can look out of sight has it asked about.
+    let _: Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=1&executor=in_app&behind=true").await;
+    let mind: Mind = phone.get("/v1/mind").await;
+    assert!(mind.things.iter().any(|t| t.think.contains("carrier.example")), "{:?}", mind.things);
+}
