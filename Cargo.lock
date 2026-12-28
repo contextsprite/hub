@@ -3692,12 +3692,15 @@ dependencies = [
 name = "sprite-testkit"
 version = "0.2.19"
 dependencies = [
+ "axum",
+ "hex",
  "libc",
  "reqwest",
  "rmcp",
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sprite-init",
  "sprite-notes",
  "sprite-proto",
@@ -3751,6 +3754,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.3",
  "sprite-flow",
  "sprite-notes",

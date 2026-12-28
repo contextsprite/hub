@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
+use sprite_proto::backup::{BackupInfo, BackupStarted, RestoreRequest, RestoreResponse};
 use sprite_proto::*;
 
 use crate::hub::{ClaimError, Device, Hub};
@@ -58,6 +59,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/claim", post(claim))
+        .route("/v1/restore", post(restore))
+        .route("/v1/backup", get(backup).put(backup_start).post(backup_now).delete(backup_stop))
         .route("/v1/status", get(status))
         .route("/v1/unlock", post(unlock))
         .route("/v1/lock", post(lock))
@@ -213,21 +216,81 @@ async fn info(State(hub): State<Arc<Hub>>) -> Json<Info> {
 
 async fn claim(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<ClaimResponse> {
     let req: ClaimRequest = parse(&body)?;
-    match hub.claim(&req) {
-        Ok(done) => {
-            println!("sprited: claimed. The first device is paired and its person is the admin.");
-            Ok(Json(done))
+    let done = hub.claim(&req)?;
+    println!("sprited: claimed. The first device is paired and its person is the admin.");
+    Ok(Json(done))
+}
+
+impl From<ClaimError> for ApiErr {
+    fn from(e: ClaimError) -> Self {
+        match e {
+            ClaimError::AlreadyClaimed => ApiErr::new(StatusCode::CONFLICT, "this Sprite is already claimed"),
+            ClaimError::Paused { seconds } => ApiErr::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("too many wrong codes; try again in {} minutes", seconds.div_ceil(60)),
+            ),
+            ClaimError::WrongCode => ApiErr::new(StatusCode::FORBIDDEN, "wrong claim code"),
+            ClaimError::Expired => ApiErr::new(StatusCode::FORBIDDEN, "the claim code has expired; restart Sprite for a new one"),
+            ClaimError::Bad(msg) => ApiErr::bad(msg),
+            ClaimError::Other(e) => ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
-        Err(ClaimError::AlreadyClaimed) => Err(ApiErr::new(StatusCode::CONFLICT, "this Sprite is already claimed")),
-        Err(ClaimError::Paused { seconds }) => Err(ApiErr::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("too many wrong codes; try again in {} minutes", seconds.div_ceil(60)),
-        )),
-        Err(ClaimError::WrongCode) => Err(ApiErr::new(StatusCode::FORBIDDEN, "wrong claim code")),
-        Err(ClaimError::Expired) => Err(ApiErr::new(StatusCode::FORBIDDEN, "the claim code has expired; restart Sprite for a new one")),
-        Err(ClaimError::Bad(msg)) => Err(ApiErr::bad(msg)),
-        Err(ClaimError::Other(e)) => Err(ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
+}
+
+/// Fill this unclaimed box from a backup, then start again as that box.
+async fn restore(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<RestoreResponse> {
+    let req: RestoreRequest = parse(&body)?;
+    let done = hub.restore(&req).await?;
+    println!("sprited: a backup is ready; starting again to become that box.");
+    tokio::spawn(async {
+        // Time for the answer to reach the phone. Whatever runs `sprited`
+        // starts it again.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        unsafe { libc::raise(libc::SIGTERM) };
+    });
+    Ok(Json(done))
+}
+
+/// The store of the person who set this Sprite up: backups are theirs.
+fn backup_store(hub: &Hub, device: &Device) -> Result<Arc<Store>, ApiErr> {
+    if hub.role(&device.person_id) != "admin" {
+        return Err(ApiErr::new(
+            StatusCode::FORBIDDEN,
+            "only the person who set this Sprite up may see to its backups",
+        ));
+    }
+    store_for(hub, device)
+}
+
+async fn backup(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<BackupInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    Ok(Json(hub.backup_info(&*backup_store(&hub, &device)?)))
+}
+
+async fn backup_start(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<BackupStarted> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = backup_store(&hub, &device)?;
+    Ok(Json(hub.backup_start(&device.person_id, &store, &parse(&body)?).await?))
+}
+
+async fn backup_now(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<BackupInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = backup_store(&hub, &device)?;
+    let info = hub.backup_info(&store);
+    if !info.on {
+        return Err(ApiErr::bad("backups are off"));
+    }
+    if !info.running {
+        hub.backup_soon(&device.person_id, &store);
+    }
+    Ok(Json(BackupInfo { running: true, ..info }))
+}
+
+async fn backup_stop(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<BackupInfo> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = backup_store(&hub, &device)?;
+    hub.backup_stop(&store)?;
+    Ok(Json(hub.backup_info(&store)))
 }
 
 async fn status(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Status> {

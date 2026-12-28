@@ -4,6 +4,7 @@
 mod around_you;
 mod ask;
 mod assistant;
+mod backup;
 mod bank_source;
 mod bills;
 mod browse;

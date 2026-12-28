@@ -2,6 +2,8 @@
 //! phone that speaks `/v1/` with a pinned certificate and signed requests,
 //! and an MCP client for an agent.
 
+pub mod cloud;
+
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -223,6 +225,20 @@ impl Phone {
             person_id: done.person_id,
             data_key: done.data_key,
             household_key: done.household_key,
+            lease_keys: Vec::new(),
+        }
+    }
+
+    /// A device the box let in with these keys, as when it was restored.
+    pub fn with(addr: SocketAddr, cert_pem: &str, key: DeviceKey, done: &ClaimResponse) -> Self {
+        Phone {
+            http: pinned_client(addr, cert_pem),
+            base: format!("https://{TLS_NAME}:{}", addr.port()),
+            key,
+            device_id: done.device_id.clone(),
+            person_id: done.person_id.clone(),
+            data_key: done.data_key.clone(),
+            household_key: done.household_key.clone(),
             lease_keys: Vec::new(),
         }
     }

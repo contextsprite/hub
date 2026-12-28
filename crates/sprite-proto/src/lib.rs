@@ -4,6 +4,7 @@
 //! The box address and its certificate fingerprint come from the claim link
 //! or QR code, and the app pins that certificate.
 
+pub mod backup;
 pub mod join;
 pub mod seal;
 pub mod update;

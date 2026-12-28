@@ -14,7 +14,10 @@ sprite-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc = "0.2"
-tokio = { version = "1", features = ["time", "rt"] }
+axum = "0.8"
+hex.workspace = true
+sha1 = "0.10"
+tokio = { version = "1", features = ["time", "rt", "net"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
 rustls = "0.23"
