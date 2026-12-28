@@ -67,9 +67,9 @@
     "name": "Mail",
     "about": "Brings in mail over IMAP and sends over SMTP, with an app password. It keeps a list of the past year's mail (who, what, when, the first lines), can look on the mail server for the whole of any message, and can bring what is attached to a message onto the box to be read there.",
     "repo": "contextsprite/plugin-mail",
-    "tag": "v0.4.0",
-    "wasm_sha256": "e46e3484ee8c31bf04813ce01f60e3993f22f8d7372aeb1919c2923b288f6b67",
-    "json_sha256": "76966abbbcf24ada8548d9eafdde3e3c3f79bce0a84da3361ad8a81ebabafcc5"
+    "tag": "v0.4.1",
+    "wasm_sha256": "19b5aec4edfbb432290b5479f34210b1503107b3774ac253f77546f09983fd8a",
+    "json_sha256": "fd25604dcfbe499146d9caf6b8842e14f901566d503998912cb07744623d9491"
   },
   {
     "id": "parcel-dhl-nl",
