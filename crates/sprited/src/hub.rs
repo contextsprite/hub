@@ -74,6 +74,9 @@ pub struct Hub {
     pub(crate) net: Mutex<String>,
     /// Where releases come from; empty for none.
     pub update_url: String,
+    /// Where copies of the box are kept, and whether one is being made.
+    pub(crate) backup_url: String,
+    pub(crate) backing_up: tokio::sync::Mutex<()>,
     pub(crate) release_keys: PathBuf,
     pub(crate) available: Mutex<Option<sprite_proto::update::Manifest>>,
     pub(crate) http: reqwest::Client,
@@ -184,6 +187,8 @@ impl Hub {
             gateway: crate::lease::gateway(),
             net: Mutex::new(String::new()),
             update_url: config.update_url.trim().trim_end_matches('/').to_string(),
+            backup_url: config.backup_url.trim().trim_end_matches('/').to_string(),
+            backing_up: Default::default(),
             release_keys: config.release_keys.clone(),
             available: Mutex::new(None),
             http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
@@ -288,25 +293,10 @@ impl Hub {
         if db.query_row("SELECT count(*) FROM people", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0 {
             return Err(ClaimError::AlreadyClaimed);
         }
-        let get = |k: &str| meta_get(&db, k).ok().flatten().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let paused_until = get("claim_paused_until");
-        if paused_until > now() {
-            return Err(ClaimError::Paused { seconds: paused_until - now() });
+        if self.restoring() {
+            return Err(ClaimError::AlreadyClaimed);
         }
-        if get("claim_expires") <= now() {
-            return Err(ClaimError::Expired);
-        }
-        let code = meta_get(&db, "claim_code").map_err(other)?.unwrap_or_default();
-        if !same_code(&code, &req.code) {
-            let fails = get("claim_fails") + 1;
-            if fails >= CLAIM_MAX_FAILS {
-                meta_set(&db, "claim_fails", "0").map_err(other)?;
-                meta_set(&db, "claim_paused_until", &(now() + CLAIM_PAUSE_SECS).to_string()).map_err(other)?;
-            } else {
-                meta_set(&db, "claim_fails", &fails.to_string()).map_err(other)?;
-            }
-            return Err(ClaimError::WrongCode);
-        }
+        code_is(&db, &req.code)?;
 
         let person_id = new_id("p");
         let device_id = new_id("d");
@@ -343,6 +333,14 @@ impl Hub {
             data_key: b64(&data_key),
             household_key: b64(&household_key),
         })
+    }
+
+    /// The claim code, for a box that is filled from a backup instead.
+    pub(crate) fn claim_code_is(&self, code: &str) -> std::result::Result<(), ClaimError> {
+        if self.claimed() || self.restoring() {
+            return Err(ClaimError::AlreadyClaimed);
+        }
+        code_is(&self.db(), code)
     }
 
     // ---- devices ----
@@ -578,6 +576,31 @@ impl Hub {
                 .flatten()
             })
     }
+}
+
+/// Whether this is the claim code of an unclaimed box. Counts wrong tries.
+fn code_is(db: &Connection, given: &str) -> std::result::Result<(), ClaimError> {
+    let other = |e: anyhow::Error| ClaimError::Other(e);
+    let get = |k: &str| meta_get(db, k).ok().flatten().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let paused_until = get("claim_paused_until");
+    if paused_until > now() {
+        return Err(ClaimError::Paused { seconds: paused_until - now() });
+    }
+    if get("claim_expires") <= now() {
+        return Err(ClaimError::Expired);
+    }
+    let code = meta_get(db, "claim_code").map_err(other)?.unwrap_or_default();
+    if !same_code(&code, given) {
+        let fails = get("claim_fails") + 1;
+        if fails >= CLAIM_MAX_FAILS {
+            meta_set(db, "claim_fails", "0").map_err(other)?;
+            meta_set(db, "claim_paused_until", &(now() + CLAIM_PAUSE_SECS).to_string()).map_err(other)?;
+        } else {
+            meta_set(db, "claim_fails", &fails.to_string()).map_err(other)?;
+        }
+        return Err(ClaimError::WrongCode);
+    }
+    Ok(())
 }
 
 fn meta_get(db: &Connection, key: &str) -> Result<Option<String>> {

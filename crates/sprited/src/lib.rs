@@ -2,6 +2,7 @@
 //! memory, and serves the app API and the MCP server over one HTTPS port.
 
 pub mod api;
+pub mod backup;
 pub mod browse;
 pub mod browser;
 pub mod calendar;
@@ -64,6 +65,8 @@ pub struct Config {
     pub push_url: String,
     /// Where releases of `sprited` are fetched from. Empty: nowhere.
     pub update_url: String,
+    /// Where copies of the box are kept.
+    pub backup_url: String,
     /// The file of release keys this box trusts; it ships in the image.
     pub release_keys: PathBuf,
     /// A folder of plugins that came with the box, read-only. Usually
@@ -93,6 +96,7 @@ impl Config {
             public_listen: None,
             push_url: String::new(),
             update_url: String::new(),
+            backup_url: backup::DEFAULT_URL.into(),
             release_keys: PathBuf::from(DEFAULT_RELEASE_KEYS),
             connectors: PathBuf::from(sources::DEFAULT_CONNECTORS),
             plugins: PathBuf::new(),
@@ -118,6 +122,10 @@ impl Config {
             },
             push_url: var("SPRITE_PUSH_URL", ""),
             update_url: var("SPRITE_UPDATE_URL", ""),
+            #[cfg(feature = "test-hooks")]
+            backup_url: var("SPRITE_TEST_BACKUP_URL", backup::DEFAULT_URL),
+            #[cfg(not(feature = "test-hooks"))]
+            backup_url: backup::DEFAULT_URL.into(),
             release_keys: PathBuf::from(var("SPRITE_RELEASE_KEYS", DEFAULT_RELEASE_KEYS)),
             connectors: PathBuf::from(var("SPRITE_CONNECTORS", sources::DEFAULT_CONNECTORS)),
             plugins: PathBuf::from(var("SPRITE_PLUGINS", "")),
@@ -245,6 +253,7 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     unsafe { libc::umask(0o077) };
     // The keys live in this process's memory: keep them out of core dumps.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
+    backup::finish(&config.data_dir)?;
     let hub = Hub::open(&config, keeper::Keeper::from_env())?;
     println!("sprited {} starting; data in {}", update::running_version(), config.data_dir.display());
     print_claim(&hub);
@@ -265,6 +274,7 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     workflows::spawn(hub.clone());
     rounds::spawn(hub.clone());
     update::spawn(hub.clone());
+    backup::spawn(hub.clone());
 
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(hub.cert_pem.clone().into_bytes(), hub.key_pem.clone().into_bytes())
         .await

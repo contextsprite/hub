@@ -20,10 +20,12 @@ serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
+# What Backblaze B2 checks an upload by.
+sha1 = "0.10"
 sprite-wasm = { path = "../sprite-wasm" }
 base64.workspace = true
 url = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "fs"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 rustls = "0.23"
@@ -33,7 +35,7 @@ rmcp = { version = "3.12", features = ["server", "transport-streamable-http-serv
 http = "1"
 qrcode = { version = "0.15", default-features = false }
 libc = "0.2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
 pdf-extract = "0.12"
