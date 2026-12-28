@@ -122,6 +122,8 @@ async fn a_lost_box_comes_back_on_a_new_one() {
         },
         device_name: "New phone".into(),
         device_key: key.public_b64(),
+        confirms: true,
+        have: false,
     };
     let but = |change: &dyn Fn(&mut RestoreRequest)| {
         let mut req = req.clone();
@@ -139,8 +141,34 @@ async fn a_lost_box_comes_back_on_a_new_one() {
     assert_eq!(status, 400);
     assert!(!new_dir.path().join("restore.next").exists());
 
+    // The connection to the cloud breaks twice on the way, and the phone
+    // goes out of reach while the box is at it: neither stops it.
+    {
+        let mut c = cloud.lock().unwrap();
+        (c.cut, c.slow) = (2, Duration::from_millis(300));
+        c.from.clear();
+    }
+    let gone = tokio::time::timeout(Duration::from_millis(100), restore(new.addr, &req)).await;
+    assert!(gone.is_err(), "the phone left before the answer");
+    let (status, said) = restore(new.addr, &but(&|r| r.device_key = DeviceKey::generate().public_b64())).await;
+    assert!(
+        status == 400 && said["error"].as_str().unwrap().contains("restored already"),
+        "another cannot come between: {said}"
+    );
     let (status, said) = restore(new.addr, &req).await;
     assert_eq!(status, 200, "{said}");
+    {
+        let from = cloud.lock().unwrap().from.clone();
+        assert!(
+            from.len() == 3 && from[0] == 0 && 0 < from[1] && from[1] < from[2],
+            "it goes on where it was: {from:?}"
+        );
+    }
+    // An answer lost on its way can be had again, until the phone has it.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (status, again_said) = restore(new.addr, &req).await;
+    assert_eq!((status, &again_said), (200, &said), "the box waits for the phone");
+    assert_eq!(restore(new.addr, &but(&|r| r.have = true)).await.0, 200);
     let done: RestoreResponse = serde_json::from_value(said).unwrap();
     assert_eq!((&done.cert_pem, done.made_at), (&cert_pem, again.last_ok));
     let me = Phone::with(new.addr, &cert_pem, key, &done.claim);

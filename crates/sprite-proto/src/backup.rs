@@ -84,6 +84,13 @@ pub struct RestoreRequest {
     pub from: BackupSet,
     pub device_name: String,
     pub device_key: String,
+    /// The app says when it has the answer, with `have`. Until then the box
+    /// does not start again, so that an answer lost on its way can be asked
+    /// for once more. An app from before this leaves it out.
+    #[serde(default)]
+    pub confirms: bool,
+    #[serde(default)]
+    pub have: bool,
 }
 
 /// The device is in, and the box starts again with what the copy held. It

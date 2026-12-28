@@ -77,6 +77,7 @@ pub struct Hub {
     /// Where copies of the box are kept, and whether one is being made.
     pub(crate) backup_url: String,
     pub(crate) backing_up: tokio::sync::Mutex<()>,
+    pub(crate) filling: Mutex<Option<crate::backup::Filling>>,
     pub(crate) release_keys: PathBuf,
     pub(crate) available: Mutex<Option<sprite_proto::update::Manifest>>,
     pub(crate) http: reqwest::Client,
@@ -189,6 +190,7 @@ impl Hub {
             update_url: config.update_url.trim().trim_end_matches('/').to_string(),
             backup_url: config.backup_url.trim().trim_end_matches('/').to_string(),
             backing_up: Default::default(),
+            filling: Default::default(),
             release_keys: config.release_keys.clone(),
             available: Mutex::new(None),
             http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?,
@@ -337,7 +339,7 @@ impl Hub {
 
     /// The claim code, for a box that is filled from a backup instead.
     pub(crate) fn claim_code_is(&self, code: &str) -> std::result::Result<(), ClaimError> {
-        if self.claimed() || self.restoring() {
+        if self.claimed() {
             return Err(ClaimError::AlreadyClaimed);
         }
         code_is(&self.db(), code)
