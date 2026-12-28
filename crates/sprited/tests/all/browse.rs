@@ -312,3 +312,73 @@ async fn what_was_read_before_the_browser_stopped_is_not_lost() {
     assert_eq!(say(&phone, "When does my parcel come?").await.text, "Between 12:35 and 15:00.");
     browser.abort();
 }
+
+/// A parcel whose tracking page is known is looked at by itself while the
+/// app is open, on a website the person allowed: read, never tapped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parcels_page_is_read_by_itself() {
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|Json(body): Json<Value>| async move {
+                assert!(body["system"].as_str().unwrap().starts_with("You look at one web page"), "{body}");
+                assert!(body["messages"].to_string().contains("Between 12:35 and 15:00"), "{body}");
+                Json(uses(
+                    "report",
+                    json!({ "found": true, "status": "On its way", "from": "2030-01-04T12:35", "to": "15:00", "delivered": false }),
+                ))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let env = [("SPRITE_MODEL_URL", format!("http://{}", listener.local_addr().unwrap()))];
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Arc::new(Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await);
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    let kept = |name: &str, host: &str| json!({ "record": "parcel", "key": name, "title": name, "fields": { "delivered": "no", "link": format!("https://{host}/track") } });
+    let shipped = json!({ "name": "Shipped", "start": { "now": true }, "initial": "KEEP", "states": { "KEEP": {
+        "entry": [kept("bell", "parcels.example"), kept("lamp", "elsewhere.example")], "final": true } } });
+    let _: Value = phone.post("/v1/workflows", shipped).await;
+
+    // An app from before it could work out of sight is left alone.
+    assert_eq!(phone.send("PUT", "/v1/browser/sites", Some(json!(["parcels.example"]))).await.0, 200);
+    let none: Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=2&executor=in_app").await;
+    assert!(none.is_none(), "{none:?}");
+
+    let mut ops = Vec::new();
+    for _ in 0..6 {
+        let Some(d): Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=3&executor=in_app&behind=true").await else {
+            break;
+        };
+        let mut r = BrowserSeen::failed(&d, "", "", BrowserExecution::Executed);
+        r.ok = true;
+        match &d.step.action {
+            BrowserOp::Open { url } => {
+                assert_eq!(url, "https://parcels.example/track");
+                r.document = "doc1".into();
+                r.url = url.clone();
+                r.outline = "On its way\nBetween 12:35 and 15:00".into();
+            }
+            BrowserOp::Close => {}
+            other => panic!("unexpected step {other:?}"),
+        }
+        ops.push(serde_json::to_value(&d.step.action).unwrap()["op"].as_str().unwrap().to_string());
+        let _: Value = phone.post("/v1/browser/done", &r).await;
+    }
+    // Once: the next look is hours away, and the other website was never allowed.
+    assert_eq!(ops, ["open", "close"]);
+    let window = json!({ "name": "When", "start": { "now": true }, "initial": "SAY", "connections": { "all": { "items": "parcel" } },
+        "states": { "SAY": { "entry": [{ "read": ["all"] }, { "tell": "{all.0.title}: {all.0.window}" }], "final": true } } });
+    let _: Value = phone.post("/v1/workflows", window).await;
+    for _ in 0..100 {
+        let told: Vec<Notice> = phone.get("/v1/notices").await;
+        if let Some(n) = told.first() {
+            assert_eq!(n.title, "bell: Friday 4 January, 12:35 to 15:00");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("nothing was told");
+}

@@ -564,6 +564,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS graph_link_item ON graph_link(item);
              CREATE TABLE IF NOT EXISTS graph_fact (
                id INTEGER PRIMARY KEY AUTOINCREMENT, subject INTEGER NOT NULL, relation TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS graph_note (subject INTEGER PRIMARY KEY, written TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS contacts (
                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, org TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS contact_ways (way TEXT NOT NULL, contact INTEGER NOT NULL);

@@ -1,10 +1,17 @@
 //! What Sprite learns about a parcel in a conversation, such as from its
 //! tracking page, goes to the parcel the box follows: the doorbell and the
-//! person's day go by it.
+//! person's day go by it. A parcel with the address of its tracking page is
+//! looked at again by itself while the person has the app open.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sprite_flow::time::parse_moment;
 
+use crate::hub::Hub;
 use crate::store::Store;
 
 fn plain(code: &str) -> String {
@@ -24,6 +31,7 @@ pub fn tool() -> Value {
             "title": text("The shop and what is in it, such as `The Bike Shop: a bell`. No addresses or phone numbers."),
             "carrier": text("Who brings it."),
             "status": text("What the page says of it, in a few words."),
+            "link": text("The address of its tracking page, https, as it opened: Sprite then looks there by itself until the parcel is here."),
             "from": text("When it is expected from, as YYYY-MM-DDTHH:MM in the person's time, or only the day as YYYY-MM-DD."),
             "to": text("Until when that day, as HH:MM."),
             "delivered": { "type": "boolean", "description": "Whether the page says it was delivered." } } },
@@ -31,9 +39,16 @@ pub fn tool() -> Value {
 }
 
 pub fn keep(store: &Store, args: &Map<String, Value>) -> Result<Value, String> {
+    let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let known = known(store, &word("id"), &word("code"))?;
+    keep_as(store, known, args)
+}
+
+/// The same for the parcel with this key, or a new one.
+fn keep_as(store: &Store, known: Option<String>, args: &Map<String, Value>) -> Result<Value, String> {
     let word = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().chars().take(200).collect::<String>();
     let (code, title) = (word("code"), word("title"));
-    if title.is_empty() {
+    if title.is_empty() && known.is_none() {
         return Err("give the shop and what is in it in `title`".into());
     }
     let zone = crate::workflows::zone(store);
@@ -43,14 +58,19 @@ pub fn keep(store: &Store, args: &Map<String, Value>) -> Result<Value, String> {
         "" => None,
         _ => Some(parse_moment(&from, &like).ok_or("`from` is a moment, as YYYY-MM-DDTHH:MM, or a day")?),
     };
-    let known = known(store, &word("id"), &code)?;
     let mut fields = Map::new();
     for (name, value) in [("code", &code), ("carrier", &word("carrier")), ("status", &word("status"))] {
         if !value.is_empty() {
             fields.insert(name.into(), value.as_str().into());
         }
     }
+    let link = args.get("link").and_then(Value::as_str).unwrap_or("").trim();
+    if !link.is_empty() {
+        crate::browser::allowed_url(link).map_err(|e| e.to_string())?;
+        fields.insert("link".into(), link.into());
+    }
     if let Some(at) = &at {
+        fields.insert("expected".into(), at.format("%Y-%m-%d").to_string().into());
         let (day, to) = (at.format("%A %-d %B"), word("to"));
         let window = match (from.len() > 10, to.is_empty()) {
             (true, false) => format!("{day}, {} to {to}", at.format("%H:%M")),
@@ -73,6 +93,130 @@ pub fn keep(store: &Store, args: &Map<String, Value>) -> Result<Value, String> {
         .record_put("parcel", key, at.map(|t| t.timestamp().max(1) as u64), name, &fields, false)
         .map_err(|e| e.to_string())?;
     Ok(json!({ "kept": true, "new": new }))
+}
+
+// ---- looking by itself ----
+
+/// Between two looks at a parcel: on the day it comes, and before.
+const TODAY_SECS: u64 = 30 * 60;
+const BEFORE_SECS: u64 = 6 * 3600;
+/// So many looks in a row that found nothing, and it is left alone.
+const MISSES: u32 = 4;
+/// A parcel is followed for so long.
+const FOLLOWED_SECS: u64 = 30 * 86_400;
+/// Whether there is one to look at is asked at most this often.
+const ASKED_GAP: Duration = Duration::from_secs(if cfg!(feature = "test-hooks") { 0 } else { 60 });
+const LOOKS: &str = "parcel_looks";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Look {
+    since: u64,
+    at: u64,
+    misses: u32,
+}
+
+/// Who is being looked for now, and when that was last asked.
+static LOOKING: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
+
+fn begin(person: &str) -> bool {
+    let mut all = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    if all.get(person).is_some_and(|(asked, busy)| *busy || asked.elapsed() < ASKED_GAP) {
+        return false;
+    }
+    all.insert(person.into(), (Instant::now(), true));
+    true
+}
+
+fn end(person: &str) {
+    let mut all = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(one) = all.get_or_insert_default().get_mut(person) {
+        one.1 = false;
+    }
+}
+
+/// Wait until no look goes on, so that what the person asked for can use the browser.
+pub async fn finished(person: &str) {
+    let busy = || {
+        LOOKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|all| all.get(person).is_some_and(|p| p.1))
+    };
+    while busy() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn looks(store: &Store) -> BTreeMap<String, Look> {
+    let kept = store.meta(LOOKS).ok().flatten().unwrap_or_default();
+    serde_json::from_str(&kept).unwrap_or_default()
+}
+
+/// The parcel to look at now: its key, its name and the page. Only one on
+/// its way, with a page on a website the person allowed.
+fn due(store: &Store, now: u64) -> Option<(String, String, String)> {
+    let sites = crate::browser::sites(store).ok()?;
+    let today = crate::workflows::moment(now, &crate::workflows::zone(store)).format("%Y-%m-%d").to_string();
+    let seen = looks(store);
+    store.items_of("parcel", 200).ok()?.into_iter().find_map(|(key, payload)| {
+        let p: Value = serde_json::from_str(&payload).ok()?;
+        let word = |k: &str| p[k].as_str().unwrap_or("").to_string();
+        let link = word("link");
+        if word("delivered") == "yes" || word("received") == "yes" || !sites.contains(&crate::browser::host_of(&link)?) {
+            return None;
+        }
+        let gap = if word("expected") == today { TODAY_SECS } else { BEFORE_SECS };
+        let look = seen.get(&key).cloned().unwrap_or_default();
+        let open = look.misses < MISSES && now >= look.at + gap && (look.since == 0 || now < look.since + FOLLOWED_SECS);
+        open.then(|| (key, [word("shop"), word("item"), word("code")].join(" ").trim().to_string(), link))
+    })
+}
+
+/// The app is open and can read a page out of sight: look at a parcel that
+/// is due for it. Returns at once.
+pub fn follow(hub: &Arc<Hub>, person: &str, store: &Arc<Store>) {
+    if !crate::model::has(store) || !begin(person) {
+        return;
+    }
+    let Some((key, name, link)) = due(store, crate::now()) else {
+        return end(person);
+    };
+    let (hub, person, store) = (hub.clone(), person.to_string(), store.clone());
+    tokio::spawn(async move {
+        let report = json!({ "type": "object", "required": ["found"], "properties": {
+            "found": { "type": "boolean", "description": "Whether the page says where the parcel is or when it comes." },
+            "status": { "type": "string", "description": "Where it is now, in a few words." },
+            "from": { "type": "string", "description": "When it is expected from, as YYYY-MM-DDTHH:MM, or only the day as YYYY-MM-DD." },
+            "to": { "type": "string", "description": "Until when that day, as HH:MM." },
+            "delivered": { "type": "boolean", "description": "Whether the page says it was delivered." } } });
+        let now = crate::workflows::moment(crate::now(), &crate::workflows::zone(&store))
+            .format("%A %Y-%m-%d %H:%M")
+            .to_string();
+        let about = format!("Where the parcel {name} is and when it comes. It is now {now}. No names, addresses or phone numbers in the report.");
+        let said = crate::browse::look(&hub, &person, &store, &link, &about, report).await;
+        let mut found = matches!(said, Ok(Some(_)));
+        if let Ok(Some(Value::Object(said))) = &said {
+            let only: Map<String, Value> = said
+                .iter()
+                .filter(|(k, _)| ["status", "from", "to", "delivered"].contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            found = keep_as(&store, Some(key.clone()), &only).is_ok();
+        }
+        let mut all = looks(&store);
+        let look = all.entry(key).or_default();
+        let at = crate::now();
+        look.since = if look.since == 0 { at } else { look.since };
+        look.at = at;
+        look.misses = if found { 0 } else { look.misses + 1 };
+        all.retain(|_, l| at < l.at + 2 * FOLLOWED_SECS);
+        let _ = store.set_meta(LOOKS, &serde_json::to_string(&all).unwrap_or_default());
+        end(&person);
+        hub.bump();
+    });
 }
 
 /// The key of the parcel meant, if the box has it.

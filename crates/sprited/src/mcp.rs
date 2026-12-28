@@ -2255,7 +2255,7 @@ pub async fn chat(
          the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
          When they give you a link, or ask again about one from this conversation, go to the page itself first: that is where the answer is, not in their mail or notes. \
          If a plain read of it comes back empty or asks for a number or a sign-in, use `browse` on it at once, and give the helper what they told you, such as a tracking number and a postcode. \
-         Search what the box holds only for something the page asks for and they did not say. Answer with what the page says, such as the day and time a parcel comes, and keep that with `parcel_keep`. \
+         Search what the box holds only for something the page asks for and they did not say. Answer with what the page says, such as the day and time a parcel comes, and keep that with `parcel_keep`, with the link of the page. \
          For a website they have to be signed in to, such as a portal with their invoices, use `browse`: it works in the browser of this app while they have it open, \
          asks them there to sign in, and brings back what it downloads as files for `file_read`. Say first in a line what you are going to fetch. \
          When the answer is a handful of things with times, days or figures, such as their open parcels, what is due or what was spent where, \
