@@ -526,6 +526,27 @@ impl Note {
         }
     }
 
+    /// The blocks a copy at `their_vv` had changed that this note, at
+    /// `our_vv` before it took those changes in, has since deleted, as they
+    /// read there. A deletion wins a merge; these are what it cost.
+    pub fn lost(&self, our_vv: &[u8], their_vv: &[u8]) -> Result<Vec<Block>> {
+        let decode = |vv: &[u8]| VersionVector::decode(vv).map_err(|_| NoteError::UnknownVersion);
+        let (ours, theirs) = (decode(our_vv)?, decode(their_vv)?);
+        let mut both = VersionVector::default();
+        for (peer, n) in ours.iter() {
+            let n = (*n).min(theirs.get(peer).copied().unwrap_or(0));
+            if n > 0 {
+                both.insert(*peer, n);
+            }
+        }
+        let at = |vv: &VersionVector| -> Result<Vec<Block>> { Ok(Note::wrap(self.doc.fork_at(&self.doc.vv_to_frontiers(vv))?).blocks()) };
+        let (before, now) = (at(&both)?, self.blocks());
+        Ok(at(&theirs)?
+            .into_iter()
+            .filter(|b| !now.iter().any(|n| n.id == b.id) && before.iter().any(|a| a.id == b.id && a != b))
+            .collect())
+    }
+
     /// Merge updates or a snapshot from another copy.
     pub fn merge(&self, bytes: &[u8]) -> Result<Changed> {
         if bytes.is_empty() {

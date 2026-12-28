@@ -41,6 +41,8 @@ const FAILS: &str = "rounds_fails";
 const RETRY: &str = "rounds_retry_at";
 /// The facts of the picture the model was last asked over.
 pub(crate) const FACTS: &str = "rounds_facts";
+/// What on Sprite's own mind the model was last asked over.
+const WOKE: &str = "rounds_woke";
 /// After a round, news waits this long before it starts another: half
 /// an hour, so the mail of a morning is looked at together and the
 /// day's count lasts some hours and is not gone by breakfast.
@@ -400,7 +402,10 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         .unwrap_or_default();
     // Something new came in, or the picture is another one than the
     // model last saw. Before the first picture there is none to differ from.
-    let changed = !news.is_empty() || picture.moved || crate::picture::changed(&before, &picture.facts);
+    let woke = store.meta(WOKE).ok().flatten().unwrap_or_default();
+    let woken = picture.wakes.iter().any(|w| !woke.lines().any(|old| old == w));
+    let wakes = picture.wakes.join("\n");
+    let changed = !news.is_empty() || picture.moved || woken || crate::picture::changed(&before, &picture.facts);
     // Looked at from here on, but only once the look has ended: the
     // model answered, or there was nothing to show it. What the model
     // saw is then what later pictures are held against, whatever it said.
@@ -411,6 +416,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         let _ = store.set_meta(RETRY, "0");
         if asked {
             let _ = store.set_meta(FACTS, &facts);
+            let _ = store.set_meta(WOKE, &wakes);
         }
     };
     let keep = |found: &str, said: &str, steps: &[String], thread: &str, state: &str, tokens: u64| {
@@ -1219,7 +1225,7 @@ mod tests {
             }
         };
         let keep = |line: &str, weight: u64, choices: Value| {
-            json!({ "type": "tool_use", "id": line, "name": "mind_keep", "input": { "line": line, "think": "Nothing has replaced the hotel.", "next": "Waiting for you",
+            json!({ "type": "tool_use", "id": line, "name": "mind_keep", "input": { "line": line, "note": "Nothing has replaced the hotel.\n\nYou wrote to them on the third.", "next": "Waiting for you",
                 "weight": weight, "choices": choices, "how": [{ "step": "noticed", "text": "A mail said it is cancelled." }, { "step": "invented", "text": "Not a step." }] } })
         };
         let guess = |text: &str| json!({ "type": "tool_use", "id": text, "name": "mind_guess", "input": { "text": text, "why": "You did so three times." } });
@@ -1251,9 +1257,14 @@ mod tests {
         assert!(crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "maybe").is_err());
         crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "no").unwrap();
         let (trip, boiler) = (page.things[0].id.clone(), page.things[1].id.clone());
-        let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "think": "The engineer came.", "next": "Settled", "weight": 1 } });
+        let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "note": "The engineer came.", "look_on": "2020-01-02", "next": "Settled", "weight": 1 } });
         let (_, picture, after) = look(json!([changed, guess("You want to pay bills yourself")])).await;
         assert!(picture.contains(&format!("[{trip}] Is the trip off?")), "{picture}");
+        // Read back whole, as it was written.
+        assert!(
+            picture.contains("Nothing has replaced the hotel.\n\nYou wrote to them on the third."),
+            "{picture}"
+        );
         assert!(
             picture.contains("You like a day to think") && picture.contains("not so, they said: You want to pay bills yourself"),
             "{picture}"
@@ -1269,6 +1280,32 @@ mod tests {
         assert!(said[0].text.starts_with("Is the trip off?") && said[1].text == "It's off", "{said:?}");
         assert!(crate::mind::page(&store).unwrap().things.iter().all(|t| t.choices.is_empty()));
 
+        // What they write in a note is shown as theirs, and is a reason to look.
+        let note = page.things.iter().find(|t| t.id == trip).unwrap().note.clone();
+        let view = store.note(&note).unwrap().unwrap();
+        let add = sprite_notes::Edit::InsertBlock {
+            place: sprite_notes::Place::End,
+            block: sprite_notes::parse_markdown("I would rather go in May.").remove(0),
+        };
+        store.note_edit(&note, &view.note.version(), &[add], None, "device:phone").unwrap();
+        let shown = crate::mind::remembered(&store, "2026-01-01");
+        assert!(shown.text.contains("the person's own words: “I would rather go in May.”"), "{}", shown.text);
+        // That, and the boiler whose day has come.
+        assert_eq!(shown.wakes.len(), 2, "{:?}", shown.wakes);
+        // They told it something, and later something else instead.
+        let told = |args: Value| crate::mind::call(&store, "mind_told", args.as_object().unwrap());
+        told(json!({ "text": "Chase after a week" })).unwrap();
+        told(json!({ "text": "Chase after two weeks", "instead_of": "Chase after a week" })).unwrap();
+        let page = crate::mind::page(&store).unwrap();
+        let rules: Vec<&str> = page.told.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(rules, ["You like a day to think", "Chase after two weeks"]);
+        assert!(crate::mind::for_chat(&store).contains("- Chase after two weeks"));
+        let first = page.told[0].id.clone();
+        crate::mind::put_away(&hub, &store, &first).unwrap();
+        assert_eq!(crate::mind::page(&store).unwrap().told.len(), 1);
+        // No assistant is given these notes, and the model has them from here alone.
+        assert!(crate::store::OWN_TYPES.iter().all(|t| *t != crate::store::MEMORY));
+
         // Put away by them, it is not taken up again.
         crate::mind::put_away(&hub, &store, &trip).unwrap();
         assert!(crate::mind::answer(&hub, &person, &store, &trip, "Hello").is_err());
@@ -1282,6 +1319,12 @@ mod tests {
         assert!(picture.contains("put away by them, do not take it up again: Is the trip off?"), "{picture}");
         assert!(after.contains("do not take it up again"), "{after}");
         assert_eq!(crate::mind::page(&store).unwrap().things.len(), 1);
+        // Over, its note can still be found.
+        let args = json!({ "id": boiler, "end": "He asked nothing for it." });
+        crate::mind::call(&store, "mind_drop", args.as_object().unwrap()).unwrap();
+        let args = json!({ "search": "engineer" });
+        let found = crate::mind::call(&store, "mind", args.as_object().unwrap()).unwrap();
+        assert!(found["notes"][0]["note"].as_str().unwrap().contains("He asked nothing for it."), "{found}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

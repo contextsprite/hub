@@ -25,6 +25,7 @@ mod leave_on_time;
 mod location_source;
 mod mail_source;
 mod media;
+mod memory_notes;
 mod missing_invoices;
 mod more_room;
 mod morning_report;

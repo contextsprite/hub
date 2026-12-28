@@ -18,6 +18,7 @@ pub mod lease;
 pub mod machine;
 pub mod mcp;
 mod measurement;
+pub mod memory;
 pub mod mind;
 pub mod model;
 pub mod money;

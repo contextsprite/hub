@@ -208,6 +208,8 @@ pub struct Picture {
     pub facts: Vec<String>,
     /// An event moved or went since the last look.
     pub moved: bool,
+    /// What on its own mind asks for a look, each a reason once.
+    pub wakes: Vec<String>,
 }
 
 struct Part {
@@ -650,10 +652,6 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     }
     part("plugins", "From their plugins", lines);
 
-    // What it carries from look to look, and what they said to go by.
-    let (held, by) = crate::mind::remembered(store);
-    part("mind", "On your mind (your own notes from earlier looks, by id)", held);
-    part("rules", "What they told you to go by, or said is right about them", by);
     // What it told them before: so it does not say it again.
     part(
         "told",
@@ -687,7 +685,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
 
     // The limit: lines go from the end of the longest part. Arrivals may
     // be longer than the others, as they were before there was a picture.
-    for p in parts.iter_mut().filter(|p| !["new", "suggestions", "mind", "rules", "told"].contains(&p.name)) {
+    for p in parts.iter_mut().filter(|p| !["new", "suggestions", "told"].contains(&p.name)) {
         if p.lines.len() > LINES {
             p.cut = p.lines.len() - LINES;
             p.lines.truncate(LINES);
@@ -730,11 +728,16 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         text.push('\n');
     }
     facts.sort();
+    // What it carries from look to look and how they like things: in
+    // words, whole, and with room of their own beside the picture.
+    let mind = crate::mind::remembered(store, &here.format("%Y-%m-%d").to_string());
+    text.push_str(&mind.text);
     Picture {
         text,
-        parts: parts.iter().map(|p| p.name).collect(),
+        parts: parts.iter().map(|p| p.name).chain(mind.parts).collect(),
         facts,
         moved,
+        wakes: mind.wakes,
     }
 }
 

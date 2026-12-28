@@ -6,13 +6,16 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use sprite_notes::{Edit, Note};
+use sprite_notes::{Edit, NewBlock, Note, Place};
 use sprite_proto::{AccessEntry, AgentInfo, Change, Grant, NoteSummary, Notice, WfRun, WorkflowInfo, b64, new_id, unb64};
 
 use crate::now;
 
 /// Types a person can always write themselves, with no source connected.
 pub const OWN_TYPES: [&str; 6] = ["note", "task", "list_item", "reminder", "chore", "goal"];
+/// The notes Sprite keeps for itself and the person can read and correct
+/// (see `memory`). Not one of the types above: no assistant is given it.
+pub const MEMORY: &str = "memory";
 /// Of those, the ones whose coming due, and whose changes, are events
 /// a workflow can start from.
 pub const OWN_EVENTS: [&str; 4] = ["reminder", "chore", "task", "goal"];
@@ -700,7 +703,7 @@ impl Store {
     /// Merge a device's updates and return what the device lacks. Creates the
     /// note when the box has never seen it. Safe to repeat.
     pub fn note_sync(&self, id: &str, kind: &str, have: &[u8], updates: &[u8], by: &str) -> Result<(Vec<u8>, NoteSummary)> {
-        if !OWN_TYPES.contains(&kind) {
+        if !OWN_TYPES.contains(&kind) && kind != MEMORY {
             bail!("unknown type {kind}");
         }
         let mut db = self.db();
@@ -708,7 +711,28 @@ impl Store {
         let existing = Self::load(&tx, id)?;
         let (note, summary) = match existing {
             Some(view) => {
+                let ours = view.note.version_vector();
                 let changed = view.note.merge(updates)?;
+                // Sprite rewrites its own notes: what the person changed in
+                // one meanwhile, away from the box, is put back.
+                if view.summary.kind == MEMORY && !updates.is_empty() && !have.is_empty() {
+                    let lost = view.note.lost(&ours, have)?;
+                    let edits: Vec<Edit> = lost
+                        .into_iter()
+                        .map(|b| Edit::InsertBlock {
+                            place: Place::End,
+                            block: NewBlock {
+                                kind: b.kind,
+                                level: b.level,
+                                checked: b.checked,
+                                text: b.text,
+                            },
+                        })
+                        .collect();
+                    if !edits.is_empty() {
+                        view.note.apply_at(&view.note.version(), by, &edits)?;
+                    }
+                }
                 let summary = if changed.is_empty() && view.note.is_covered_by(&view_vv(&view)?) {
                     view.summary
                 } else {
@@ -732,7 +756,7 @@ impl Store {
 
     /// A new note written by an agent from Markdown.
     pub fn note_create(&self, kind: &str, title: &str, markdown: &str, fields: &[(String, String)], by: &str) -> Result<NoteView> {
-        if !OWN_TYPES.contains(&kind) {
+        if !OWN_TYPES.contains(&kind) && kind != MEMORY {
             bail!("unknown type {kind}");
         }
         let peer = u64::from_le_bytes(sprite_proto::random_bytes::<8>());

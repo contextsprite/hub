@@ -1503,6 +1503,8 @@ pub struct Mind {
     pub guesses: Vec<MindNote>,
     /// What it goes by: what they told it, and what they said is right.
     pub told: Vec<MindNote>,
+    /// The note those are the lines of, which the person may change.
+    pub how: String,
     /// Whether the box has a model key: without one it thinks nothing.
     pub model: bool,
 }
@@ -1525,6 +1527,8 @@ pub struct MindThing {
     pub how: Vec<MindStep>,
     /// The file id of a picture that goes with a question.
     pub picture: String,
+    /// The note a matter is written out in, which the person may change.
+    pub note: String,
 }
 
 /// `step` is `noticed`, `wondered`, `looked`, `think`, `unsure` or `so`.
