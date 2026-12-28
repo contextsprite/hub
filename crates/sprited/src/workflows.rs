@@ -42,6 +42,9 @@ const CALL_SECS: u64 = 300;
 /// be asked: this long after, and three times as long each time after it.
 const READ_AGAIN_SECS: u64 = 300;
 const READ_AGAIN: u32 = 5;
+/// How long a run waits for the person's yes to something it asked a
+/// plugin to do. After that the request is taken back.
+const YES_SECS: u64 = 3 * DAY;
 /// The most items kept for a run while it waits for an answer.
 const MISSED: usize = 50;
 
@@ -117,6 +120,9 @@ struct Calling {
     tries: u32,
     #[serde(default)]
     not_before: u64,
+    /// The request the person has to say yes to first; empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    approval: String,
 }
 
 /// The name a question to the model goes under where a tool's would.
@@ -1398,10 +1404,38 @@ impl<'a> Engine<'a> {
         true
     }
 
+    /// What came of a request for the person's yes; none while it waits.
+    fn approved(&self, id: &str, asked: u64) -> Option<std::result::Result<String, String>> {
+        let Ok(Some(row)) = self.store.approval(id) else {
+            return Some(Err("the request is gone".into()));
+        };
+        match row.state.as_str() {
+            "done" => Some(Ok(row.result)),
+            "failed" => Some(Err(row.result)),
+            "declined" => Some(Err("you said no".into())),
+            "waiting" if asked + YES_SECS <= self.now => {
+                // Said yes to later, it would be done behind the run's back.
+                let back = self
+                    .store
+                    .approval_move(id, "waiting", "declined", "It was not answered in time.")
+                    .unwrap_or(false);
+                back.then(|| Err("you did not answer in time".into()))
+            }
+            _ => None,
+        }
+    }
+
     /// What time has brought a run: an answer that did not come, a
     /// timer, the clock, a check, or going stale. True if anything happened.
     fn on_time(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data) -> bool {
         if let Some(calling) = &data.calling {
+            if !calling.approval.is_empty() {
+                let Some(result) = self.approved(&calling.approval, calling.started) else {
+                    return false;
+                };
+                self.called(w, run, data, result);
+                return true;
+            }
             if calling.started > 0 && calling.started + CALL_SECS <= self.now {
                 self.called(w, run, data, Err("no answer came".into()));
                 return true;
@@ -2409,6 +2443,7 @@ impl Hub {
         if change.enabled == Some(false) {
             for (mut run, data) in store.runs_active()?.into_iter().filter(|(r, _)| r.workflow_id == id) {
                 end(&mut run, "stopped", "The workflow was switched off.");
+                take_back(store, &data)?;
                 store.run_save(&run, &data)?;
             }
         }
@@ -2445,10 +2480,12 @@ impl Hub {
                     let input: Value = serde_json::from_str(&call.input).unwrap_or_default();
                     match self.action_do(&store, &plugin, &source, &action, &input, "a workflow").await {
                         Ok(crate::sources::Did::Done(answer)) => Ok(answer),
-                        Ok(crate::sources::Did::Waiting { why, .. }) => Err(format!(
-                            "this waits for your yes in the app{}",
-                            if why.is_empty() { String::new() } else { format!(": {why}") }
-                        )),
+                        Ok(crate::sources::Did::Waiting { id, why }) => {
+                            if let Err(e) = self.workflow_waits(&store, &call, &id, &why) {
+                                eprintln!("sprited: a workflow could not wait for a yes: {e:#}");
+                            }
+                            return;
+                        }
                         Err(said) => Err(said),
                     }
                 }
@@ -2460,6 +2497,30 @@ impl Hub {
         if let Ok(Err(e)) = done {
             eprintln!("sprited: a workflow's tool answered, and its run could not carry on: {e:#}");
         }
+    }
+
+    /// What a run asked for needs the person's yes: the run waits for it.
+    fn workflow_waits(&self, store: &Store, call: &Call, approval: &str, why: &str) -> Result<()> {
+        let found = store
+            .run(&call.run)?
+            .map(|(run, data)| (run, serde_json::from_str::<Data>(&data).unwrap_or_default()));
+        let waits = found.filter(|(run, data)| run.ended_at == 0 && data.calling.as_ref().is_some_and(|c| c.started == call.started));
+        let Some((mut run, mut data)) = waits else {
+            // The run went on or was stopped: nobody needs to say yes any more.
+            store.approval_move(approval, "waiting", "declined", "The workflow no longer needs it.")?;
+            self.bump();
+            return Ok(());
+        };
+        if let Some(c) = data.calling.as_mut() {
+            c.approval = approval.to_string();
+        }
+        step(
+            &mut run,
+            &format!("Waits for your yes{}", if why.is_empty() { ".".into() } else { format!(": {why}") }),
+        );
+        store.run_save(&run, &serde_json::to_string(&data)?)?;
+        self.bump();
+        Ok(())
     }
 
     /// A tool a run stopped for has answered.
@@ -2583,6 +2644,15 @@ pub fn spawn(hub: Arc<Hub>) {
     });
 }
 
+/// A run that was stopped needs no yes any more to what it asked for.
+fn take_back(store: &Store, data: &str) -> Result<()> {
+    let data: Data = serde_json::from_str(data).unwrap_or_default();
+    if let Some(c) = data.calling.filter(|c| !c.approval.is_empty()) {
+        store.approval_move(&c.approval, "waiting", "declined", "The workflow was switched off.")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2643,6 +2713,40 @@ mod tests {
         assert_eq!(pass(&store, READ_AGAIN_SECS + 5).len(), 1);
         answer(&store, Ok(r#"{"who":"Water"}"#.into()));
         assert_eq!(store.runs_active().unwrap()[0].0.vars["who"], "Water");
+    }
+
+    #[test]
+    fn a_run_waits_for_the_persons_yes_and_hears_the_answer() {
+        for (state, result, said) in [
+            ("done", "{}", "Used home light."),
+            ("declined", "", "Could not use home light: you said no"),
+            ("", "", "Could not use home light: you did not answer in time"),
+        ] {
+            let (_dir, store) = waiting();
+            pass(&store, 0);
+            answer(&store, Ok(r#"{"who":"Water"}"#.into()));
+            store.approval_add("ask_1", "src", "light", "{}", "a workflow").unwrap();
+            let (run, data) = store.runs_active().unwrap().remove(0);
+            let mut data: Data = serde_json::from_str(&data).unwrap();
+            data.calling = Some(Calling {
+                tool: "home.light".into(),
+                started: now(),
+                approval: "ask_1".into(),
+                ..Calling::default()
+            });
+            store.run_save(&run, &serde_json::to_string(&data).unwrap()).unwrap();
+            // Longer than a tool may take, the person may still think about it.
+            pass(&store, CALL_SECS + 60);
+            assert_eq!(store.runs_active().unwrap()[0].0.steps.len(), run.steps.len());
+            if state.is_empty() {
+                pass(&store, YES_SECS + 60);
+                assert_eq!(store.approval("ask_1").unwrap().unwrap().state, "declined");
+            } else {
+                store.approval_move("ask_1", "waiting", state, result).unwrap();
+                pass(&store, 0);
+            }
+            assert_eq!(store.runs_of("wf", 1).unwrap()[0].steps.last().unwrap().text, said);
+        }
     }
 
     #[test]
