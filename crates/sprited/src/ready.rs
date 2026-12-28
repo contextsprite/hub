@@ -91,6 +91,16 @@ const SHIPPED: &[Shipped] = &[
         def: include_str!("../../../workflows/money-on-its-way.json"),
     },
     Shipped {
+        id: "returns",
+        about: "Reminds you to send back what you are returning, and makes sure the money comes.",
+        needs: &[
+            ("email", "Connect your mail"),
+            ("transaction", "Connect your bank"),
+            ("waiting", "Turn on Money on its way"),
+        ],
+        def: include_str!("../../../workflows/returns.json"),
+    },
+    Shipped {
         id: "dates-from-mail",
         about: "Puts the appointments and deadlines from your mail in your calendar.",
         needs: &[("email", "Connect your mail")],

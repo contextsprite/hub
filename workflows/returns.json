@@ -1,0 +1,693 @@
+{
+  "name": "Returns",
+  "events": {
+    "return": {
+      "item": "email",
+      "where": {
+        "any": [
+          {
+            "field": "subject",
+            "op": "matches",
+            "value": "(?i)\\bretour|terugsturen|terugzenden|\\breturns?\\b|\\breturning\\b"
+          },
+          {
+            "field": "text",
+            "op": "matches",
+            "value": "(?i)retourlabel|retourcode|retourbon|retouraanmelding|retour aangemeld|return label|return code|return request|your return"
+          }
+        ]
+      },
+      "judge": "a message about something this person bought and is sending back, before they have sent it: the return is registered, or here is the label or code to send it with. Not a shop's general terms about returns, a round trip, or word that the return came in or the money was paid back."
+    },
+    "money": {
+      "item": "transaction",
+      "where": {
+        "field": "amount",
+        "op": "gt",
+        "value": 0
+      }
+    },
+    "promise": {
+      "item": "waiting"
+    },
+    "sent": {
+      "reply": "sent"
+    },
+    "keep": {
+      "reply": "keep"
+    }
+  },
+  "start": {
+    "on": [
+      "return"
+    ]
+  },
+  "capture": {
+    "who": {
+      "extract": "the shop it goes back to, as a short name"
+    },
+    "word": {
+      "extract": "the one word of the shop's name that a bank statement would show, letters and digits only"
+    },
+    "item": {
+      "extract": "what is sent back, in a few words",
+      "default": "your order"
+    },
+    "order": {
+      "extract": "the order number, or else the return number",
+      "default": "unknown"
+    },
+    "by": {
+      "extract": "the last day to send it back. If it says within so many days, count from the mail's date.",
+      "type": "date"
+    },
+    "how": {
+      "extract": "how to send it back, in one short sentence: which carrier or drop-off place, and whether a label must be printed or a code shown",
+      "default": ""
+    },
+    "address": {
+      "field": "from",
+      "pattern": "\"address\":\"([^\"]+)\"",
+      "default": ""
+    },
+    "subject": {
+      "field": "title",
+      "default": ""
+    },
+    "mail": {
+      "field": "message_id",
+      "default": ""
+    },
+    "language": {
+      "extract": "nl if the mail is in Dutch, otherwise en",
+      "default": "en"
+    }
+  },
+  "connections": {
+    "same": {
+      "items": "return",
+      "where": {
+        "all": [
+          {
+            "field": "who",
+            "op": "eq",
+            "value": "{who}"
+          },
+          {
+            "field": "status",
+            "op": "eq",
+            "value": "open"
+          },
+          {
+            "any": [
+              {
+                "field": "order",
+                "op": "eq",
+                "value": "{order}"
+              },
+              {
+                "field": "item",
+                "op": "eq",
+                "value": "{item}"
+              }
+            ]
+          }
+        ]
+      },
+      "limit": 1
+    },
+    "promised": {
+      "items": "waiting",
+      "where": {
+        "all": [
+          {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          {
+            "field": "status",
+            "op": "in",
+            "value": [
+              "open",
+              "late",
+              "reminded"
+            ]
+          }
+        ]
+      },
+      "limit": 1
+    }
+  },
+  "initial": "CHECK",
+  "states": {
+    "CHECK": {
+      "entry": [
+        {
+          "read": [
+            "same"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "any": [
+              {
+                "field": "who",
+                "op": "exists",
+                "value": false
+              },
+              {
+                "field": "word",
+                "op": "exists",
+                "value": false
+              },
+              {
+                "field": "same.count",
+                "op": "gt",
+                "value": 0
+              }
+            ]
+          },
+          "target": "NOTHING_NEW"
+        },
+        {
+          "if": {
+            "field": "by",
+            "op": "exists",
+            "value": false
+          },
+          "target": "NO_DAY"
+        },
+        {
+          "target": "DATED"
+        }
+      ]
+    },
+    "NO_DAY": {
+      "entry": [
+        {
+          "set": {
+            "by": {
+              "from": "started",
+              "add": "14d"
+            },
+            "when": "The mail gives no last day; 14 days is usual."
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "SEND"
+        }
+      ]
+    },
+    "DATED": {
+      "entry": [
+        {
+          "set": {
+            "last": {
+              "from": "by",
+              "add": "9h"
+            },
+            "when": "The last day is {last.day}."
+          }
+        }
+      ],
+      "always": [
+        {
+          "target": "SEND"
+        }
+      ]
+    },
+    "SEND": {
+      "entry": [
+        {
+          "set": {
+            "early": {
+              "from": "by",
+              "add": "-63h"
+            },
+            "last": {
+              "from": "by",
+              "add": "9h"
+            }
+          }
+        },
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "open",
+            "mail": "{event}"
+          }
+        }
+      ],
+      "on": [
+        {
+          "event": "sent",
+          "target": "SENT"
+        },
+        {
+          "event": "keep",
+          "target": "KEPT"
+        },
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        }
+      ],
+      "after": [
+        {
+          "delay": {
+            "before": "early",
+            "by": "1m"
+          },
+          "do": [
+            {
+              "tell": "Send back: {item}, to {who}",
+              "text": "{when} {how}",
+              "choices": [
+                "sent",
+                "keep"
+              ]
+            }
+          ]
+        },
+        {
+          "delay": {
+            "before": "last",
+            "by": "1m"
+          },
+          "do": [
+            {
+              "tell": "Send back today: {item}, to {who}",
+              "text": "{when} {how}",
+              "choices": [
+                "sent",
+                "keep"
+              ]
+            }
+          ]
+        }
+      ],
+      "stale": {
+        "after": "45d",
+        "target": "KEPT"
+      }
+    },
+    "SENT": {
+      "entry": [
+        {
+          "set": {
+            "gone": {
+              "from": "now",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "sent",
+            "mail": "{event}"
+          }
+        },
+        {
+          "read": [
+            "promised"
+          ]
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "promised.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "FOLLOWED"
+        },
+        {
+          "target": "WAIT"
+        }
+      ]
+    },
+    "WAIT": {
+      "on": [
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        },
+        {
+          "event": "promise",
+          "where": {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "FOLLOWED"
+        }
+      ],
+      "after": [
+        {
+          "delay": "18d",
+          "target": "LATE"
+        }
+      ]
+    },
+    "LATE": {
+      "always": [
+        {
+          "if": {
+            "any": [
+              {
+                "field": "address",
+                "op": "eq",
+                "value": ""
+              },
+              {
+                "field": "address",
+                "op": "matches",
+                "value": "(?i)no[-_.]?reply|do[-_.]?not[-_.]?reply|niet[-_.]?beantwoorden|mailer-daemon"
+              }
+            ]
+          },
+          "target": "TELL"
+        },
+        {
+          "if": {
+            "field": "language",
+            "op": "eq",
+            "value": "nl"
+          },
+          "target": "OFFER_NL"
+        },
+        {
+          "target": "OFFER_EN"
+        }
+      ]
+    },
+    "OFFER_NL": {
+      "ask": {
+        "question": "No money back yet for {item} from {who}. Ask them?",
+        "text": "You sent it back by {gone.day}. To {address}:\n\nGoedendag,\n\nIk heb {item} (bestelling {order}) uiterlijk op {gone.date} teruggestuurd en heb mijn geld nog niet terug. Kunt u mij laten weten wanneer ik het kan verwachten?\n\nMet vriendelijke groet",
+        "yes": "MAIL_NL",
+        "no": "QUIET",
+        "within": "7d",
+        "no_answer": "QUIET"
+      },
+      "on": [
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        },
+        {
+          "event": "promise",
+          "where": {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "FOLLOWED"
+        }
+      ]
+    },
+    "MAIL_NL": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{address}"
+            ],
+            "subject": "Re: {subject}",
+            "body": "Goedendag,\n\nIk heb {item} (bestelling {order}) uiterlijk op {gone.date} teruggestuurd en heb mijn geld nog niet terug. Kunt u mij laten weten wanneer ik het kan verwachten?\n\nMet vriendelijke groet",
+            "in_reply_to": "{mail}"
+          },
+          "save": "mailed"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "mailed.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "ASKED"
+        }
+      ]
+    },
+    "OFFER_EN": {
+      "ask": {
+        "question": "No money back yet for {item} from {who}. Ask them?",
+        "text": "You sent it back by {gone.day}. To {address}:\n\nHello,\n\nI sent back {item} (order {order}) on or before {gone.date}, and I have not had my money back yet. Could you let me know when I can expect it?\n\nKind regards",
+        "yes": "MAIL_EN",
+        "no": "QUIET",
+        "within": "7d",
+        "no_answer": "QUIET"
+      },
+      "on": [
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        },
+        {
+          "event": "promise",
+          "where": {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "FOLLOWED"
+        }
+      ]
+    },
+    "MAIL_EN": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{address}"
+            ],
+            "subject": "Re: {subject}",
+            "body": "Hello,\n\nI sent back {item} (order {order}) on or before {gone.date}, and I have not had my money back yet. Could you let me know when I can expect it?\n\nKind regards",
+            "in_reply_to": "{mail}"
+          },
+          "save": "mailed"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "mailed.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "ASKED"
+        }
+      ]
+    },
+    "ASKED": {
+      "on": [
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        },
+        {
+          "event": "promise",
+          "where": {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "FOLLOWED"
+        }
+      ],
+      "after": [
+        {
+          "delay": "10d",
+          "do": [
+            {
+              "tell": "Still no money back for {item} from {who}",
+              "text": "I asked {address} ten days ago. A call may be the quickest now."
+            }
+          ],
+          "target": "QUIET"
+        }
+      ]
+    },
+    "UNSENT": {
+      "entry": [
+        {
+          "tell": "The question to {who} did not go out",
+          "text": "Your mail account did not take it. The money for {item} has not come either, so this one is for you to ask after: {address}."
+        }
+      ],
+      "always": [
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "TELL": {
+      "entry": [
+        {
+          "tell": "No money back yet for {item} from {who}",
+          "text": "You sent it back by {gone.day}. Their address takes no answers, so this one is for you to ask after on their website."
+        }
+      ],
+      "always": [
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "QUIET": {
+      "on": [
+        {
+          "event": "money",
+          "where": {
+            "field": "counterparty",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "PAID"
+        },
+        {
+          "event": "promise",
+          "where": {
+            "field": "who",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "FOLLOWED"
+        }
+      ],
+      "stale": {
+        "after": "45d",
+        "target": "UNPAID"
+      }
+    },
+    "PAID": {
+      "entry": [
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "paid back",
+            "mail": "{event}"
+          }
+        }
+      ],
+      "final": true
+    },
+    "FOLLOWED": {
+      "entry": [
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "money promised",
+            "mail": "{event}"
+          }
+        }
+      ],
+      "final": true
+    },
+    "KEPT": {
+      "entry": [
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "kept",
+            "mail": "{event}"
+          }
+        }
+      ],
+      "final": true
+    },
+    "UNPAID": {
+      "entry": [
+        {
+          "record": "return",
+          "key": "{who} {order} {item}",
+          "title": "{item}, back to {who}",
+          "at": "{by}",
+          "fields": {
+            "who": "{who}",
+            "item": "{item}",
+            "order": "{order}",
+            "status": "not paid back",
+            "mail": "{event}"
+          }
+        }
+      ],
+      "final": true
+    },
+    "NOTHING_NEW": {
+      "final": true
+    }
+  }
+}
