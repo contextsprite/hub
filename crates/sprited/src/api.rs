@@ -1674,6 +1674,9 @@ struct BrowserQuery {
     executor: Option<String>,
     session: Option<String>,
     limit: Option<usize>,
+    /// The app can work on a page behind its own screens, out of sight.
+    #[serde(default)]
+    behind: bool,
 }
 async fn browser_next(
     State(hub): State<Arc<Hub>>,
@@ -1684,6 +1687,9 @@ async fn browser_next(
 ) -> Res<Option<BrowserDelivery>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let store = store_for(&hub, &device)?;
+    if q.behind {
+        crate::parcels::follow(&hub, &device.person_id, &store);
+    }
     Ok(Json(
         crate::browser::next(
             &hub,
