@@ -151,6 +151,20 @@ fn name(store: &Store) -> String {
     if MODELS.contains(&kept.as_str()) { kept } else { MODELS[0].to_string() }
 }
 
+/// Whether asking the same again would end the same way.
+pub fn settled(why: &str) -> bool {
+    [
+        "declined to answer",
+        "cut short",
+        "not in the shape",
+        "no model key",
+        "gave no answer",
+        "could not be read",
+    ]
+    .iter()
+    .any(|w| why.contains(w))
+}
+
 /// What the model's service said went wrong, in words for the person.
 fn said(status: u16, body: &Value) -> String {
     let detail = body["error"]["message"]
@@ -494,56 +508,67 @@ impl Hub {
         let mut request = Value::Null;
         let began = Instant::now();
         // The service's answer as a Messages answer, whoever made the model.
-        let answer: std::result::Result<Value, String> = async {
-            let ask = if mistral(&model) {
-                request = json!({
-                    "model": model,
-                    "max_tokens": 16000,
-                    "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
-                    "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema, "strict": true } },
-                });
-                self.http
-                    .post(format!("{}/v1/chat/completions", mistral_base()))
-                    .bearer_auth(&key)
-                    .json(&request)
-            } else {
-                request = json!({
-                    "model": model,
-                    "max_tokens": 16000,
-                    "system": system,
-                    "messages": [{ "role": "user", "content": prompt }],
-                    "output_config": { "effort": "low", "format": { "type": "json_schema", "schema": schema } },
-                });
-                let ask = self
-                    .http
-                    .post(format!("{}/v1/messages", base()))
-                    .header("x-api-key", &key)
-                    .header("anthropic-version", VERSION);
-                // Should the model decline, its service may ask another in the
-                // same call. The smallest model has no such fallback.
-                if model.contains("haiku") {
-                    ask.json(&request)
+        let mut waits = BUSY_WAITS.iter();
+        let answer: std::result::Result<Value, String> = loop {
+            let got: std::result::Result<Value, (u16, String)> = async {
+                let ask = if mistral(&model) {
+                    request = json!({
+                        "model": model,
+                        "max_tokens": 16000,
+                        "messages": [{ "role": "system", "content": system }, { "role": "user", "content": prompt }],
+                        "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema, "strict": true } },
+                    });
+                    self.http
+                        .post(format!("{}/v1/chat/completions", mistral_base()))
+                        .bearer_auth(&key)
+                        .json(&request)
                 } else {
-                    request["fallbacks"] = json!("default");
-                    ask.header("anthropic-beta", "server-side-fallback-2026-07-01").json(&request)
+                    request = json!({
+                        "model": model,
+                        "max_tokens": 16000,
+                        "system": system,
+                        "messages": [{ "role": "user", "content": prompt }],
+                        "output_config": { "effort": "low", "format": { "type": "json_schema", "schema": schema } },
+                    });
+                    let ask = self
+                        .http
+                        .post(format!("{}/v1/messages", base()))
+                        .header("x-api-key", &key)
+                        .header("anthropic-version", VERSION);
+                    // Should the model decline, its service may ask another in the
+                    // same call. The smallest model has no such fallback.
+                    if model.contains("haiku") {
+                        ask.json(&request)
+                    } else {
+                        request["fallbacks"] = json!("default");
+                        ask.header("anthropic-beta", "server-side-fallback-2026-07-01").json(&request)
+                    }
+                };
+                let answer = ask
+                    .timeout(Duration::from_secs(150))
+                    .send()
+                    .await
+                    .map_err(|_| (0, "could not reach the model's service".to_string()))?;
+                let status = answer.status().as_u16();
+                let body: Value = answer
+                    .json()
+                    .await
+                    .map_err(|_| (status, "the model's service sent something that is not an answer".to_string()))?;
+                if status != 200 {
+                    return Err((status, said(status, &body)));
                 }
-            };
-            let answer = ask
-                .timeout(Duration::from_secs(150))
-                .send()
-                .await
-                .map_err(|_| "could not reach the model's service".to_string())?;
-            let status = answer.status().as_u16();
-            let body: Value = answer
-                .json()
-                .await
-                .map_err(|_| "the model's service sent something that is not an answer".to_string())?;
-            if status != 200 {
-                return Err(said(status, &body));
+                Ok(if mistral(&model) { from_mistral(&body) } else { body })
             }
-            Ok(if mistral(&model) { from_mistral(&body) } else { body })
-        }
-        .await;
+            .await;
+            match got {
+                // A service that is busy for a moment is asked again.
+                Err((429 | 500..=599, why)) => match waits.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => break Err(why),
+                },
+                other => break other.map_err(|(_, why)| why),
+            }
+        };
         let result = answer.clone().and_then(|body| {
             match body["stop_reason"].as_str() {
                 Some("refusal") => return Err("the model declined to answer this".to_string()),

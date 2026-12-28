@@ -37,7 +37,13 @@ const MAX_WORKFLOWS: usize = 100;
 const MAX_CALLS: u32 = 20;
 /// A tool that has not answered after this long never will: the box
 /// stops a connector at two minutes, or was restarted meanwhile.
-const CALL_SECS: u64 = 180;
+const CALL_SECS: u64 = 300;
+/// An item a run would start with is read later when the model could not
+/// be asked: this long after, and three times as long each time after it.
+const READ_AGAIN_SECS: u64 = 300;
+const READ_AGAIN: u32 = 5;
+/// The most items kept for a run while it waits for an answer.
+const MISSED: usize = 50;
 
 struct ToolCall<'a> {
     tool: &'a str,
@@ -83,6 +89,10 @@ struct Data {
     poll_at: u64,
     /// Tools called since the run last waited for anything.
     calls: u32,
+    /// What came in while the run waited for an answer, by id: it is
+    /// looked at after.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missed: Vec<String>,
 }
 
 /// A tool being asked, and how the run carries on with its answer.
@@ -102,6 +112,11 @@ struct Calling {
     /// the item, to read the rest of what the run remembers from.
     #[serde(default, skip_serializing_if = "Fields::is_empty")]
     item: Fields,
+    /// How often it was asked before, and when it may be asked again.
+    #[serde(default)]
+    tries: u32,
+    #[serde(default)]
+    not_before: u64,
 }
 
 /// The name a question to the model goes under where a tool's would.
@@ -132,6 +147,8 @@ pub(crate) struct Call {
     run: String,
     tool: String,
     input: String,
+    /// When it was asked: an answer counts only for the call it is to.
+    started: u64,
 }
 
 /// A plugin's tool by the name a workflow calls it: `plugin.tool`.
@@ -463,8 +480,7 @@ impl<'a> Engine<'a> {
             save: call.save.to_string(),
             rest: call.rest.to_vec(),
             then: call.then,
-            started: 0,
-            item: Fields::new(),
+            ..Calling::default()
         });
         run.wake_at = 0;
     }
@@ -549,8 +565,8 @@ impl<'a> Engine<'a> {
             save: String::new(),
             rest: ask.rest.to_vec(),
             then: ask.then,
-            started: 0,
             item: ask.item,
+            ..Calling::default()
         });
         run.wake_at = 0;
     }
@@ -562,6 +578,20 @@ impl<'a> Engine<'a> {
             Then::Start { judged } => {
                 let answer = match answer {
                     Ok(answer) => answer,
+                    // What came in is not lost to a service that is down.
+                    Err(e) if c.tries < READ_AGAIN && !crate::model::settled(&e) => {
+                        let at = self.now + READ_AGAIN_SECS * 3u64.pow(c.tries);
+                        step(run, &format!("Could not ask the model: {e}. It is asked again later."));
+                        data.calling = Some(Calling {
+                            then: Then::Start { judged },
+                            started: 0,
+                            tries: c.tries + 1,
+                            not_before: at,
+                            ..c
+                        });
+                        run.wake_at = at;
+                        return;
+                    }
                     Err(e) => return end(run, "failed", &format!("Could not ask the model: {e}")),
                 };
                 if judged && answer["fits"] != true {
@@ -1054,6 +1084,7 @@ impl<'a> Engine<'a> {
                 entered: self.now,
                 item_id: std::mem::take(&mut data.item_id),
                 calls: data.calls,
+                missed: std::mem::take(&mut data.missed),
                 ..Default::default()
             };
             if !self.act(w, run, data, &state.entry, Then::Entry) {
@@ -1316,8 +1347,16 @@ impl<'a> Engine<'a> {
         let IncomingItem { id, kind, title, fields } = *item;
         // What started a run is not news to it, unless it is something of
         // the person's own that has changed since.
-        if (data.item_id == id && !crate::store::OWN_EVENTS.contains(&kind)) || data.calling.is_some() {
+        if data.item_id == id && !crate::store::OWN_EVENTS.contains(&kind) {
             return false;
+        }
+        if data.calling.is_some() {
+            let meant = w.events.values().any(|e| e.item.as_deref() == Some(kind));
+            let new = meant && data.missed.len() < MISSED && !data.missed.iter().any(|m| m == id);
+            if new {
+                data.missed.push(id.to_string());
+            }
+            return new;
         }
         data.calls = 0;
         let Some(state) = w.states.get(&run.state) else { return false };
@@ -1871,6 +1910,36 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // What came in while a run waited for an answer it now has.
+        for (mut run, data) in self.store.runs_active()? {
+            let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+            if data.missed.is_empty() || data.calling.is_some() || !live(&run.workflow_id) {
+                continue;
+            }
+            let Some(w) = self.def(&run.workflow_id, run.version) else { continue };
+            while !data.missed.is_empty() && data.calling.is_none() && run.ended_at == 0 {
+                let id = data.missed.remove(0);
+                let own = self.own_item(&id)?.map(|(kind, title, fields, _)| (kind, title, fields));
+                let found = match own {
+                    Some(own) => Some(own),
+                    None => self.store.item(&id)?.map(|(kind, title, at, _, payload)| {
+                        let fields = item_fields(&kind, &title, at, &payload, &self.zone);
+                        (kind, title, fields)
+                    }),
+                };
+                if let Some((kind, title, fields)) = found {
+                    let item = IncomingItem {
+                        id: &id,
+                        kind: &kind,
+                        title: &title,
+                        fields: &fields,
+                    };
+                    self.on_item(&w, &mut run, &mut data, &item);
+                }
+            }
+            self.save(&run, &data)?;
+        }
+
         // What time has brought the runs under way.
         for (mut run, data) in self.store.runs_active()? {
             let (true, Some(w)) = (live(&run.workflow_id), self.def(&run.workflow_id, run.version)) else {
@@ -1885,7 +1954,7 @@ impl<'a> Engine<'a> {
         // Tools the runs stopped for and nobody has asked yet.
         for (run, data) in self.store.runs_active()? {
             let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
-            let Some(calling) = data.calling.as_mut().filter(|c| c.started == 0) else {
+            let Some(calling) = data.calling.as_mut().filter(|c| c.started == 0 && c.not_before <= self.now) else {
                 continue;
             };
             calling.started = self.now;
@@ -1893,6 +1962,7 @@ impl<'a> Engine<'a> {
                 run: run.id.clone(),
                 tool: calling.tool.clone(),
                 input: calling.input.clone(),
+                started: self.now,
             });
             self.store.run_save(&run, &serde_json::to_string(&data)?)?;
         }
@@ -2386,14 +2456,14 @@ impl Hub {
             },
         };
         let (hub, run) = (self.clone(), call.run.clone());
-        let done = tokio::task::spawn_blocking(move || hub.workflow_called(&person_id, &store, &run, result)).await;
+        let done = tokio::task::spawn_blocking(move || hub.workflow_called(&person_id, &store, &run, call.started, result)).await;
         if let Ok(Err(e)) = done {
             eprintln!("sprited: a workflow's tool answered, and its run could not carry on: {e:#}");
         }
     }
 
     /// A tool a run stopped for has answered.
-    fn workflow_called(&self, person_id: &str, store: &Store, run_id: &str, result: std::result::Result<String, String>) -> Result<()> {
+    fn workflow_called(&self, person_id: &str, store: &Store, run_id: &str, started: u64, result: std::result::Result<String, String>) -> Result<()> {
         let Some((mut run, data)) = store.run(run_id)? else { return Ok(()) };
         if run.ended_at > 0 {
             return Ok(());
@@ -2401,6 +2471,10 @@ impl Hub {
         let mut engine = Engine::new(store).with_sources(self);
         let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
+        // Too late: the run went on without it, and may wait for another.
+        if data.calling.as_ref().is_none_or(|c| c.started != started) {
+            return Ok(());
+        }
         engine.called(&w, &mut run, &mut data, result);
         engine.save(&run, &data)?;
         let mut news = self.news.lock().unwrap();
@@ -2507,4 +2581,75 @@ pub fn spawn(hub: Arc<Hub>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box with a workflow that has the model read a mail, then waits
+    /// for a payment; and the mail has come in.
+    fn waiting() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("p.db"), &[7; 32], true).unwrap();
+        store.set_meta("model_key", "a-key").unwrap();
+        store.set_meta("workflow_seq", "0").unwrap();
+        let def = json!({ "name": "Paid?", "events": { "mail": { "item": "email" }, "money": { "item": "transaction" } },
+            "start": { "on": ["mail"] }, "capture": { "who": { "extract": "who it is from" } }, "initial": "WAIT", "states": {
+                "WAIT": { "on": [{ "event": "money", "target": "DONE" }], "stale": { "after": "30d", "target": "DONE" } },
+                "DONE": { "final": true } } });
+        store.workflow_put("wf", &def.to_string()).unwrap();
+        store.workflow_enable("wf", true).unwrap();
+        store.item_put("src", "", "email", "m1", now(), "A bill", "", "{}").unwrap();
+        (dir, store)
+    }
+
+    fn pass(store: &Store, later: u64) -> Vec<Call> {
+        let mut engine = Engine::new(store);
+        engine.now += later;
+        engine.pass().unwrap();
+        engine.calls
+    }
+
+    fn answer(store: &Store, result: std::result::Result<String, String>) {
+        let (mut run, data) = store.runs_active().unwrap().remove(0);
+        let mut data: Data = serde_json::from_str(&data).unwrap();
+        let mut engine = Engine::new(store);
+        let w = engine.def(&run.workflow_id, run.version).unwrap();
+        engine.called(&w, &mut run, &mut data, result);
+        engine.save(&run, &data).unwrap();
+    }
+
+    #[test]
+    fn what_comes_in_while_a_run_waits_for_an_answer_reaches_it_after() {
+        let (_dir, store) = waiting();
+        assert_eq!(pass(&store, 0).len(), 1);
+        store.item_put("src", "", "transaction", "t1", now(), "Paid", "", "{}").unwrap();
+        pass(&store, 0);
+        assert_eq!(store.runs_active().unwrap()[0].0.state, "", "it waits for the model");
+        answer(&store, Ok(r#"{"who":"Water"}"#.into()));
+        assert_eq!(store.runs_active().unwrap()[0].0.state, "WAIT");
+        pass(&store, 0);
+        let run = &store.runs_of("wf", 5).unwrap()[0];
+        assert!(run.ended_at > 0 && run.outcome == "done", "{run:?}");
+    }
+
+    #[test]
+    fn an_item_is_read_later_when_the_model_was_out_of_reach() {
+        let (_dir, store) = waiting();
+        assert_eq!(pass(&store, 0).len(), 1);
+        answer(&store, Err("the model's service is busy or down for now".into()));
+        assert!(pass(&store, 0).is_empty(), "not at once");
+        assert_eq!(pass(&store, READ_AGAIN_SECS + 5).len(), 1);
+        answer(&store, Ok(r#"{"who":"Water"}"#.into()));
+        assert_eq!(store.runs_active().unwrap()[0].0.vars["who"], "Water");
+    }
+
+    #[test]
+    fn a_question_that_would_go_the_same_way_again_ends_it() {
+        let (_dir, store) = waiting();
+        pass(&store, 0);
+        answer(&store, Err("the model declined to answer this".into()));
+        assert!(store.runs_active().unwrap().is_empty());
+    }
 }
