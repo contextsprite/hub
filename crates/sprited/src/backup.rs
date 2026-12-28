@@ -44,6 +44,11 @@ const CHUNK: usize = 1024 * 1024;
 /// The service takes no more than this as one file.
 const MOST: u64 = 5_000_000_000;
 
+/// How often in a row a download may bring nothing, and how long it may be
+/// silent.
+const FETCH_TRIES: u32 = 6;
+const QUIET: Duration = Duration::from_secs(60);
+
 const DAY: u64 = 86_400;
 const HOUR: u64 = 3600;
 const CHECK_EVERY: u64 = 7 * DAY;
@@ -73,6 +78,15 @@ struct Kept {
     copies: u32,
     error: String,
     told: bool,
+}
+
+type Ended = tokio::sync::watch::Receiver<Option<std::result::Result<RestoreResponse, String>>>;
+
+/// This box being filled from a copy, and how that ended.
+pub struct Filling {
+    /// What was asked, to know the same when it is asked again.
+    what: String,
+    ended: Ended,
 }
 
 /// What a copy says about itself, and the keys to the rest of it.
@@ -534,22 +548,64 @@ impl Bucket {
         }
     }
 
+    /// A connection that breaks or falls silent is made again, and goes on
+    /// from where it was.
     async fn fetch(&self, held: &Held, to: &Path) -> Result<()> {
         use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(to).await?;
+        let (mut have, mut tries) = (0u64, 0u32);
+        loop {
+            let before = have;
+            let stopped = match self.fetch_from(held, &mut file, &mut have).await? {
+                Ok(()) => return Ok(file.flush().await?),
+                Err(e) => e,
+            };
+            // As long as some of it comes, it is worth going on.
+            tries = if have > before { 1 } else { tries + 1 };
+            if tries >= FETCH_TRIES {
+                return Err(stopped);
+            }
+            tokio::time::sleep(Duration::from_secs(1 << tries)).await;
+        }
+    }
+
+    /// The inner error is a download that stopped, which may go on; the
+    /// outer one would come again however often it is asked.
+    async fn fetch_from(&self, held: &Held, file: &mut tokio::fs::File, have: &mut u64) -> Result<Result<()>> {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
         let sent = self
             .http
             .get(format!("{}/b2api/v4/b2_download_file_by_id?fileId={}", self.download, held.file_id))
             .header("authorization", &self.token)
-            .timeout(Duration::from_secs(6 * HOUR))
-            .send()
-            .await;
-        let mut resp = answer(sent).await?;
-        let mut file = tokio::fs::File::create(to).await?;
-        while let Some(piece) = resp.chunk().await.map_err(|e| anyhow!("the download stopped: {}", e.without_url()))? {
-            file.write_all(&piece).await?;
+            .header("range", format!("bytes={have}-"))
+            .send();
+        let silent = || anyhow!("the download stopped: Backblaze went silent");
+        let Ok(sent) = tokio::time::timeout(QUIET, sent).await else {
+            return Ok(Err(silent()));
+        };
+        let no = |s: reqwest::StatusCode| s.is_client_error() && !matches!(s.as_u16(), 408 | 429);
+        let refused = sent.as_ref().is_ok_and(|r| no(r.status()));
+        let mut resp = match answer(sent).await {
+            Ok(resp) => resp,
+            Err(e) if refused => return Err(e),
+            Err(e) => return Ok(Err(e)),
+        };
+        if resp.status().as_u16() != 206 {
+            // All of it, whatever was asked for.
+            *have = 0;
         }
-        file.flush().await?;
-        Ok(())
+        file.set_len(*have).await?;
+        file.seek(std::io::SeekFrom::Start(*have)).await?;
+        loop {
+            let piece = match tokio::time::timeout(QUIET, resp.chunk()).await {
+                Ok(Ok(Some(piece))) => piece,
+                Ok(Ok(None)) => return Ok(Ok(())),
+                Ok(Err(e)) => return Ok(Err(anyhow!("the download stopped: {}", e.without_url()))),
+                Err(_) => return Ok(Err(silent())),
+            };
+            file.write_all(&piece).await?;
+            *have += piece.len() as u64;
+        }
     }
 
     async fn delete(&self, held: &Held) -> Result<()> {
@@ -771,23 +827,53 @@ impl Hub {
     /// Fetch the newest backup this recovery code opens and put it beside
     /// the box's own files, with the asking device let in. The box must
     /// then start again: see [`finish`].
-    pub async fn restore(&self, req: &RestoreRequest) -> std::result::Result<RestoreResponse, ClaimError> {
+    ///
+    /// This goes on when the phone that asked goes out of reach, as one does
+    /// when its screen locks. Asking the same again gives the same answer.
+    pub async fn restore(self: &Arc<Self>, req: &RestoreRequest) -> std::result::Result<RestoreResponse, ClaimError> {
         if unb64(&req.device_key).map(|k| k.len()).unwrap_or(0) != 32 {
             return Err(ClaimError::Bad("device_key must be a 32-byte Ed25519 public key".into()));
+        }
+        let mut ended = self.restore_under_way(req)?;
+        let ended = ended.wait_for(Option::is_some).await;
+        let done = ended.ok().and_then(|e| e.clone()).unwrap_or_else(|| Err("the restore stopped".into()));
+        done.map_err(ClaimError::Bad)
+    }
+
+    /// How the restore this asks for ends: one that is under way or done
+    /// already, or a new one.
+    fn restore_under_way(self: &Arc<Self>, req: &RestoreRequest) -> std::result::Result<Ended, ClaimError> {
+        let what = format!("{} {} {} {}", req.code, req.recovery_code, req.device_key, req.from.key_id);
+        let mut filling = self.filling.lock().unwrap();
+        if let Some(f) = filling.as_ref() {
+            let failed = matches!(*f.ended.borrow(), Some(Err(_)));
+            if f.what == what && !failed {
+                return Ok(f.ended.clone());
+            }
+            if f.ended.borrow().is_none() && f.ended.has_changed().is_ok() {
+                return Err(ClaimError::Bad("a backup is being restored already".into()));
+            }
+        }
+        if req.have {
+            return Err(ClaimError::Bad("there is no such restore on this Sprite".into()));
         }
         // The claim code first: without it nobody has this box fetch a thing.
         self.claim_code_is(&req.code)?;
         let (lock, lock_name) =
             recovery_key(&req.recovery_code).ok_or_else(|| ClaimError::Bad("That isn't a whole recovery code: it has 28 letters and digits".into()))?;
-        let Ok(_one) = self.backing_up.try_lock() else {
-            return Err(ClaimError::Bad("a backup is being restored already".into()));
-        };
-        let done = self.restore_steps(req, lock, &lock_name).await;
-        let _ = std::fs::remove_dir_all(self.dir.join(WORK));
-        done.map_err(|e| {
-            let _ = std::fs::remove_dir_all(self.dir.join(NEXT));
-            ClaimError::Bad(format!("{e:#}"))
-        })
+        let (tell, ended) = tokio::sync::watch::channel(None);
+        *filling = Some(Filling { what, ended: ended.clone() });
+        let (hub, req) = (self.clone(), req.clone());
+        tokio::spawn(async move {
+            let _one = hub.backing_up.lock().await;
+            let done = hub.restore_steps(&req, lock, &lock_name).await;
+            let _ = std::fs::remove_dir_all(hub.dir.join(WORK));
+            if done.is_err() {
+                let _ = std::fs::remove_dir_all(hub.dir.join(NEXT));
+            }
+            let _ = tell.send(Some(done.map_err(|e| format!("{e:#}"))));
+        });
+        Ok(ended)
     }
 
     async fn restore_steps(&self, req: &RestoreRequest, lock: [u8; 32], lock_name: &str) -> Result<RestoreResponse> {

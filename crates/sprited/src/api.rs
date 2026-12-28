@@ -247,6 +247,9 @@ impl From<ClaimError> for ApiErr {
 async fn restore(State(hub): State<Arc<Hub>>, body: Bytes) -> Res<RestoreResponse> {
     let req: RestoreRequest = parse(&body)?;
     let done = hub.restore(&req).await?;
+    if req.confirms && !req.have {
+        return Ok(Json(done));
+    }
     println!("sprited: a backup is ready; starting again to become that box.");
     tokio::spawn(async {
         // Time for the answer to reach the phone. Whatever runs `sprited`

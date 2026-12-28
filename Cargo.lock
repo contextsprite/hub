@@ -3693,6 +3693,7 @@ name = "sprite-testkit"
 version = "0.2.24"
 dependencies = [
  "axum",
+ "futures-util",
  "hex",
  "libc",
  "reqwest",

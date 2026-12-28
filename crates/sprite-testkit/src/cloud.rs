@@ -21,6 +21,12 @@ pub struct Cloud {
     pub busy: bool,
     /// Keep the next file with one byte changed.
     pub spoil: bool,
+    /// Break the connection halfway through this many downloads.
+    pub cut: u32,
+    /// Where each download began.
+    pub from: Vec<usize>,
+    /// How long a download takes to begin.
+    pub slow: std::time::Duration,
 }
 type Shared = State<Arc<Mutex<Cloud>>>;
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
@@ -111,9 +117,34 @@ pub async fn cloud() -> Arc<Mutex<Cloud>> {
             "/b2api/v4/b2_download_file_by_id",
             get(|State(c): Shared, headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>| async move {
                 signed_in(&headers)?;
-                let c = c.lock().unwrap();
+                let slow = c.lock().unwrap().slow;
+                tokio::time::sleep(slow).await;
+                let mut c = c.lock().unwrap();
                 let found = c.files.values().find(|(id, _)| *id == q["fileId"]).map(|(_, body)| body.clone());
-                found.ok_or_else(|| no(404, "not_found"))
+                let mut body = found.ok_or_else(|| no(404, "not_found"))?;
+                let range = headers
+                    .get("range")
+                    .and_then(|r| r.to_str().ok()?.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok());
+                let from: usize = range.unwrap_or(0);
+                c.from.push(from);
+                body.drain(..from);
+                let whole = body.len();
+                let broken = c.cut > 0;
+                if broken {
+                    c.cut -= 1;
+                    body.truncate(whole / 2);
+                }
+                let end = broken.then(|| Err(std::io::Error::other("cut")));
+                let sent = futures_util::stream::iter([Ok(Bytes::from(body))].into_iter().chain(end));
+                // Time for the first half to leave before the break.
+                let sent = futures_util::StreamExt::then(sent, |piece| async {
+                    if piece.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    piece
+                });
+                let status = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+                Result::<_, (StatusCode, Json<Value>)>::Ok((status, [("content-length", whole.to_string())], axum::body::Body::from_stream(sent)))
             }),
         )
         .route(
