@@ -242,6 +242,16 @@ fn item_fields(kind: &str, title: &str, at: u64, payload: &str, zone: &FixedOffs
     fields
 }
 
+/// A tool's argument with the run's variables in it, however deep.
+fn filled(v: &Value, vars: &Fields) -> Value {
+    match v {
+        Value::String(s) => Value::String(fill(s, vars, "")),
+        Value::Array(list) => list.iter().map(|v| filled(v, vars)).collect(),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), filled(v, vars))).collect()),
+        other => other.clone(),
+    }
+}
+
 fn step(run: &mut WfRun, text: &str) {
     run.steps.push(WfStep {
         at: now(),
@@ -421,11 +431,10 @@ impl<'a> Engine<'a> {
     /// Stop the run to ask a tool of a plugin. The answer comes back
     /// through [`Engine::called`], which carries on from `then`.
     fn call(&mut self, run: &mut WfRun, data: &mut Data, call: ToolCall<'_>) {
-        let filled = |v: &Value| match v {
-            Value::String(s) => Value::String(fill(s, &run.vars, "")),
-            other => other.clone(),
-        };
-        let input: Fields = call.args.map(|a| a.iter().map(|(k, v)| (k.clone(), filled(v))).collect()).unwrap_or_default();
+        let input: Fields = call
+            .args
+            .map(|a| a.iter().map(|(k, v)| (k.clone(), filled(v, &run.vars))).collect())
+            .unwrap_or_default();
         data.calling = Some(Calling {
             tool: call.tool.to_string(),
             input: Value::Object(input).to_string(),
@@ -1086,7 +1095,8 @@ impl<'a> Engine<'a> {
             let question = fill(&ask.question, &run.vars, "?");
             let choices = vec!["yes".to_string(), "no".to_string()];
             let by = format!("workflow:{}", run.workflow_id);
-            match self.store.notice_ask(&question, "", &by, &run.id, &choices, None, "") {
+            let text = ask.text.as_deref().map(|t| fill(t, &run.vars, "?")).unwrap_or_default();
+            match self.store.notice_ask(&question, &text, &by, &run.id, &choices, None, "") {
                 Ok(seq) => self.notices.push(seq),
                 Err(e) => step(run, &format!("Could not ask you: {e}")),
             }

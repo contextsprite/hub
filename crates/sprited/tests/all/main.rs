@@ -21,6 +21,7 @@ mod files;
 mod front_door;
 mod health_source;
 mod home_assistant_source;
+mod late_refund;
 mod leave_on_time;
 mod location_source;
 mod mail_source;

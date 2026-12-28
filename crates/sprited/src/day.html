@@ -154,7 +154,7 @@ section h2 { font-size: 13px; font-weight: 700; letter-spacing: 0.8px; text-tran
   // Waiting on: what others said would come and has not yet.
   var waiting = rows("waiting");
   if (waiting.length) section("Waiting on", waiting.map(function (x) {
-    var t = stamp(x.at), late = x.status === "late", sum = "";
+    var t = stamp(x.at), late = x.status === "late" || x.status === "reminded", sum = "";
     if (typeof x.amount === "number") {
       try { sum = x.amount.toLocaleString("en-GB", { style: "currency", currency: x.currency || "EUR" }); } catch (e) { sum = x.amount.toFixed(2) + " " + (x.currency || ""); }
     }

@@ -729,3 +729,47 @@ pub fn put_away(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
     hub.bump();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_kept_before_there_were_notes_goes_into_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("p.db"), &[7; 32], true).unwrap();
+        let old = |line: &str, think: &str| Kept {
+            line: line.into(),
+            think: think.into(),
+            next: "Looking again".into(),
+            weight: 3,
+            ..Kept::default()
+        };
+        store.mind_put("mnd_1", "told", &old("Nothing after ten", "")).unwrap();
+        store.mind_put("mnd_2", "guess", &old("You pay bills yourself", "Three times.")).unwrap();
+        store.mind_state("mnd_2", "yes").unwrap();
+        store.mind_put("mnd_3", "matter", &old("The lamp", "You sent it back.")).unwrap();
+
+        assert!(
+            for_chat(&store).contains("- Nothing after ten\n- You pay bills yourself"),
+            "{}",
+            for_chat(&store)
+        );
+        let first = page(&store).unwrap();
+        let told: Vec<&str> = first.told.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(told, ["Nothing after ten", "You pay bills yourself"]);
+        assert_eq!((first.things[0].think.as_str(), first.things[0].note.as_str()), ("You sent it back.", ""));
+        // Once: the second page reads the same note.
+        assert_eq!(page(&store).unwrap(), first);
+
+        // Its first rewrite gives the matter its note, under the same id.
+        let args =
+            json!({ "id": "mnd_3", "line": "The lamp", "note": "You sent it back on the third.", "next": "Waiting", "weight": 2, "look_on": "2030-01-01" });
+        call(&store, "mind_keep", args.as_object().unwrap()).unwrap();
+        let now = page(&store).unwrap();
+        assert_eq!((now.things.len(), now.things[0].id.as_str()), (1, "mnd_3"));
+        assert!(!now.things[0].note.is_empty() && now.things[0].think == "You sent it back on the third.");
+        assert!(remembered(&store, "2029-12-31").wakes.is_empty());
+        assert_eq!(remembered(&store, "2030-01-01").wakes, ["mnd_3=2030-01-01"]);
+    }
+}
