@@ -97,9 +97,9 @@ async fn a_late_refund_is_chased_on_a_yes_and_closed_when_the_money_comes() {
     assert!(on.enabled, "switched on by the person, with its question in it: {on:?}");
 
     let inbox = &server.mailbox;
-    inbox.deliver(&mail("help@lamps.example", "Refund for your lamp", "", "You will be refunded EUR 64."));
-    inbox.deliver(&mail("info@jassen.example", "Terugbetaling jas", "", "De EUR 80 wordt teruggestort."));
-    inbox.deliver(&mail("no-reply@airline.example", "Refund of your flight", "", "You will be refunded EUR 210."));
+    inbox.deliver(&mail("lamps@example.org", "Refund for your lamp", "", "You will be refunded EUR 64."));
+    inbox.deliver(&mail("jassen@example.org", "Terugbetaling jas", "", "De EUR 80 wordt teruggestort."));
+    inbox.deliver(&mail("no-reply@example.org", "Refund of your flight", "", "You will be refunded EUR 210."));
     let until = async |what: &str, done: &dyn Fn(&[Notice]) -> bool| {
         for _ in 0..300 {
             let all: Vec<Notice> = phone.get("/v1/notices").await;
@@ -119,15 +119,11 @@ async fn a_late_refund_is_chased_on_a_yes_and_closed_when_the_money_comes() {
     assert_eq!(lamp.title, "64 EUR from Lamp shop is late. Send a reminder?");
     assert_eq!(lamp.choices, ["yes", "no"]);
     assert!(
-        lamp.text.contains("To help@lamps.example:") && lamp.text.contains("said that you would pay me 64 EUR"),
+        lamp.text.contains("To lamps@example.org:") && lamp.text.contains("said that you would pay me 64 EUR"),
         "{}",
         lamp.text
     );
-    assert!(
-        coat.text.contains("To info@jassen.example:") && coat.text.contains("Goedendag"),
-        "{}",
-        coat.text
-    );
+    assert!(coat.text.contains("To jassen@example.org:") && coat.text.contains("Goedendag"), "{}", coat.text);
     assert!(inbox.sent.lock().unwrap().is_empty(), "asking sends nothing");
 
     // The coat's money comes while the question stands: it goes, unsent.
@@ -153,7 +149,7 @@ async fn a_late_refund_is_chased_on_a_yes_and_closed_when_the_money_comes() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let sent = inbox.sent.lock().unwrap().clone();
-    assert_eq!((sent.len(), sent[0].to.as_slice()), (1, ["help@lamps.example".to_string()].as_slice()));
+    assert_eq!((sent.len(), sent[0].to.as_slice()), (1, ["lamps@example.org".to_string()].as_slice()));
     let data = &sent[0].data;
     assert!(
         data.contains("Re: Refund for your lamp") && data.contains("In-Reply-To: <refund-for-your-lamp@example.org>"),
@@ -162,7 +158,7 @@ async fn a_late_refund_is_chased_on_a_yes_and_closed_when_the_money_comes() {
 
     // Their answer comes from another address, to that very mail.
     let id = data.lines().find_map(|l| l.strip_prefix("Message-ID: ")).unwrap().trim().to_string();
-    inbox.deliver(&mail("anna@lamps.example", "It is on its way", &format!("In-Reply-To: {id}\r\n"), "Tomorrow."));
+    inbox.deliver(&mail("anna@example.org", "It is on its way", &format!("In-Reply-To: {id}\r\n"), "Tomorrow."));
     let all = until("word of the answer", &|n| of(n, "wrote back").is_some()).await;
     assert_eq!(of(&all, "wrote back").unwrap().text, "It is on its way");
     paid("lamp", 64).await;
@@ -181,7 +177,7 @@ async fn a_late_refund_is_chased_on_a_yes_and_closed_when_the_money_comes() {
     assert_eq!(inbox.sent.lock().unwrap().len(), 1, "one reminder, and no more");
 
     // One that cannot be sent is never called sent.
-    inbox.deliver(&mail("me@vases.example", "Refund for the vase", "", "You will be refunded EUR 31."));
+    inbox.deliver(&mail("vases@example.org", "Refund for the vase", "", "You will be refunded EUR 31."));
     let vase = of(&until("the vase", &|n| of(n, "Vase").is_some()).await, "Vase").unwrap();
     let _: SourceInfo = phone.post(&format!("/v1/sources/{}", source.id), json!({ "paused": true })).await;
     let (status, said) = phone.send("POST", &format!("/v1/mind/{}", vase.run), Some(json!({ "word": "yes" }))).await;
