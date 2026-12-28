@@ -79,6 +79,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/update", get(update_state).post(update))
         .route("/v1/notes", get(notes))
         .route("/v1/notes/{id}/sync", post(note_sync))
+        .route("/v1/notes/{id}/archive", post(note_archive))
         .route("/v1/changes", get(changes))
         .route("/v1/agents", get(agents).post(agent_create))
         .route("/v1/agents/{id}", delete(agent_revoke).put(agent_grants))
@@ -567,6 +568,25 @@ async fn notes(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: H
     let device = authed(&hub, &method, &uri, &headers, b"")?;
     let (notes, seq) = store_for(&hub, &device)?.note_list()?;
     Ok(Json(NoteList { notes, seq }))
+}
+
+/// Off the lists, or back on them; what it says is kept.
+async fn note_archive(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let word: serde_json::Value = parse(&body)?;
+    let note = store.note(&id)?.ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such note"))?;
+    let by = format!("device:{}", device.device_id);
+    store.note_edit(&id, &note.note.version(), &[], Some(word["archived"] != false), &by)?;
+    hub.bump();
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn note_sync(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<SyncResponse> {
