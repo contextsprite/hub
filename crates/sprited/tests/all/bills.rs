@@ -149,6 +149,12 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     let notices = until("the reminder", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
     assert_eq!(notices[0].title, "To pay in 3 days: Waterworks: 41.5 EUR");
     assert_eq!(notices[0].choices, ["paid", "hide"]);
+    // Nobody by that address sent a bill before, which is worth a look.
+    assert!(
+        notices[0].text.contains("Their reference is W-2231.") && notices[0].text.contains("the first bill I have from someone@example.org"),
+        "{}",
+        notices[0].text
+    );
 
     // The model was asked about the two that looked like bills, not the dinner.
     let asked = asked.lock().unwrap().clone();
@@ -345,4 +351,37 @@ async fn a_bill_settles_by_its_payment_and_can_be_put_out_of_sight() {
     );
     let cards: Vec<Card> = phone.get("/v1/cards").await;
     assert_eq!(cards[0].headline, "2 to pay", "{cards:?}");
+}
+
+/// What is needed to pay comes with the reminder. A link to pay is only
+/// given for a company that sent a bill from the same address before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_to_pay_is_given_only_for_a_sender_seen_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, dir.path()).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
+    let bill = |payee: &str, address: &str| json!({ "payee": payee, "amount": 12, "currency": "EUR", "reference": "R-7", "address": address, "link": "https://pay.example/7" });
+    let before = [("bill", "Old water bill", -30, bill("Waterworks", "bills@example.org"))];
+    let _: WorkflowInfo = phone.post("/v1/workflows", keep("Before", &before)).await;
+    let _: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(REMINDERS).unwrap()).await;
+    let now = [
+        ("bill", "Water bill", 2, bill("Waterworks", "bills@example.org")),
+        ("bill", "Odd bill", 2, bill("Waterworks", "bills@example.com")),
+        ("bill", "Older record", 2, json!({ "payee": "Rental", "amount": 30, "currency": "EUR" })),
+    ];
+    let _: WorkflowInfo = phone.post("/v1/workflows", keep("Now", &now)).await;
+    let all = until("the reminders", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| n.len() == 3).await;
+    let text = |name: &str| all.iter().find(|n| n.title.ends_with(name)).unwrap().text.clone();
+    assert!(
+        text("Water bill").ends_with("Their reference is R-7.\nPay it here: https://pay.example/7"),
+        "{all:?}"
+    );
+    let odd = text("Odd bill");
+    assert!(
+        !odd.contains("pay.example") && odd.contains("first bill I have from bills@example.com"),
+        "{odd}"
+    );
+    let older = text("Older record");
+    assert!(older.starts_with("By ") && !older.contains('\n') && !older.contains("reference"), "{older}");
 }

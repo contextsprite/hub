@@ -43,8 +43,12 @@ const SHIPPED: &[Shipped] = &[
     },
     Shipped {
         id: "missing-invoices",
-        about: "Asks for an invoice you paid that did not come by mail like the earlier ones.",
-        needs: &[("transaction", "Connect your bank"), ("bill", "Turn on Bills from mail")],
+        about: "Notices when an invoice you paid did not come by mail like the earlier ones, and offers to ask the company for it.",
+        needs: &[
+            ("transaction", "Connect your bank"),
+            ("email", "Connect your mail"),
+            ("bill", "Turn on Bills from mail"),
+        ],
         def: include_str!("../../../workflows/missing-invoices.json"),
     },
     Shipped {
@@ -85,6 +89,16 @@ const SHIPPED: &[Shipped] = &[
         about: "Watches for a refund or payment you were promised, and offers to send a reminder when it is late.",
         needs: &[("email", "Connect your mail"), ("transaction", "Connect your bank")],
         def: include_str!("../../../workflows/money-on-its-way.json"),
+    },
+    Shipped {
+        id: "returns",
+        about: "Reminds you to send back what you are returning, and makes sure the money comes.",
+        needs: &[
+            ("email", "Connect your mail"),
+            ("transaction", "Connect your bank"),
+            ("waiting", "Turn on Money on its way"),
+        ],
+        def: include_str!("../../../workflows/returns.json"),
     },
     Shipped {
         id: "dates-from-mail",

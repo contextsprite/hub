@@ -20,7 +20,9 @@
     "due": { "extract": "the day it must be paid by, or will be collected. If it says within so many days, count from the mail's date.", "type": "date" },
     "reference": { "extract": "the invoice number or payment reference", "default": "" },
     "link": { "extract": "the link to pay it, if the mail has one" },
-    "collected": { "extract": "yes if it will be collected automatically (direct debit, automatische incasso), no if the person has to pay it themselves", "type": "choice", "choices": ["yes", "no"], "default": "no" }
+    "collected": { "extract": "yes if it will be collected automatically (direct debit, automatische incasso), no if the person has to pay it themselves", "type": "choice", "choices": ["yes", "no"], "default": "no" },
+    "address": { "field": "from", "pattern": "\"address\":\"([^\"]+)\"", "default": "" },
+    "language": { "extract": "nl if the mail is in Dutch, otherwise en", "default": "en" }
   },
   "initial": "CHECK",
   "states": {
@@ -42,7 +44,7 @@
           "key": "{payee} {reference} {amount}",
           "title": "{payee}: {amount} {currency}",
           "at": "{due}",
-          "fields": { "payee": "{payee}", "amount": "{amount}", "currency": "{currency}", "reference": "{reference}", "link": "{link}", "collected": "{collected}", "mail": "{event}" }
+          "fields": { "payee": "{payee}", "amount": "{amount}", "currency": "{currency}", "reference": "{reference}", "link": "{link}", "collected": "{collected}", "address": "{address}", "language": "{language}", "mail": "{event}" }
         }
       ],
       "final": true

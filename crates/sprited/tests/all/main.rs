@@ -39,6 +39,7 @@ mod presence;
 mod private_plugins;
 mod problems;
 mod restart_and_update;
+mod returns;
 mod tables;
 mod traffic_nl_source;
 mod train_ns_source;

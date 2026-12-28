@@ -57,6 +57,7 @@ impl Record {
         match self.kind.as_str() {
             "parcel" => self.word("delivered") != "yes" && self.word("received") != "yes",
             "bill" => self.word("paid") != "yes" && self.word("collected") != "yes",
+            "return" => ["open", "sent"].contains(&self.word("status").as_str()),
             _ => !["done", "gone"].contains(&self.word("status").as_str()),
         }
     }
@@ -86,6 +87,17 @@ impl Record {
                 };
                 (format!("Bill of {money}"), state.to_string())
             }
+            "return" => {
+                let state = match self.word("status").as_str() {
+                    "open" => "To send back",
+                    "sent" => "Sent back, no money yet",
+                    "money promised" => "Sent back, money promised",
+                    "paid back" => "Paid back",
+                    "kept" => "Not sent back",
+                    _ => "No money seen",
+                };
+                (self.word("item"), state.to_string())
+            }
             _ => {
                 let state = match self.word("status").as_str() {
                     "done" => "Received",
@@ -110,7 +122,7 @@ impl Record {
 fn records(store: &Store) -> anyhow::Result<Vec<Record>> {
     let db = store.db();
     let mut stmt = db.prepare(
-        "SELECT type, occurred_at, payload FROM items WHERE type IN ('parcel', 'bill', 'waiting') AND deleted = 0 ORDER BY occurred_at DESC LIMIT 1000",
+        "SELECT type, occurred_at, payload FROM items WHERE type IN ('parcel', 'bill', 'waiting', 'return') AND deleted = 0 ORDER BY occurred_at DESC LIMIT 1000",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
     let mut out = Vec::new();
@@ -284,6 +296,7 @@ pub fn page(store: &Store, id: &str) -> anyhow::Result<Option<PersonPage>> {
     let mut sections = vec![
         part("Still open", about.iter().filter(|r| r.open()).map(|r| r.thing()).collect()),
         part("Orders", of("parcel")),
+        part("Returns", of("return")),
         part("Bills", of("bill")),
         part("Money back", of("waiting")),
     ];
@@ -486,12 +499,13 @@ mod tests {
             "",
             json!({ "who": "Vase shop", "amount": 64, "currency": "EUR", "status": "late" }),
         );
+        put("return", "r1", "", json!({ "who": "Vase shop", "item": "A vase", "status": "sent" }));
         put("parcel", "p3", "", json!({ "shop": "A parcel", "status": "On its way" }));
 
         let all = list(&store, "").unwrap();
         let names: Vec<_> = all.iter().map(|p| (p.name.as_str(), p.open)).collect();
         assert_eq!(names.len(), 2, "{all:?}");
-        assert!(names.contains(&("Vase shop", 1)), "{names:?}");
+        assert!(names.contains(&("Vase shop", 2)), "{names:?}");
         let lamp = all.iter().find(|p| p.name.starts_with("Example")).unwrap();
         assert_eq!(lamp.line, "A lamp: On its way");
 
