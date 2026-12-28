@@ -1852,6 +1852,21 @@ pub struct RunReply {
     pub word: String,
 }
 
+/// A workflow that comes with the box and the person does not have, or
+/// has in another version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadyWorkflow {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+    /// What to do before it can be on, such as "Connect your bank"; empty:
+    /// it can be switched on now.
+    pub missing: String,
+    /// The person's own of the same name, which it would replace.
+    pub replaces: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
     pub id: String,

@@ -91,3 +91,32 @@ async fn a_statement_that_came_first_is_not_asked_for() {
     outcome(&phone, &card.id).await;
     assert!(phone.get::<Vec<Notice>>("/v1/notices").await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_offered_with_what_it_needs_and_switched_on_with_a_tap() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, dir.path()).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let ready = async || phone.get::<Vec<ReadyWorkflow>>("/v1/workflows/ready").await;
+    let of = |all: &[ReadyWorkflow], id: &str| all.iter().find(|r| r.id == id).cloned();
+    let all = ready().await;
+    // The weekly review needs nothing; the statement needs a bank.
+    assert_eq!((all[0].id.as_str(), all[0].missing.as_str()), ("weekly-review", ""), "{all:?}");
+    assert_eq!(of(&all, "card-statement").unwrap().missing, "Connect your bank");
+    let (status, said) = phone.send("POST", "/v1/workflows/ready/card-statement", Some(json!({}))).await;
+    assert_eq!(status, 400, "{said}");
+
+    let on: WorkflowInfo = phone.post("/v1/workflows/ready/weekly-review", json!({})).await;
+    assert!(on.enabled && on.name == "Weekly review", "{on:?}");
+    assert!(of(&ready().await, "weekly-review").is_none());
+    assert_eq!(phone.send("POST", "/v1/workflows/ready/weekly-review", Some(json!({}))).await.0, 400);
+
+    // One they changed is offered as another version, and replaced only now.
+    let mut def = on.def.clone();
+    def["start"]["every"]["at"] = json!("11:11");
+    let _: WorkflowInfo = phone.post(&format!("/v1/workflows/{}", on.id), json!({ "def": def })).await;
+    assert_eq!(of(&ready().await, "weekly-review").unwrap().replaces, on.id);
+    let back: WorkflowInfo = phone.post("/v1/workflows/ready/weekly-review", json!({})).await;
+    assert_eq!((back.id.as_str(), &back.def), (on.id.as_str(), &on.def));
+    assert_eq!(phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await.len(), 1);
+}
