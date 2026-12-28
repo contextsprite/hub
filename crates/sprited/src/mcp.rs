@@ -1773,6 +1773,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "description": "Have something done on a website in the browser of the person's Sprite app, where they are signed in as themselves: \
                             for a site that needs them signed in or that only works in a real browser, such as fetching their invoices from a portal. \
                             A helper drives the browser for this one task; it sees the pages and nothing of what the box holds, so put in `task` all it needs to know: for a parcel its number and the postcode it goes to. \
+                            Ask only for what the person wants to know, such as when the parcel comes: the helper stops when it has that. \
                             It asks the person in the browser to do what is theirs, such as signing in or a code, and waits for them. \
                             What it downloads is kept on the box as files: their ids come back, for `file_read`. \
                             The first time for a website, the person is asked there whether Sprite may use it. \
