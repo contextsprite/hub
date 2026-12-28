@@ -18,6 +18,9 @@
         ]
       }
     },
+    "came": {
+      "item": "bill"
+    },
     "skip": {
       "reply": "skip"
     }
@@ -69,6 +72,25 @@
       },
       "from": "{near}",
       "until": "{far}",
+      "limit": 1
+    },
+    "sender": {
+      "items": "bill",
+      "where": {
+        "all": [
+          {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          {
+            "field": "address",
+            "op": "matches",
+            "value": "@"
+          }
+        ]
+      },
+      "until": "{near}",
       "limit": 1
     }
   },
@@ -132,7 +154,8 @@
           "do": [
             {
               "read": [
-                "here"
+                "here",
+                "sender"
               ]
             }
           ],
@@ -151,9 +174,233 @@
           "target": "DONE"
         },
         {
+          "if": {
+            "any": [
+              {
+                "field": "sender.count",
+                "op": "eq",
+                "value": 0
+              },
+              {
+                "field": "sender.0.address",
+                "op": "matches",
+                "value": "(?i)no[-_.]?reply|do[-_.]?not[-_.]?reply|niet[-_.]?beantwoorden|mailer-daemon"
+              }
+            ]
+          },
           "target": "ASK"
+        },
+        {
+          "if": {
+            "field": "sender.0.language",
+            "op": "eq",
+            "value": "nl"
+          },
+          "target": "OFFER_NL"
+        },
+        {
+          "target": "OFFER_EN"
         }
       ]
+    },
+    "OFFER_NL": {
+      "ask": {
+        "question": "No invoice yet: {who}, {amount} {currency}. Ask them for it?",
+        "text": "You paid it on {on.day}. If you have the invoice, say no and send it to me in our chat. To {sender.0.address}:\n\nGoedendag,\n\nOp {on.date} heb ik u {amount} {currency} betaald. Ik heb daar nog geen factuur van ontvangen. Kunt u mij die sturen?\n\nMet vriendelijke groet",
+        "yes": "SEND_NL",
+        "no": "DONE",
+        "within": "7d",
+        "no_answer": "DONE"
+      },
+      "on": [
+        {
+          "event": "came",
+          "where": {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "DONE"
+        }
+      ]
+    },
+    "SEND_NL": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{sender.0.address}"
+            ],
+            "subject": "Factuur voor mijn betaling van {on.date}",
+            "body": "Goedendag,\n\nOp {on.date} heb ik u {amount} {currency} betaald. Ik heb daar nog geen factuur van ontvangen. Kunt u mij die sturen?\n\nMet vriendelijke groet"
+          },
+          "save": "sent"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "sent.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "ASKED"
+        }
+      ]
+    },
+    "OFFER_EN": {
+      "ask": {
+        "question": "No invoice yet: {who}, {amount} {currency}. Ask them for it?",
+        "text": "You paid it on {on.day}. If you have the invoice, say no and send it to me in our chat. To {sender.0.address}:\n\nHello,\n\nOn {on.date} I paid you {amount} {currency}, and I have not received an invoice for it. Could you send it to me?\n\nKind regards",
+        "yes": "SEND_EN",
+        "no": "DONE",
+        "within": "7d",
+        "no_answer": "DONE"
+      },
+      "on": [
+        {
+          "event": "came",
+          "where": {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "DONE"
+        }
+      ]
+    },
+    "SEND_EN": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{sender.0.address}"
+            ],
+            "subject": "Invoice for my payment of {on.date}",
+            "body": "Hello,\n\nOn {on.date} I paid you {amount} {currency}, and I have not received an invoice for it. Could you send it to me?\n\nKind regards"
+          },
+          "save": "sent"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "sent.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "ASKED"
+        }
+      ]
+    },
+    "ASKED": {
+      "on": [
+        {
+          "event": "came",
+          "where": {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "DONE"
+        }
+      ],
+      "after": [
+        {
+          "delay": "10d",
+          "do": [
+            {
+              "read": [
+                "here"
+              ]
+            }
+          ],
+          "target": "HEARD"
+        }
+      ]
+    },
+    "HEARD": {
+      "always": [
+        {
+          "if": {
+            "field": "here.count",
+            "op": "gt",
+            "value": 0
+          },
+          "target": "DONE"
+        },
+        {
+          "target": "STILL"
+        }
+      ]
+    },
+    "UNSENT": {
+      "entry": [
+        {
+          "tell": "The question to {who} did not go out",
+          "text": "Your mail account did not take it. The invoice for {amount} {currency} is still missing: ask {sender.0.address}, or send it to me in our chat.",
+          "choices": [
+            "skip"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "skip",
+          "target": "DONE"
+        },
+        {
+          "event": "came",
+          "where": {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "DONE"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "DONE"
+      }
+    },
+    "STILL": {
+      "entry": [
+        {
+          "tell": "Still no invoice: {who}, {amount} {currency}",
+          "text": "I asked {sender.0.address} for it ten days ago and none came. You may find it in your account on their website; send it to me in our chat.",
+          "choices": [
+            "skip"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "skip",
+          "target": "DONE"
+        },
+        {
+          "event": "came",
+          "where": {
+            "field": "payee",
+            "op": "matches",
+            "value": "\\b{word}\\b"
+          },
+          "target": "DONE"
+        }
+      ],
+      "stale": {
+        "after": "21d",
+        "target": "DONE"
+      }
     },
     "ASK": {
       "entry": [

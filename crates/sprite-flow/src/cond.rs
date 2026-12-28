@@ -402,7 +402,8 @@ impl Cond {
                     out.push(format!("{where_}: {} needs a list", t.op));
                 }
                 if t.op == "matches"
-                    && let Err(e) = regex::Regex::new(&show(&t.value))
+                    // A variable in it is filled in later: any word stands for it here.
+                    && let Err(e) = regex::Regex::new(&fill(&show(&t.value), &Fields::new(), "x"))
                 {
                     out.push(format!("{where_}: bad pattern: {e}"));
                 }

@@ -12,10 +12,22 @@
     "due": { "field": "at" },
     "collected": { "field": "collected", "default": "no" },
     "amount": { "field": "amount", "default": "0" },
+    "payee": { "field": "payee", "default": "" },
+    "address": { "field": "address", "default": "" },
+    "reference": { "field": "reference", "default": "" },
+    "pay_at": { "field": "link", "default": "" },
     "word": { "field": "payee", "pattern": "(?i)^(?:(?:the|de|het|stichting|gemeente|coop|paypal|mollie|stripe|www|via)\\W+)*(\\w[\\w-]{2,})", "default": "nobody-named" }
   },
   "connections": {
     "open": { "items": "bill", "where": { "field": "paid", "op": "exists", "value": false }, "from": "today - 60d", "until": "today + 90d", "limit": 20 },
+    "this": { "items": "bill", "where": { "all": [{ "field": "key", "op": "eq", "value": "{key}" }, { "field": "address", "op": "contains", "value": "@" }] }, "limit": 1 },
+    "numbered": { "items": "bill", "where": { "all": [{ "field": "key", "op": "eq", "value": "{key}" }, { "field": "reference", "op": "matches", "value": "\\w" }] }, "limit": 1 },
+    "page": { "items": "bill", "where": { "all": [{ "field": "key", "op": "eq", "value": "{key}" }, { "field": "link", "op": "starts", "value": "https://" }] }, "limit": 1 },
+    "known": {
+      "items": "bill",
+      "where": { "all": [{ "field": "address", "op": "eq", "value": "{address}" }, { "field": "payee", "op": "eq", "value": "{payee}" }, { "field": "key", "op": "ne", "value": "{key}" }] },
+      "limit": 1
+    },
     "sent": {
       "items": "transaction",
       "optional": true,
@@ -34,6 +46,7 @@
     }
   },
   "templates": {
+    "pay": "By {last.day}.{#numbered} Their reference is {reference}.{/numbered}{#this}{#known}{#page}\nPay it here: {pay_at}{/page}{/known}{^known}\nThis is the first bill I have from {address}. Check that it is real before you pay it.{/known}{/this}",
     "list": "{#open}- {title}, by {day}\n{/open}{^open}Nothing to pay.\n{/open}"
   },
   "initial": "NEW",
@@ -53,15 +66,15 @@
     "OPEN": {
       "on": [{ "event": "paid", "target": "PAID" }, { "event": "hide", "target": "HIDDEN" }],
       "after": [
-        { "delay": { "before": "early", "by": "1m" }, "do": [{ "tell": "To pay in 3 days: {what}", "text": "By {last.day}.", "choices": ["paid", "hide"] }] },
-        { "delay": { "before": "last", "by": "1m" }, "do": [{ "tell": "To pay today: {what}", "choices": ["paid", "hide"] }] },
+        { "delay": { "before": "early", "by": "1m" }, "do": [{ "read": ["this", "numbered", "page", "known"] }, { "tell": "To pay in 3 days: {what}", "template": "pay", "choices": ["paid", "hide"] }] },
+        { "delay": { "before": "last", "by": "1m" }, "do": [{ "read": ["this", "numbered", "page", "known"] }, { "tell": "To pay today: {what}", "template": "pay", "choices": ["paid", "hide"] }] },
         { "delay": { "before": "over", "by": "1m" }, "target": "LATE" },
         { "delay": "3h", "do": [{ "read": ["sent"] }], "repeat": { "every": "3h", "for": "120d" } }
       ],
       "checks": [{ "if": { "field": "sent.count", "op": "gt", "value": 0 }, "target": "PAID" }]
     },
     "LATE": {
-      "entry": [{ "tell": "Past its day: {what}", "text": "It was to be paid by {last.day}.", "choices": ["paid", "hide"] }],
+      "entry": [{ "read": ["this", "numbered", "page", "known"] }, { "tell": "Past its day: {what}", "template": "pay", "choices": ["paid", "hide"] }],
       "on": [{ "event": "paid", "target": "PAID" }, { "event": "hide", "target": "HIDDEN" }],
       "after": [{ "delay": "3h", "do": [{ "read": ["sent"] }], "repeat": { "every": "3h" } }],
       "checks": [{ "if": { "field": "sent.count", "op": "gt", "value": 0 }, "target": "PAID" }],

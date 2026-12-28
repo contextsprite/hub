@@ -43,8 +43,12 @@ const SHIPPED: &[Shipped] = &[
     },
     Shipped {
         id: "missing-invoices",
-        about: "Asks for an invoice you paid that did not come by mail like the earlier ones.",
-        needs: &[("transaction", "Connect your bank"), ("bill", "Turn on Bills from mail")],
+        about: "Notices when an invoice you paid did not come by mail like the earlier ones, and offers to ask the company for it.",
+        needs: &[
+            ("transaction", "Connect your bank"),
+            ("email", "Connect your mail"),
+            ("bill", "Turn on Bills from mail"),
+        ],
         def: include_str!("../../../workflows/missing-invoices.json"),
     },
     Shipped {

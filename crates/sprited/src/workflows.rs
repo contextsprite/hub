@@ -908,6 +908,8 @@ impl<'a> Engine<'a> {
                                 run.vars.insert(format!("{name}.time"), shifted.format("%H:%M").to_string().into());
                                 run.vars.insert(format!("{name}.day"), shifted.format("%A %-d %B").to_string().into());
                                 run.vars.insert(format!("{name}.day_short"), shifted.format("%a %-d").to_string().into());
+                                // The same in every language, for a mail to somebody else.
+                                run.vars.insert(format!("{name}.date"), shifted.format("%Y-%m-%d").to_string().into());
                                 Value::String(iso(&shifted))
                             }
                             _ => match value {
