@@ -462,6 +462,9 @@ pub struct Poll {
 #[serde(deny_unknown_fields)]
 pub struct Ask {
     pub question: String,
+    /// What they need to see to answer, such as the mail that would go out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub yes: String,
     pub no: String,
     /// How long to wait for an answer. Default 30m.
@@ -657,6 +660,7 @@ impl Workflow {
                 State {
                     ask: Some(Ask {
                         question: format!("OK to {}?", what.join(" and ")),
+                        text: None,
                         yes: name.clone(),
                         no: end.clone(),
                         within: None,
@@ -963,7 +967,15 @@ impl Workflow {
             if (s.ask.is_some() || s.think.is_some() || !s.always.is_empty())
                 && (!s.on.is_empty() || !s.after.is_empty() || !s.checks.is_empty() || s.stale.is_some())
             {
-                out.push(format!("{at}: an ask, think or always state has no other exits or timers"));
+                // What comes in may settle a question before it is answered:
+                // money that arrives while a reminder waits for a yes.
+                let came_in = |t: &OnEvent| self.events.get(&t.event).is_some_and(|e| e.item.is_some()) && t.target.is_some();
+                let settled = s.ask.is_some() && s.on.iter().all(came_in) && s.after.is_empty() && s.checks.is_empty() && s.stale.is_none();
+                if !settled {
+                    out.push(format!(
+                        "{at}: an ask, think or always state has no other exits or timers; an ask may have an `on` for an item that settles it"
+                    ));
+                }
             }
             for a in &s.entry {
                 self.action_problems(a, &format!("{at} entry"), true, catalog, &mut out);

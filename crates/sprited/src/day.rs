@@ -41,7 +41,7 @@ const QUERIES: &[(&str, &str)] = &[
     // What they wait for from others: money on its way, not arrived yet.
     (
         "waiting",
-        "SELECT title, who, amount, currency, about, status, at FROM waiting WHERE status IN ('open', 'late') AND at >= datetime('now', '-60 days') ORDER BY at LIMIT 12",
+        "SELECT title, who, amount, currency, about, status, at FROM waiting WHERE status IN ('open', 'late', 'reminded') AND at >= datetime('now', '-60 days') ORDER BY at LIMIT 12",
     ),
     (
         "mail",

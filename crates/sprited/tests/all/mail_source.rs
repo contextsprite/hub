@@ -74,7 +74,7 @@ async fn mail_is_connected_found_sent_with_approval_and_removed() {
 
     // ---- before anything is connected ----
     let list: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["mail"]);
+    assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["health", "mail"]);
     assert!(phone.get::<Vec<SourceInfo>>("/v1/sources").await.is_empty());
     assert!(
         agent.call("sources", json!({})).await["note"]

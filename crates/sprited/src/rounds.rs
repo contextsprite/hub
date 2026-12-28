@@ -41,6 +41,8 @@ const FAILS: &str = "rounds_fails";
 const RETRY: &str = "rounds_retry_at";
 /// The facts of the picture the model was last asked over.
 pub(crate) const FACTS: &str = "rounds_facts";
+/// What on Sprite's own mind the model was last asked over.
+const WOKE: &str = "rounds_woke";
 /// After a round, news waits this long before it starts another: half
 /// an hour, so the mail of a morning is looked at together and the
 /// day's count lasts some hours and is not gone by breakfast.
@@ -52,7 +54,17 @@ const RETRY_SECS: u64 = 300;
 /// Titles shown to the model of each kind that came in.
 const TITLES: usize = 15;
 /// Kinds that arrive all day and say nothing by arriving.
-const QUIET: [&str; 3] = ["location", "place", "balance"];
+const QUIET: [&str; 8] = [
+    "location",
+    "place",
+    "balance",
+    // A day's numbers change each hour. Where they are shared, a look can ask for them.
+    "health_activity",
+    "health_heart",
+    "health_weight",
+    "sleep",
+    "workout",
+];
 
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -155,6 +167,12 @@ pub fn locked() -> (&'static str, &'static str) {
 fn midnight(now: u64, offset: i64) -> u64 {
     let local = now as i64 + offset * 60;
     (local - local.rem_euclid(86_400) - offset * 60).max(0) as u64
+}
+
+/// When something put off for later comes back: the next day, at the hour
+/// the box starts looking.
+pub fn tomorrow(store: &Store, now: u64) -> u64 {
+    midnight(now, offset_min(store)) + 86_400 + settings(store).from_hour as u64 * 3600
 }
 
 /// The tokens the box's own looks used today, by the person's calendar.
@@ -384,7 +402,10 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         .unwrap_or_default();
     // Something new came in, or the picture is another one than the
     // model last saw. Before the first picture there is none to differ from.
-    let changed = !news.is_empty() || crate::picture::changed(&before, &picture.facts);
+    let woke = store.meta(WOKE).ok().flatten().unwrap_or_default();
+    let woken = picture.wakes.iter().any(|w| !woke.lines().any(|old| old == w));
+    let wakes = picture.wakes.join("\n");
+    let changed = !news.is_empty() || picture.moved || woken || crate::picture::changed(&before, &picture.facts);
     // Looked at from here on, but only once the look has ended: the
     // model answered, or there was nothing to show it. What the model
     // saw is then what later pictures are held against, whatever it said.
@@ -395,6 +416,7 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
         let _ = store.set_meta(RETRY, "0");
         if asked {
             let _ = store.set_meta(FACTS, &facts);
+            let _ = store.set_meta(WOKE, &wakes);
         }
     };
     let keep = |found: &str, said: &str, steps: &[String], thread: &str, state: &str, tokens: u64| {
@@ -452,6 +474,12 @@ async fn made(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, why: &str) -> R
                 return Err("you already told them something in this round; one message is enough".into());
             }
             let title = if title.is_empty() { "Sprite noticed something" } else { title };
+            if let Some(before) = crate::picture::told_before(&store, title, crate::now()) {
+                return Err(format!(
+                    "not told: you told them “{}” already, on {before}. Tell them again only if something about it changed, with a title that says what changed.",
+                    title.trim()
+                ));
+            }
             let id = store.thread_add(title, "sprite").map_err(|e| e.to_string())?;
             store.chat_tell(&id, text).map_err(|e| e.to_string())?;
             hub.tell(&person_id, &store, title, &text.chars().take(300).collect::<String>(), &format!("chat:{id}"))
@@ -923,6 +951,8 @@ mod tests {
             ("An invoice is overdue", format!("chat:{}", made.thread))
         );
 
+        assert!(notices[0].judged && notices[0].answer.is_empty());
+
         // Nothing new: the model is not asked, unless the person asks for a round.
         let calls = asked.lock().unwrap().len();
         store.set_meta(LAST, "1").unwrap();
@@ -1037,7 +1067,7 @@ mod tests {
         let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
         assert_eq!(
             (failed.found.as_str(), failed.state.as_str(), failed.thread.as_str()),
-            ("1 email; saw: time, place, new", "failed", "")
+            ("1 email; saw: time, place, told, new", "failed", "")
         );
         assert!(failed.said.starts_with("I could not look at what came in: "), "{failed:?}");
         assert!(failed.said.ends_with("I will look at the same things again in about 5 minutes."), "{failed:?}");
@@ -1055,7 +1085,10 @@ mod tests {
         store.set_meta(RETRY, "0").unwrap();
         assert_eq!(due(&store), Some("time"));
         let failed = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
-        assert_eq!((failed.found.as_str(), failed.state.as_str()), ("2 email; saw: time, place, new", "failed"));
+        assert_eq!(
+            (failed.found.as_str(), failed.state.as_str()),
+            ("2 email; saw: time, place, told, new", "failed")
+        );
         assert!(failed.said.ends_with("again in about 20 minutes."), "{failed:?}");
         let shown = asked.lock().unwrap().last().cloned().unwrap()["messages"][0]["content"]
             .as_str()
@@ -1070,7 +1103,10 @@ mod tests {
         store.set_meta(RETRY, "0").unwrap();
         let calls = asked.lock().unwrap().len();
         let given_up = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
-        assert_eq!((given_up.found.as_str(), given_up.state.as_str()), ("2 email; saw: time, place, new", "failed"));
+        assert_eq!(
+            (given_up.found.as_str(), given_up.state.as_str()),
+            ("2 email; saw: time, place, told, new", "failed")
+        );
         assert!(
             given_up
                 .said
@@ -1085,6 +1121,19 @@ mod tests {
         store.set_meta(LAST, "1").unwrap();
         assert!(run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().is_none());
         assert_eq!(asked.lock().unwrap().len(), calls + 1);
+
+        // Shown the same kind of thing again, the model would tell them the
+        // same: it sees that it did, and is refused.
+        store.item_put("src_mail", "", "email", "8", 8, "Invoice overdue", "", "{}").unwrap();
+        store.set_meta(LAST, "1").unwrap();
+        let again = run(hub.clone(), person.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!((again.thread.as_str(), store.threads().unwrap().len()), ("", 1), "{again:?}");
+        {
+            let asked = asked.lock().unwrap();
+            let (first, answered) = (&asked[asked.len() - 2]["messages"], &asked[asked.len() - 1]["messages"]);
+            assert!(first[0]["content"].as_str().unwrap().contains("“An invoice is overdue”"), "{first}");
+            assert!(answered[2]["content"].to_string().contains("not told: you told them"), "{answered}");
+        }
 
         // Read, it is no longer unread; forgotten, the thread is gone.
         store.thread_seen(&made.thread).unwrap();
@@ -1176,7 +1225,7 @@ mod tests {
             }
         };
         let keep = |line: &str, weight: u64, choices: Value| {
-            json!({ "type": "tool_use", "id": line, "name": "mind_keep", "input": { "line": line, "think": "Nothing has replaced the hotel.", "next": "Waiting for you",
+            json!({ "type": "tool_use", "id": line, "name": "mind_keep", "input": { "line": line, "note": "Nothing has replaced the hotel.\n\nYou wrote to them on the third.", "next": "Waiting for you",
                 "weight": weight, "choices": choices, "how": [{ "step": "noticed", "text": "A mail said it is cancelled." }, { "step": "invented", "text": "Not a step." }] } })
         };
         let guess = |text: &str| json!({ "type": "tool_use", "id": text, "name": "mind_guess", "input": { "text": text, "why": "You did so three times." } });
@@ -1208,9 +1257,14 @@ mod tests {
         assert!(crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "maybe").is_err());
         crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "no").unwrap();
         let (trip, boiler) = (page.things[0].id.clone(), page.things[1].id.clone());
-        let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "think": "The engineer came.", "next": "Settled", "weight": 1 } });
+        let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "note": "The engineer came.", "look_on": "2020-01-02", "next": "Settled", "weight": 1 } });
         let (_, picture, after) = look(json!([changed, guess("You want to pay bills yourself")])).await;
         assert!(picture.contains(&format!("[{trip}] Is the trip off?")), "{picture}");
+        // Read back whole, as it was written.
+        assert!(
+            picture.contains("Nothing has replaced the hotel.\n\nYou wrote to them on the third."),
+            "{picture}"
+        );
         assert!(
             picture.contains("You like a day to think") && picture.contains("not so, they said: You want to pay bills yourself"),
             "{picture}"
@@ -1226,6 +1280,32 @@ mod tests {
         assert!(said[0].text.starts_with("Is the trip off?") && said[1].text == "It's off", "{said:?}");
         assert!(crate::mind::page(&store).unwrap().things.iter().all(|t| t.choices.is_empty()));
 
+        // What they write in a note is shown as theirs, and is a reason to look.
+        let note = page.things.iter().find(|t| t.id == trip).unwrap().note.clone();
+        let view = store.note(&note).unwrap().unwrap();
+        let add = sprite_notes::Edit::InsertBlock {
+            place: sprite_notes::Place::End,
+            block: sprite_notes::parse_markdown("I would rather go in May.").remove(0),
+        };
+        store.note_edit(&note, &view.note.version(), &[add], None, "device:phone").unwrap();
+        let shown = crate::mind::remembered(&store, "2026-01-01");
+        assert!(shown.text.contains("the person's own words: “I would rather go in May.”"), "{}", shown.text);
+        // That, and the boiler whose day has come.
+        assert_eq!(shown.wakes.len(), 2, "{:?}", shown.wakes);
+        // They told it something, and later something else instead.
+        let told = |args: Value| crate::mind::call(&store, "mind_told", args.as_object().unwrap());
+        told(json!({ "text": "Chase after a week" })).unwrap();
+        told(json!({ "text": "Chase after two weeks", "instead_of": "Chase after a week" })).unwrap();
+        let page = crate::mind::page(&store).unwrap();
+        let rules: Vec<&str> = page.told.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(rules, ["You like a day to think", "Chase after two weeks"]);
+        assert!(crate::mind::for_chat(&store).contains("- Chase after two weeks"));
+        let first = page.told[0].id.clone();
+        crate::mind::put_away(&hub, &store, &first).unwrap();
+        assert_eq!(crate::mind::page(&store).unwrap().told.len(), 1);
+        // No assistant is given these notes, and the model has them from here alone.
+        assert!(crate::store::OWN_TYPES.iter().all(|t| *t != crate::store::MEMORY));
+
         // Put away by them, it is not taken up again.
         crate::mind::put_away(&hub, &store, &trip).unwrap();
         assert!(crate::mind::answer(&hub, &person, &store, &trip, "Hello").is_err());
@@ -1239,6 +1319,12 @@ mod tests {
         assert!(picture.contains("put away by them, do not take it up again: Is the trip off?"), "{picture}");
         assert!(after.contains("do not take it up again"), "{after}");
         assert_eq!(crate::mind::page(&store).unwrap().things.len(), 1);
+        // Over, its note can still be found.
+        let args = json!({ "id": boiler, "end": "He asked nothing for it." });
+        crate::mind::call(&store, "mind_drop", args.as_object().unwrap()).unwrap();
+        let args = json!({ "search": "engineer" });
+        let found = crate::mind::call(&store, "mind", args.as_object().unwrap()).unwrap();
+        assert!(found["notes"][0]["note"].as_str().unwrap().contains("He asked nothing for it."), "{found}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

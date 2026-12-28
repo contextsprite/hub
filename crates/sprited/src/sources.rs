@@ -164,6 +164,10 @@ impl Connectors {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("sprited: the plugins of your own could not be listed: {e}"),
         }
+        // What the box itself knows how to take from a phone. Last, so that
+        // no file by the same id stands in front of it.
+        let health: ConnectorInfo = serde_json::from_str(include_str!("health.json")).expect("the box's own manifest");
+        found.insert(health.id.clone(), health);
         found.into_values().collect()
     }
 
@@ -833,6 +837,7 @@ impl Hub {
             error: row.error.clone(),
             items: row.items,
             room: allowed(row),
+            shared: store.source_shared(&row.id).unwrap_or_default(),
             log,
         }
     }
@@ -1631,7 +1636,7 @@ mod tests {
             _ => Ok(()),
         });
         assert!(failed.is_err());
-        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert!(connectors.pair("clock").is_err() && connectors.info("clock").is_none());
         assert_eq!(std::fs::read_dir(dir.path().join("plugins")).unwrap().count(), 0);
 
         // Nor does one whose manifest cannot be put in place after its component.
@@ -1640,7 +1645,7 @@ mod tests {
             _ => Ok(()),
         });
         assert!(failed.is_err());
-        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert!(connectors.pair("clock").is_err() && connectors.info("clock").is_none());
         assert_eq!(std::fs::read_dir(dir.path().join("plugins")).unwrap().count(), 0);
         connectors.index_publish("clock", &clock("1.0.0", "a.example:443"), b"code").unwrap();
         assert_eq!(cold(&connectors), whole("1.0.0", "a.example:443", b"code"));
@@ -1768,7 +1773,7 @@ mod tests {
         std::fs::write(at.join(".clock.back/clock.json"), clock("2.0.0", "new.example:443")).unwrap();
         std::fs::write(at.join("clock.wasm"), b"new code").unwrap();
         let connectors = Connectors::new(at.to_path_buf(), at.join("none"), false);
-        assert!(connectors.pair("clock").is_err() && connectors.list().is_empty());
+        assert!(connectors.pair("clock").is_err() && connectors.info("clock").is_none());
         assert_eq!(std::fs::read_dir(at).unwrap().count(), 0);
     }
 
@@ -1787,7 +1792,7 @@ mod tests {
             assert_eq!(std::fs::read_dir(at).unwrap().count(), 0, "{folder}");
             assert!(!connectors.index_remove("clock").unwrap());
             let again = Connectors::new(at.to_path_buf(), at.join("none"), false);
-            assert!(again.pair("clock").is_err() && again.list().is_empty());
+            assert!(again.pair("clock").is_err() && again.info("clock").is_none());
         }
     }
 

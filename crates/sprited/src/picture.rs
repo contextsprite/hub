@@ -40,6 +40,14 @@ const PLUGIN_LINES: usize = 3;
 /// room is kept for them, those that wait first, then the newest.
 const SUGGESTIONS: usize = 12;
 const WEATHER_FRESH_SECS: u64 = 3 * 3600;
+/// What the box told them stays before the model this long, and at most
+/// so many of them.
+const TOLD_SECS: u64 = 14 * 86_400;
+const TOLD: usize = 8;
+/// How far ahead an event that moved or went is worth a line, and how
+/// long after the box learnt of it.
+const MOVED_AHEAD_SECS: u64 = 14 * 86_400;
+const MOVED_SECS: u64 = 86_400;
 
 /// The fields of an item the picture may show, by kind of item: these
 /// and no others. `title` and `at` are the item's own title and time;
@@ -198,6 +206,10 @@ pub struct Picture {
     /// One `key=value` a fact. A key that starts with `~` holds numbers
     /// that drift, such as a temperature.
     pub facts: Vec<String>,
+    /// An event moved or went since the last look.
+    pub moved: bool,
+    /// What on its own mind asks for a look, each a reason once.
+    pub wakes: Vec<String>,
 }
 
 struct Part {
@@ -253,6 +265,85 @@ fn ago(secs: u64) -> String {
         5_400..=172_799 => format!("{} hours", (secs + 1800) / 3600),
         _ => format!("{} days", secs / 86_400),
     }
+}
+
+/// The day the box told them this in the last two weeks, by the same
+/// title, if it did: words compared, not letters. Not when they put it
+/// off for later: then they want it again.
+pub fn told_before(store: &Store, title: &str, now: u64) -> Option<String> {
+    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+    let told = store.told_since(now.saturating_sub(TOLD_SECS), 200).unwrap_or_default();
+    let title: String = title.trim().chars().take(80).collect();
+    // The title given to one that had none says nothing of what it was about.
+    if plain(&title) == "sprite noticed something" {
+        return None;
+    }
+    told.iter()
+        .find(|t| plain(&t.title) == plain(&title))
+        .filter(|t| t.answer != "later")
+        .map(|t| local(t.at, offset).format("%A %Y-%m-%d").to_string())
+}
+
+/// What the box told them by itself, and what they made of it.
+fn told(store: &Store, now: u64, offset: i64) -> Vec<String> {
+    let since = now.saturating_sub(TOLD_SECS);
+    let mut lines: Vec<String> = store
+        .told_since(since, TOLD)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| {
+            let said = match t.answer.as_str() {
+                "useful" => ": they found it useful",
+                "later" => ": not now, they said; it comes back to them by itself",
+                "less" => ": they want less of this, so tell them nothing of the kind unless it is urgent",
+                _ if t.replied => ": they wrote back",
+                _ => "",
+            };
+            format!("{}: “{}”{said}", local(t.at, offset).format("%a %Y-%m-%d"), short(&t.title, 80))
+        })
+        .collect();
+    let workflows = store.workflows().unwrap_or_default();
+    lines.extend(store.less_of(since).unwrap_or_default().iter().filter_map(|id| {
+        let w = workflows.iter().find(|w| w.id == *id)?;
+        Some(format!("they want less of what the workflow “{}” tells them", short(&w.name, 60)))
+    }));
+    lines
+}
+
+/// Events ahead that moved to another time, or went from the calendar,
+/// and whether the box learnt of one since it last looked. Only the title
+/// and the times are read of what an event was.
+fn moved(store: &Store, now: u64, last: u64, offset: i64, without: &[String]) -> (Vec<String>, bool) {
+    let near = |at: u64| at > now && at < now + MOVED_AHEAD_SECS;
+    let when = |at: u64, all_day: bool| local(at, offset).format(if all_day { "%a %Y-%m-%d" } else { "%a %Y-%m-%d %H:%M" }).to_string();
+    let since = now.saturating_sub(MOVED_SECS).min(if last > 0 { last } else { now });
+    let mut earlier = store.earlier_since("event", since, 200, without).unwrap_or_default();
+    // Of one that changed more than once, what it was first.
+    earlier.reverse();
+    let (mut lines, mut seen, mut fresh) = (Vec::new(), Vec::new(), false);
+    for e in earlier {
+        if seen.contains(&e.item) {
+            continue;
+        }
+        seen.push(e.item.clone());
+        let title = short(&e.title, 80);
+        let line = match store.item(&e.item).ok().flatten() {
+            Some((_, _, at, _, raw)) if at != e.at && (near(at) || near(e.at)) => {
+                let all_day = only("event", &raw)["all_day"] == true;
+                format!("“{title}” moved from {} to {}", when(e.at, all_day), when(at, all_day))
+            }
+            None if e.gone && near(e.at) => {
+                format!(
+                    "“{title}” of {} is no longer on the calendar",
+                    when(e.at, e.was.get("all_day").is_some_and(|d| *d == true))
+                )
+            }
+            _ => continue,
+        };
+        fresh |= e.until > last;
+        lines.push(line);
+    }
+    (lines, fresh && last > 0)
 }
 
 /// The picture at `now`. `news` is what came in since the last look,
@@ -378,6 +469,9 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         "Next on the calendar, today and tomorrow",
         events.into_iter().map(|(_, l)| l).collect(),
     );
+
+    let (lines, moved) = moved(store, now, last, offset, without);
+    part("moved", "Changed on the calendar in the last day", lines);
 
     // Workflows: waiting for a yes, failed, under way, never ran.
     let mut lines = Vec::new();
@@ -558,10 +652,12 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     }
     part("plugins", "From their plugins", lines);
 
-    // What it carries from look to look, and what they said to go by.
-    let (held, by) = crate::mind::remembered(store);
-    part("mind", "On your mind (your own notes from earlier looks, by id)", held);
-    part("rules", "What they told you to go by, or said is right about them", by);
+    // What it told them before: so it does not say it again.
+    part(
+        "told",
+        "What you told them by yourself in the last two weeks (titles only): do not tell them the same thing again unless it changed",
+        told(store, now, offset),
+    );
 
     // What it suggested before, titles only, with the answers: so it does
     // not repeat what was refused and can build on what was accepted.
@@ -589,7 +685,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
 
     // The limit: lines go from the end of the longest part. Arrivals may
     // be longer than the others, as they were before there was a picture.
-    for p in parts.iter_mut().filter(|p| !["new", "suggestions", "mind", "rules"].contains(&p.name)) {
+    for p in parts.iter_mut().filter(|p| !["new", "suggestions", "told"].contains(&p.name)) {
         if p.lines.len() > LINES {
             p.cut = p.lines.len() - LINES;
             p.lines.truncate(LINES);
@@ -604,7 +700,7 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
     while size(&parts) > LIMIT {
         let Some(longest) = parts
             .iter_mut()
-            .filter(|p| p.lines.len() > 1 && p.name != "suggestions")
+            .filter(|p| p.lines.len() > 1 && !["suggestions", "told"].contains(&p.name))
             .max_by_key(|p| p.lines.iter().map(String::len).sum::<usize>())
         else {
             break;
@@ -632,10 +728,16 @@ pub fn build(plugins: &[ConnectorInfo], store: &Store, news: &[NewsKind], warnin
         text.push('\n');
     }
     facts.sort();
+    // What it carries from look to look and how they like things: in
+    // words, whole, and with room of their own beside the picture.
+    let mind = crate::mind::remembered(store, &here.format("%Y-%m-%d").to_string());
+    text.push_str(&mind.text);
     Picture {
         text,
-        parts: parts.iter().map(|p| p.name).collect(),
+        parts: parts.iter().map(|p| p.name).chain(mind.parts).collect(),
         facts,
+        moved,
+        wakes: mind.wakes,
     }
 }
 
@@ -1288,6 +1390,77 @@ mod tests {
         assert!(at("parcel “Garden hose”") < at("bill “Chimney sweep”: due today"));
         assert!(at("bill “Chimney sweep”") < at("Far bill 0"));
         assert!(!p.text.contains("Far bill 59"), "{}", p.text);
+    }
+
+    #[test]
+    fn an_event_that_moved_or_went_shows_what_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        // The box learns of changes by its own clock, so this looks now.
+        let now = crate::now();
+        let day = |n: u64| now - now % 86_400 + n * 86_400 + 9 * 3600;
+        let put = |id: &str, at: u64, title: &str| {
+            store
+                .item_put("src_x", "", "event", id, at, title, "", r#"{"location":"Elm Street 4"}"#)
+                .unwrap()
+        };
+        put("a", day(3), "Dentist");
+        put("b", day(4), "Hotel in Paris");
+        put("c", now - 86_400, "Over already");
+        put("d", day(5), "Choir");
+        let look = |last: u64| build(&[], &store, &[], &[], now + 1, last, false);
+        assert!(!look(now - 60).parts.contains(&"moved") && !look(now - 60).moved);
+
+        put("a", day(6), "Dentist");
+        put("a", day(5), "Dentist");
+        // Only the title changed: its time stands, and there is nothing to say.
+        put("d", day(5), "Choir practice");
+        store.items_keep("src_x", "event", &["a".into(), "d".into()]).unwrap();
+        let p = look(now - 60);
+        let on = |at: u64| local(at, 0).format("%a %Y-%m-%d %H:%M").to_string();
+        assert!(p.text.contains(&format!("“Dentist” moved from {} to {}", on(day(3)), on(day(5)))), "{}", p.text);
+        assert!(
+            p.text.contains(&format!("“Hotel in Paris” of {} is no longer on the calendar", on(day(4)))),
+            "{}",
+            p.text
+        );
+        assert!(
+            !p.text.contains("Choir") && !p.text.contains("Over already") && !p.text.contains("Elm Street"),
+            "{}",
+            p.text
+        );
+        assert!(p.moved, "the model is asked because of it");
+        // Seen once, it is still shown for a day but starts nothing.
+        let p = look(now + 1);
+        assert!(p.parts.contains(&"moved") && !p.moved);
+    }
+
+    #[test]
+    fn what_was_told_is_shown_with_what_they_made_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = crate::now();
+        let tell = |title: &str| {
+            let thread = store.thread_add(title, "sprite").unwrap();
+            store.chat_tell(&thread, "The words of it, SECRET").unwrap();
+            let seq = store.notice_add(title, "SECRET", &format!("chat:{thread}")).unwrap();
+            store.decision_add("time", "", "", &[], &thread, "", 0).unwrap();
+            (seq, thread)
+        };
+        let (car, _) = tell("Car insurance ends Friday");
+        let (_, bins) = tell("The bins were not out");
+        let (gutter, _) = tell("Dry until six");
+        store.notice_judge(car, "less", 0).unwrap();
+        store.notice_judge(gutter, "later", now + 9999).unwrap();
+        store.chat_say(&bins, "Done", &[]).unwrap();
+        let p = build(&[], &store, &[], &[], now, now - 60, false);
+        assert!(p.text.contains("“Car insurance ends Friday”: they want less of this"), "{}", p.text);
+        assert!(p.text.contains("“The bins were not out”: they wrote back"), "{}", p.text);
+        assert!(p.text.contains("“Dry until six”: not now") && !p.text.contains("SECRET"), "{}", p.text);
+        assert!(told_before(&store, "car insurance ends friday!", now).is_some());
+        assert!(told_before(&store, "Car insurance ends today", now).is_none());
+        assert!(told_before(&store, "Dry until six", now).is_none());
+        assert!(told_before(&store, "Car insurance ends Friday", now + 15 * 86_400).is_none());
     }
 
     #[test]

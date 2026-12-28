@@ -26,6 +26,9 @@
         "op": "gt",
         "value": 0
       }
+    },
+    "wrote": {
+      "item": "email"
     }
   },
   "start": {
@@ -60,6 +63,15 @@
     "about": {
       "extract": "what it is for, in a few words",
       "default": ""
+    },
+    "address": {
+      "field": "from",
+      "pattern": "\"address\":\"([^\"]+)\"",
+      "default": ""
+    },
+    "language": {
+      "extract": "nl if the message is in Dutch, otherwise en",
+      "default": "en"
     }
   },
   "initial": "CHECK",
@@ -170,12 +182,253 @@
           "fields": {
             "status": "late"
           }
-        },
-        {
-          "tell": "Not arrived yet: {amount} {currency} from {who}",
-          "text": "It was to be there by {by.day}."
         }
       ],
+      "always": [
+        {
+          "if": {
+            "any": [
+              {
+                "field": "address",
+                "op": "eq",
+                "value": ""
+              },
+              {
+                "field": "address",
+                "op": "matches",
+                "value": "(?i)no[-_.]?reply|do[-_.]?not[-_.]?reply|niet[-_.]?beantwoorden|mailer-daemon"
+              }
+            ]
+          },
+          "target": "TELL"
+        },
+        {
+          "if": {
+            "field": "language",
+            "op": "eq",
+            "value": "nl"
+          },
+          "target": "ASK_NL"
+        },
+        {
+          "target": "ASK_EN"
+        }
+      ]
+    },
+    "ASK_NL": {
+      "ask": {
+        "question": "{amount} {currency} from {who} is late. Send a reminder?",
+        "text": "It was to be there by {by.day}. To {address}:\n\nGoedendag,\n\nIn uw bericht \"{subject}\" stond dat ik {amount} {currency} van u krijg. Dat is nog niet binnen. Kunt u mij laten weten wanneer ik het kan verwachten?\n\nMet vriendelijke groet",
+        "yes": "SEND_NL",
+        "no": "QUIET",
+        "within": "5d",
+        "no_answer": "QUIET"
+      },
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        }
+      ]
+    },
+    "ASK_EN": {
+      "ask": {
+        "question": "{amount} {currency} from {who} is late. Send a reminder?",
+        "text": "It was to be there by {by.day}. To {address}:\n\nHello,\n\nYour message \"{subject}\" said that you would pay me {amount} {currency}. It has not arrived yet. Could you let me know when I can expect it?\n\nKind regards",
+        "yes": "SEND_EN",
+        "no": "QUIET",
+        "within": "5d",
+        "no_answer": "QUIET"
+      },
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        }
+      ]
+    },
+    "SEND_NL": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{address}"
+            ],
+            "subject": "Re: {subject}",
+            "body": "Goedendag,\n\nIn uw bericht \"{subject}\" stond dat ik {amount} {currency} van u krijg. Dat is nog niet binnen. Kunt u mij laten weten wanneer ik het kan verwachten?\n\nMet vriendelijke groet",
+            "in_reply_to": "{mail}"
+          },
+          "save": "sent"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "sent.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "REMINDED"
+        }
+      ]
+    },
+    "SEND_EN": {
+      "entry": [
+        {
+          "call": "mail.send",
+          "args": {
+            "to": [
+              "{address}"
+            ],
+            "subject": "Re: {subject}",
+            "body": "Hello,\n\nYour message \"{subject}\" said that you would pay me {amount} {currency}. It has not arrived yet. Could you let me know when I can expect it?\n\nKind regards",
+            "in_reply_to": "{mail}"
+          },
+          "save": "sent"
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "sent.message_id",
+            "op": "exists",
+            "value": false
+          },
+          "target": "UNSENT"
+        },
+        {
+          "target": "REMINDED"
+        }
+      ]
+    },
+    "REMINDED": {
+      "entry": [
+        {
+          "record": "waiting",
+          "key": "{who} {amount} {subject}",
+          "title": "{who} pays you {amount} {currency}",
+          "fields": {
+            "status": "reminded"
+          }
+        }
+      ],
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        },
+        {
+          "event": "wrote",
+          "where": {
+            "any": [
+              {
+                "field": "in_reply_to",
+                "op": "eq",
+                "value": "{sent.message_id}"
+              },
+              {
+                "field": "from",
+                "op": "contains",
+                "value": "\"{address}\""
+              }
+            ]
+          },
+          "capture": {
+            "answer": "title"
+          },
+          "target": "WROTE"
+        }
+      ],
+      "after": [
+        {
+          "delay": "7d",
+          "do": [
+            {
+              "tell": "Still nothing: {amount} {currency} from {who}",
+              "text": "I sent them a reminder a week ago and they have not answered. A call may be the quickest now."
+            }
+          ],
+          "target": "QUIET"
+        }
+      ]
+    },
+    "UNSENT": {
+      "entry": [
+        {
+          "tell": "The reminder to {who} did not go out",
+          "text": "Your mail account did not take it. The {amount} {currency} has not come either, so this one is for you to ask after: {address}."
+        }
+      ],
+      "always": [
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "WROTE": {
+      "entry": [
+        {
+          "tell": "{who} wrote back about {amount} {currency}",
+          "text": "{answer}"
+        }
+      ],
+      "on": [
+        {
+          "event": "arrived",
+          "where": {
+            "field": "amount",
+            "op": "eq",
+            "value": "{amount}"
+          },
+          "target": "ARRIVED"
+        }
+      ],
+      "after": [
+        {
+          "delay": "10d",
+          "do": [
+            {
+              "tell": "Still not here: {amount} {currency} from {who}",
+              "text": "They wrote back ten days ago, and the money has not come."
+            }
+          ],
+          "target": "QUIET"
+        }
+      ]
+    },
+    "TELL": {
+      "entry": [
+        {
+          "tell": "Not arrived yet: {amount} {currency} from {who}",
+          "text": "It was to be there by {by.day}. Their address takes no answers, so this one is for you to ask after."
+        }
+      ],
+      "always": [
+        {
+          "target": "QUIET"
+        }
+      ]
+    },
+    "QUIET": {
       "on": [
         {
           "event": "arrived",

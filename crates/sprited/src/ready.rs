@@ -82,7 +82,7 @@ const SHIPPED: &[Shipped] = &[
     },
     Shipped {
         id: "money-on-its-way",
-        about: "Watches for a refund or payment you were promised, and says when it is late.",
+        about: "Watches for a refund or payment you were promised, and offers to send a reminder when it is late.",
         needs: &[("email", "Connect your mail"), ("transaction", "Connect your bank")],
         def: include_str!("../../../workflows/money-on-its-way.json"),
     },
