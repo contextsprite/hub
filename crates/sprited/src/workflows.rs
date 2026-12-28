@@ -194,14 +194,14 @@ impl Catalog for BoxCatalog<'_> {
 }
 
 /// The person's zone: what "every day at 09:00" means.
-fn zone(store: &Store) -> FixedOffset {
+pub(crate) fn zone(store: &Store) -> FixedOffset {
     let minutes = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i32>().ok());
     minutes
         .and_then(|m| FixedOffset::east_opt(m * 60))
         .unwrap_or_else(|| *chrono::Local::now().offset())
 }
 
-fn moment(secs: u64, zone: &FixedOffset) -> Moment {
+pub(crate) fn moment(secs: u64, zone: &FixedOffset) -> Moment {
     zone.timestamp_opt(secs as i64, 0).single().unwrap_or_default()
 }
 
@@ -250,6 +250,28 @@ fn filled(v: &Value, vars: &Fields) -> Value {
         Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), filled(v, vars))).collect()),
         other => other.clone(),
     }
+}
+
+/// Have the variables under `from` stand under `to` as well, in place of
+/// what stood there.
+fn one_of(vars: &mut Fields, from: &str, to: &str) {
+    vars.retain(|k, _| !k.starts_with(to));
+    let found: Vec<_> = vars
+        .iter()
+        .filter_map(|(k, v)| Some((format!("{to}{}", k.strip_prefix(from)?), v.clone())))
+        .collect();
+    vars.extend(found);
+}
+
+/// What a list the workflow read offers to pick from.
+fn picks(vars: &Fields, list: &str) -> Vec<sprite_proto::Pick> {
+    let count = vars.get(&format!("{list}.count")).and_then(Value::as_u64).unwrap_or(0);
+    (0..count)
+        .map(|n| sprite_proto::Pick {
+            id: n.to_string(),
+            name: vars.get(&format!("{list}.{n}.title")).map(show).unwrap_or_default(),
+        })
+        .collect()
 }
 
 fn step(run: &mut WfRun, text: &str) {
@@ -672,6 +694,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if let Some(near) = c.near.as_ref().and_then(|t| parse_moment(&fill(t, &run.vars, ""), &now)) {
+            let near = near.timestamp().max(0) as u64;
+            list.sort_by_key(|(_, _, at, _)| at.abs_diff(near));
+        }
         for (kind, title, at, payload) in list {
             if found >= limit {
                 break;
@@ -699,6 +725,47 @@ impl<'a> Engine<'a> {
         }
         run.vars.insert(format!("{name}.count"), found.into());
         Ok(found)
+    }
+
+    /// Keep one record, as its action says.
+    fn record(&mut self, w: &Workflow, run: &WfRun, a: &Action, kind: &str) -> Result<String> {
+        let key = fill(a.key.as_deref().unwrap_or(""), &run.vars, "");
+        if key.trim().is_empty() {
+            bail!("there is nothing to know the record by");
+        }
+        let mut fields = Fields::new();
+        for (name, value) in a.fields.iter().flatten() {
+            // A field that is one variable keeps what it is: a number stays a number.
+            let whole = value
+                .as_str()
+                .and_then(|s| s.strip_prefix('{')?.strip_suffix('}'))
+                .filter(|n| !n.contains(['{', '}']));
+            let value = match (whole, value) {
+                (Some(name), _) => run.vars.get(name).cloned().unwrap_or(Value::Null),
+                (None, Value::String(s)) => Value::String(fill(s, &run.vars, "")),
+                (None, other) => other.clone(),
+            };
+            if !value.is_null() && value.as_str() != Some("") {
+                fields.insert(name.clone(), value);
+            }
+        }
+        let at = a.at.as_deref().map(|t| fill(t, &run.vars, "")).filter(|t| !t.is_empty());
+        let at = at
+            .and_then(|t| day_moment(&t, &self.moment()).or_else(|| parse_moment(&t, &self.moment())))
+            .map(|m| m.timestamp().max(1) as u64);
+        let title = fill(a.title.as_deref().unwrap_or(""), &run.vars, "");
+        // A workflow a record starts may add to records, not make
+        // more: making one would start it again.
+        let only_add = w.start.on.iter().filter_map(|n| w.events.get(n)).any(|e| e.item.as_deref() == Some(kind));
+        let new = self.store.record_put(kind, key.trim(), at, title.trim(), &fields, only_add)?;
+        self.changed = true;
+        let kind = kind.replace('_', " ");
+        let title = if title.is_empty() { key.trim() } else { title.trim() };
+        Ok(if new {
+            format!("Kept a {kind} record: {title}")
+        } else {
+            format!("Added to the {kind} record: {title}")
+        })
     }
 
     /// Do a list of actions for a run. False if the run stopped part of
@@ -760,8 +827,9 @@ impl<'a> Engine<'a> {
                     let text = laid.clone().or(a.text.as_deref().map(|t| fill(t, &run.vars, "?"))).unwrap_or_default();
                     let map = a.map.as_ref().map(|spec| self.map(run, spec));
                     let picture = a.picture.as_deref().map(|p| fill(p, &run.vars, "")).unwrap_or_default();
+                    let picks = a.pick.as_ref().map(|list| picks(&run.vars, list)).unwrap_or_default();
                     self.notices
-                        .push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices, map.as_ref(), &picture)?);
+                        .push(self.store.notice_ask(&title, &text, &by, &run.id, &a.choices, map.as_ref(), &picture, &picks)?);
                     run.choices = a.choices.clone();
                     return Ok(format!("Told you: {title}"));
                 }
@@ -816,43 +884,15 @@ impl<'a> Engine<'a> {
                     return Ok(format!("Set {}.", set.keys().cloned().collect::<Vec<_>>().join(", ")));
                 }
                 if let Some(kind) = &a.record {
-                    let key = fill(a.key.as_deref().unwrap_or(""), &run.vars, "");
-                    if key.trim().is_empty() {
-                        bail!("there is nothing to know the record by");
+                    let Some(list) = &a.each else { return self.record(w, run, a, kind) };
+                    let count = run.vars.get(&format!("{list}.count")).and_then(Value::as_u64).unwrap_or(0);
+                    let mut said = Vec::new();
+                    for n in 0..count {
+                        one_of(&mut run.vars, &format!("{list}.{n}."), "each.");
+                        said.push(self.record(w, run, a, kind));
                     }
-                    let mut fields = Fields::new();
-                    for (name, value) in a.fields.iter().flatten() {
-                        // A field that is one variable keeps what it is: a number stays a number.
-                        let whole = value
-                            .as_str()
-                            .and_then(|s| s.strip_prefix('{')?.strip_suffix('}'))
-                            .filter(|n| !n.contains(['{', '}']));
-                        let value = match (whole, value) {
-                            (Some(name), _) => run.vars.get(name).cloned().unwrap_or(Value::Null),
-                            (None, Value::String(s)) => Value::String(fill(s, &run.vars, "")),
-                            (None, other) => other.clone(),
-                        };
-                        if !value.is_null() && value.as_str() != Some("") {
-                            fields.insert(name.clone(), value);
-                        }
-                    }
-                    let at = a.at.as_deref().map(|t| fill(t, &run.vars, "")).filter(|t| !t.is_empty());
-                    let at = at
-                        .and_then(|t| day_moment(&t, &self.moment()).or_else(|| parse_moment(&t, &self.moment())))
-                        .map(|m| m.timestamp().max(1) as u64);
-                    let title = fill(a.title.as_deref().unwrap_or(""), &run.vars, "");
-                    // A workflow a record starts may add to records, not make
-                    // more: making one would start it again.
-                    let only_add = w.start.on.iter().filter_map(|n| w.events.get(n)).any(|e| e.item.as_deref() == Some(kind));
-                    let new = self.store.record_put(kind, key.trim(), at, title.trim(), &fields, only_add)?;
-                    self.changed = true;
-                    let kind = kind.replace('_', " ");
-                    let title = if title.is_empty() { key.trim() } else { title.trim() };
-                    return Ok(if new {
-                        format!("Kept a {kind} record: {title}")
-                    } else {
-                        format!("Added to the {kind} record: {title}")
-                    });
+                    run.vars.retain(|k, _| !k.starts_with("each."));
+                    return Ok(said.into_iter().collect::<Result<Vec<_>>>()?.join("; "));
                 }
                 if let Some(id) = &a.done {
                     let id = fill(id, &run.vars, "");
@@ -1096,7 +1136,7 @@ impl<'a> Engine<'a> {
             let choices = vec!["yes".to_string(), "no".to_string()];
             let by = format!("workflow:{}", run.workflow_id);
             let text = ask.text.as_deref().map(|t| fill(t, &run.vars, "?")).unwrap_or_default();
-            match self.store.notice_ask(&question, &text, &by, &run.id, &choices, None, "") {
+            match self.store.notice_ask(&question, &text, &by, &run.id, &choices, None, "", &[]) {
                 Ok(seq) => self.notices.push(seq),
                 Err(e) => step(run, &format!("Could not ask you: {e}")),
             }
@@ -1425,7 +1465,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The person's answer to a run.
-    fn reply(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, word: &str) -> Result<()> {
+    fn reply(&mut self, w: &Workflow, run: &mut WfRun, data: &mut Data, word: &str, picked: &[String]) -> Result<()> {
         let state = w.states.get(&run.state).ok_or_else(|| anyhow!("this run is not waiting for an answer"))?;
         if data.calling.is_some() {
             bail!("this run is busy for a moment; answer again shortly");
@@ -1445,7 +1485,20 @@ impl<'a> Engine<'a> {
             w.events.get(&t.event).is_some_and(|e| e.reply.as_deref() == Some(word)) && t.if_.as_ref().is_none_or(|c| c.holds(&seen, &run.vars, &self.moment()))
         });
         let Some(t) = hit else { bail!("this run is not waiting for “{word}”") };
-        self.go(w, run, data, &format!("You answered “{word}”."), &t.do_, t.target.as_deref());
+        let mut said = format!("You answered “{word}”.");
+        if let Some(list) = state.entry.iter().find_map(|a| a.pick.as_ref()).filter(|_| word == "picked") {
+            let chosen: Vec<_> = picks(&run.vars, list).into_iter().filter(|p| picked.contains(&p.id)).collect();
+            if chosen.is_empty() {
+                bail!("pick at least one");
+            }
+            run.vars.retain(|k, _| !k.starts_with("picked."));
+            for (n, pick) in chosen.iter().enumerate() {
+                one_of(&mut run.vars, &format!("{list}.{}.", pick.id), &format!("picked.{n}."));
+            }
+            run.vars.insert("picked.count".into(), chosen.len().into());
+            said = format!("You picked {}.", chosen.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        self.go(w, run, data, &said, &t.do_, t.target.as_deref());
         Ok(())
     }
 
@@ -2359,7 +2412,7 @@ impl Hub {
 
     /// The person answers a run: yes or no to a question, or one of the
     /// words a message offered.
-    pub fn workflow_reply(&self, person_id: &str, store: &Store, run_id: &str, word: &str) -> Result<WfRun> {
+    pub fn workflow_reply(&self, person_id: &str, store: &Store, run_id: &str, word: &str, picked: &[String]) -> Result<WfRun> {
         let Some((mut run, data)) = store.run(run_id)? else { bail!("no such run") };
         if run.ended_at > 0 {
             bail!("this run has ended");
@@ -2367,7 +2420,7 @@ impl Hub {
         let mut engine = Engine::new(store).with_sources(self);
         let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
-        engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str())?;
+        engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str(), picked)?;
         engine.save(&run, &data)?;
         // Answered: what the run said before is done with.
         store.notices_done_for(&run.id, false, &engine.notices)?;

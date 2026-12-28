@@ -15,6 +15,7 @@
 //! The same page shows what else waits for them: the questions of their
 //! workflows and the suggestions a round left.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -214,7 +215,7 @@ pub fn tools(chat: bool) -> Vec<Value> {
                             It interrupts nobody. Twelve at most.",
             "input_schema": { "type": "object", "required": ["line", "note", "next", "weight"], "properties": {
                 "id": text("The matter to change; leave out for a new one."),
-                "line": text("The matter in one short sentence, such as `Your refund from the shop is late.` A question when you need their answer."),
+                "line": text("The matter in one short sentence, such as `Your refund from the shop is late.` When you need their answer, the question itself, such as `Was this morning's sign-in yours?`, with `choices`."),
                 "note": text("The matter written out, for yourself to read back in a later look and know what is going on without looking it all up again: what happened and when, what was tried, said and decided, \
                               what the person wants of it, what is open, and what you make of it. Whole sentences in short paragraphs, 40 to 150 words. \
                               Give the whole note each time, brought up to date and no longer than it needs: it takes the place of the one before. \
@@ -223,7 +224,7 @@ pub fn tools(chat: bool) -> Vec<Value> {
                 "look_on": text("The day to look at it again, as YYYY-MM-DD, when there is one: you are then shown it. Leave out for none."),
                 "next": text("What you do next or wait for, in a few words, such as `Looking again on Thursday`. Only what you can do yourself in a later look."),
                 "weight": { "type": "integer", "minimum": 1, "maximum": 5, "description": "How much it should occupy the person now: 5 needs them, 1 is settled for now." },
-                "choices": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "Only when `line` asks them something: up to three short answers." },
+                "choices": { "type": "array", "maxItems": 3, "items": { "type": "string" }, "description": "The answers they can tap, up to three and a few words each. Always give them when you need something from them, and never without a question in `line`." },
                 "how": { "type": "array", "maxItems": 6, "description": "How you got there, in order.", "items": { "type": "object", "required": ["step", "text"], "properties": {
                     "step": { "type": "string", "enum": STEPS }, "text": text("One or two short sentences.") } } } } },
         }),
@@ -387,6 +388,18 @@ fn keep(store: &Store, args: &Map<String, Value>) -> Result<Value, String> {
         .filter(|c| !c.is_empty())
         .take(3)
         .collect();
+    let next = word("next", 80).to_lowercase();
+    if choices.is_empty()
+        && (said.contains('?')
+            || ["your answer", "your reply", "you to answer", "you to confirm", "to hear from you"]
+                .iter()
+                .any(|w| next.contains(w)))
+    {
+        return Err(
+            "this asks them something: put the question in `line` and give two or three short answers to tap in `choices`, such as `Yes, that was me` and `No`"
+                .into(),
+        );
+    }
     let mut note = before.map(|b| b.kept.note.clone()).unwrap_or_default();
     let theirs = memory::write(store, &mut note, &said, text)?;
     let kept = Kept {
@@ -586,6 +599,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             choices: n.choices,
             how: Vec::new(),
             picture: n.picture,
+            picks: n.picks,
             note: String::new(),
         };
         if missing { &mut mind.missing } else { &mut mind.things }.push(thing);
@@ -616,9 +630,13 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             choices: m.kept.choices,
             how: m.kept.how,
             picture: String::new(),
+            picks: Vec::new(),
             note: m.kept.note.note,
         }
     }));
+    let off = put_off(store);
+    mind.things.retain(|t| !off.contains_key(&t.id));
+    mind.missing.retain(|t| !off.contains_key(&t.id));
     // What asks something and is fresh first, then by weight, then the latest.
     mind.things
         .sort_by_key(|t| (t.choices.is_empty() || t.weight < 3, std::cmp::Reverse(t.weight), std::cmp::Reverse(t.at)));
@@ -668,7 +686,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
 /// The person's word on something on the page: the answer to a question,
 /// a yes or no to a suggestion or a guess, or anything they want to say
 /// about a matter, which goes on in a conversation of its own.
-pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, word: &str) -> Result<MindAnswer, String> {
+pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, word: &str, picked: &[String]) -> Result<MindAnswer, String> {
     let said = word.trim();
     if said.is_empty() {
         return Err("say something".into());
@@ -678,7 +696,7 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
         return Ok(MindAnswer::default());
     }
     if store.run(id).map_err(|e| e.to_string())?.is_some() {
-        hub.workflow_reply(person_id, store, id, said).map_err(|e| e.to_string())?;
+        hub.workflow_reply(person_id, store, id, said, picked).map_err(|e| e.to_string())?;
         return Ok(MindAnswer::default());
     }
     let _one = ANSWERING.lock().unwrap_or_else(|e| e.into_inner());
@@ -712,6 +730,37 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
     store.mind_put(&matter.id, "matter", &matter.kept).map_err(|e| e.to_string())?;
     hub.bump();
     Ok(MindAnswer { thread })
+}
+
+/// Until when what the person put off stays off the page, by its id.
+const LATER: &str = "mind_later";
+
+fn put_off(store: &Store) -> BTreeMap<String, u64> {
+    let kept = store.meta(LATER).ok().flatten().unwrap_or_default();
+    let mut all: BTreeMap<String, u64> = serde_json::from_str(&kept).unwrap_or_default();
+    all.retain(|_, until| *until > crate::now());
+    all
+}
+
+/// Not now: it is off the page until tomorrow morning.
+pub fn later(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
+    // Reading the page takes the lock itself, so it comes first.
+    let now = page(store)?;
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !now.things.iter().chain(&now.missing).any(|t| t.id == id) {
+        return Err("this is not on Sprite's mind any more".into());
+    }
+    let until = crate::rounds::tomorrow(store, crate::now());
+    let mut all = put_off(store);
+    all.insert(id.into(), until);
+    store
+        .set_meta(LATER, &serde_json::to_string(&all).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    if store.run(id).map_err(|e| e.to_string())?.is_some() {
+        store.notices_later(id, until).map_err(|e| e.to_string())?;
+    }
+    hub.bump();
+    Ok(())
 }
 
 /// The person puts a matter away, or takes back what Sprite goes by.
@@ -787,5 +836,33 @@ mod tests {
         assert!(!now.things[0].note.is_empty() && now.things[0].think == "You sent it back on the third.");
         assert!(remembered(&store, "2029-12-31").wakes.is_empty());
         assert_eq!(remembered(&store, "2030-01-01").wakes, ["mnd_3=2030-01-01"]);
+    }
+
+    #[test]
+    fn a_question_comes_with_answers_to_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("p.db"), &[7; 32], true).unwrap();
+        let mut args = json!({ "line": "Was this sign-in yours?", "note": "A mail came.", "next": "Waiting", "weight": 4 });
+        assert!(call(&store, "mind_keep", args.as_object().unwrap()).unwrap_err().contains("choices"));
+        args["line"] = "You need to confirm a sign-in.".into();
+        args["next"] = "Waiting for your answer".into();
+        assert!(call(&store, "mind_keep", args.as_object().unwrap()).is_err());
+        args["choices"] = json!(["Yes, that was me", "No"]);
+        call(&store, "mind_keep", args.as_object().unwrap()).unwrap();
+        assert_eq!(page(&store).unwrap().things[0].choices.len(), 2);
+    }
+
+    #[test]
+    fn what_is_put_off_is_back_when_its_time_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("p.db"), &[7; 32], true).unwrap();
+        let args = json!({ "line": "The boiler is noisy.", "note": "Since Monday.", "next": "Looking again", "weight": 3 });
+        call(&store, "mind_keep", args.as_object().unwrap()).unwrap();
+        let id = page(&store).unwrap().things[0].id.clone();
+        let until = |at: u64| store.set_meta(LATER, &json!({ id.clone(): at }).to_string()).unwrap();
+        until(crate::now() + 60);
+        assert!(page(&store).unwrap().things.is_empty());
+        until(crate::now() - 1);
+        assert_eq!(page(&store).unwrap().things.len(), 1);
     }
 }

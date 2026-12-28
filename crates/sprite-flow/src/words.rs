@@ -71,7 +71,8 @@ pub fn action_words(a: &Action) -> String {
         };
         let map = if a.map.is_some() { ", with a map" } else { "" };
         let picture = if a.picture.is_some() { ", with a picture" } else { "" };
-        return format!("tell you: “{}{more}”{map}{picture}{choices}", text_words(t));
+        let pick = if a.pick.is_some() { " · you can pick which" } else { "" };
+        return format!("tell you: “{}{more}”{map}{picture}{pick}{choices}", text_words(t));
     }
     if let Some(name) = &a.show {
         let main = a.headline.as_ref().map(|h| format!(": “{}”", text_words(h))).unwrap_or_default();

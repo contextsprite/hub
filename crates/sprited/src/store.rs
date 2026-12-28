@@ -514,6 +514,10 @@ impl Store {
                    id TEXT NOT NULL, version INTEGER NOT NULL, def TEXT NOT NULL, PRIMARY KEY (id, version));",
             )?;
         }
+        // Stores made before a question could be about several things.
+        if conn.prepare("SELECT picks FROM notices LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE notices ADD COLUMN picks TEXT NOT NULL DEFAULT '';")?;
+        }
         // Stores made before conversations had threads.
         if conn.prepare("SELECT thread FROM chat LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE chat ADD COLUMN thread TEXT NOT NULL DEFAULT '';")?;
@@ -2795,7 +2799,7 @@ impl Store {
     // ---- notices ----
 
     pub fn notice_add(&self, title: &str, text: &str, by: &str) -> Result<u64> {
-        self.notice_ask(title, text, by, "", &[], None, "")
+        self.notice_ask(title, text, by, "", &[], None, "", &[])
     }
 
     /// A notice the person can answer: it names the run and the words.
@@ -2810,6 +2814,7 @@ impl Store {
         choices: &[String],
         map: Option<&sprite_proto::CardMap>,
         picture: &str,
+        picks: &[sprite_proto::Pick],
     ) -> Result<u64> {
         let db = self.db();
         // Only a photo that is there is shown.
@@ -2818,7 +2823,7 @@ impl Store {
             .optional()?;
         let picture = if photo.is_some() { picture } else { "" };
         db.execute(
-            "INSERT INTO notices (at, title, text, by, run, choices, map, picture) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO notices (at, title, text, by, run, choices, map, picture, picks) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 crate::now() as i64,
                 title,
@@ -2827,7 +2832,8 @@ impl Store {
                 run,
                 choices.join(" "),
                 map.map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default(),
-                picture
+                picture,
+                if picks.is_empty() { String::new() } else { serde_json::to_string(picks)? }
             ],
         )?;
         let seq = db.last_insert_rowid() as u64;
@@ -2837,6 +2843,16 @@ impl Store {
         drop(db);
         self.changed("notice", &seq.to_string(), "create");
         Ok(seq)
+    }
+
+    /// What a run said and still waits on comes back at this time.
+    pub fn notices_later(&self, run: &str, back_at: u64) -> Result<()> {
+        self.db().execute(
+            "UPDATE notices SET answer = 'later', back_at = ?2 WHERE run = ?1 AND done = 0",
+            rusqlite::params![run, back_at as i64],
+        )?;
+        self.changed("notice", run, "update");
+        Ok(())
     }
 
     /// The person is done with a notice: it leaves their dashboard.
@@ -2956,7 +2972,7 @@ impl Store {
             "SELECT seq, at, title, text, by, run,
                     CASE WHEN notices.run LIKE 'device:%' OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = notices.run AND r.ended_at = 0)
                          THEN choices ELSE '' END, map, done,
-                    CASE WHEN answer = 'later' AND back_at <= ?2 THEN '' ELSE answer END, back_at, {JUDGED}, picture
+                    CASE WHEN answer = 'later' AND back_at <= ?2 THEN '' ELSE answer END, back_at, {JUDGED}, picture, picks
              FROM notices ORDER BY seq DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map([limit as i64, crate::now() as i64], |r| {
@@ -2971,6 +2987,7 @@ impl Store {
                     choices: r.get::<_, String>(6)?.split_whitespace().map(str::to_string).collect(),
                     map: serde_json::from_str(&r.get::<_, String>(7)?).ok(),
                     picture: r.get(12)?,
+                    picks: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
                     answer: r.get(9)?,
                     back_at: r.get::<_, i64>(10)? as u64,
                     judged: r.get(11)?,
@@ -3318,7 +3335,9 @@ mod tests {
         let store = store(dir.path());
         let told = store.notice_add("The bin goes out", "", "workflow:wf_1").unwrap();
         let update = store.notice_add("An update is ready", "", "update").unwrap();
-        let asks = store.notice_ask("Pay it?", "", "workflow:wf_1", "run_1", &["yes".into()], None, "").unwrap();
+        let asks = store
+            .notice_ask("Pay it?", "", "workflow:wf_1", "run_1", &["yes".into()], None, "", &[])
+            .unwrap();
         let shown = || store.notices(10).unwrap().into_iter().map(|n| (n.seq, n.judged, n.answer)).collect::<Vec<_>>();
         assert_eq!(
             shown().iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(),
