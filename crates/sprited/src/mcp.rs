@@ -2108,6 +2108,51 @@ pub struct Said {
     pub words: String,
     /// The photos shown with it, each as the model's service takes one.
     pub photos: Vec<Value>,
+    /// The cards the box showed with it.
+    pub cards: Vec<sprite_proto::ChatCard>,
+}
+
+impl Said {
+    /// All of it in words, as the log keeps it.
+    fn whole(&self) -> String {
+        let mut all = vec![self.words.clone()];
+        all.extend(self.cards.iter().map(crate::chat::card_words));
+        all.retain(|w| !w.is_empty());
+        all.join("\n\n")
+    }
+}
+
+/// The conversation as the model's service takes it. A card shown earlier
+/// is the call that showed it: written out in words, the model learns to
+/// write its next card in words as well.
+fn turns(said: &[Said]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut shown = 0;
+    for s in said {
+        let role = if s.person { "user" } else { "assistant" };
+        if s.person && !s.photos.is_empty() {
+            // The photos first, then what was said with them.
+            let mut content = s.photos.clone();
+            content.push(json!({ "type": "text", "text": s.words }));
+            out.push(json!({ "role": role, "content": content }));
+            continue;
+        }
+        if !s.cards.is_empty() {
+            let (mut calls, mut gave) = (Vec::new(), Vec::new());
+            for card in &s.cards {
+                shown += 1;
+                // Nine letters and digits: one of the services takes no other.
+                let id = format!("card{shown:05}");
+                calls.push(json!({ "type": "tool_use", "id": id, "name": "card_show", "input": card }));
+                gave.push(json!({ "type": "tool_result", "tool_use_id": id, "content": "{\"shown\":\"under your answer\"}" }));
+            }
+            out.push(json!({ "role": "assistant", "content": calls }));
+            out.push(json!({ "role": "user", "content": gave }));
+        }
+        let words = if s.words.is_empty() { "Here it is." } else { &s.words };
+        out.push(json!({ "role": role, "content": words }));
+    }
+    out
 }
 
 /// Answer the person in their conversation with the box. `said` is the
@@ -2163,7 +2208,7 @@ pub async fn chat(
          Their local time now is {} (written as if UTC).{}",
         local_now(&store),
         // A thread the box opened starts with what it told them.
-        match said.iter().take_while(|s| !s.person).map(|s| s.words.as_str()).collect::<Vec<_>>() {
+        match said.iter().take_while(|s| !s.person).map(Said::whole).collect::<Vec<_>>() {
             told if told.is_empty() => String::new(),
             told => format!(
                 " This conversation began with you telling them, unasked, after looking at what had come in:\n\n{}",
@@ -2181,6 +2226,7 @@ pub async fn chat(
                 last.words.push_str("\n\n");
                 last.words.push_str(&one.words);
                 last.photos.extend(one.photos.iter().cloned());
+                last.cards.extend(one.cards.iter().cloned());
             }
             _ => messages.push(one.clone()),
         }
@@ -2191,7 +2237,7 @@ pub async fn chat(
     // The log keeps the words; a photo is named in them, with its id.
     let whole: Vec<String> = messages
         .iter()
-        .map(|s| format!("{}: {}", if s.person { "They" } else { "You" }, s.words))
+        .map(|s| format!("{}: {}", if s.person { "They" } else { "You" }, s.whole()))
         .collect();
     let _ = store.log_access(
         "model",
@@ -2204,19 +2250,7 @@ pub async fn chat(
     let asked = Talk {
         by: "chat",
         system: format!("{system} {}", crate::IN_ENGLISH),
-        messages: messages
-            .iter()
-            .map(|s| {
-                let role = if s.person { "user" } else { "assistant" };
-                if s.photos.is_empty() || !s.person {
-                    return json!({ "role": role, "content": s.words });
-                }
-                // The photos first, then what was said with them.
-                let mut content = s.photos.clone();
-                content.push(json!({ "type": "text", "text": s.words }));
-                json!({ "role": role, "content": content })
-            })
-            .collect(),
+        messages: turns(&messages),
         only: None,
         writes: true,
         card: true,

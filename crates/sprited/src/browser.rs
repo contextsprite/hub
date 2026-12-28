@@ -136,6 +136,11 @@ fn wait_of(s: &BrowserStep) -> u64 {
     }
 }
 pub const ASK_SECS: u64 = 600;
+/// How long a phone may be silent and still count as open.
+#[cfg(not(feature = "test-hooks"))]
+const LISTEN_GAP: Duration = Duration::from_secs(10);
+#[cfg(feature = "test-hooks")]
+const LISTEN_GAP: Duration = Duration::from_secs(1);
 
 /// Whether a session goes on, waits while the person has taken over, or is over.
 pub fn state(store: &Store, session: &str) -> Result<String> {
@@ -301,7 +306,16 @@ pub async fn step(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, step: Bro
         return Err("the store belongs to another person".into());
     }
     let mut feed = hub.feed.subscribe();
-    queue(hub, person_id, store, &step).map_err(|e| e.to_string())?;
+    // The app asks for steps every few seconds. Between two of those, or
+    // while a phone changes networks, it is open all the same.
+    let until = tokio::time::Instant::now() + LISTEN_GAP;
+    while let Err(e) = queue(hub, person_id, store, &step) {
+        let why = e.to_string();
+        if !why.contains("not open") || tokio::time::Instant::now() >= until {
+            return Err(why);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     hub.bump();
     loop {
         if !hub.store(person_id).is_some_and(|s| Arc::ptr_eq(&s, store)) {

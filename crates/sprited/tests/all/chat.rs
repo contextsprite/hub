@@ -121,9 +121,12 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                     return (StatusCode::OK, Json(uses("who_is", who)));
                 }
                 if words.contains("my parcels") {
-                    // What it showed before is recalled to it in plain lines.
+                    // What it showed before is recalled to it as the call that showed it.
                     if words.contains("again") {
-                        let before = messages.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("[You showed a card, \"Parcels\":") && c.contains("- Fri 11, A bell, The Bike Shop")));
+                        let before = messages.iter().any(|m| {
+                            let call = &m["content"][0];
+                            call["name"] == "card_show" && call["input"]["title"] == "Parcels" && call["input"]["sections"][0]["rows"][0]["title"] == "A bell"
+                        }) && !messages.iter().any(|m| m["content"].to_string().contains("You showed a card"));
                         return (StatusCode::OK, Json(says(if before { "As on the card above." } else { "I do not recall a card." })));
                     }
                     let card = if words.contains("empty") {

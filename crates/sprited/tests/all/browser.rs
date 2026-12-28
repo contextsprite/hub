@@ -71,9 +71,11 @@ async fn delivery_is_owned_deduplicated_and_logged() {
     let t = setup().await;
     let store = t.hub.store(&t.phone.person_id).unwrap();
     assert!(run(&t, command("absent", "task")).await.unwrap().unwrap_err().contains("not open"));
-    let poll = listening(&t).await;
+    // Asked for between two polls of an open app: the next poll gets it.
     let cmd = command("first", "task");
     let work = run(&t, cmd.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let poll = listening(&t).await;
     let d = poll.await.unwrap().unwrap();
     assert!(
         run(&t, command("other", "another"))
