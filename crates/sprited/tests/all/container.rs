@@ -22,7 +22,7 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
     // with a read-only root, no capabilities and no shell, the component
     // compiles, starts, and reports in words that its server cannot be reached.
     let connectors: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
-    assert!(connectors.is_empty(), "{connectors:?}");
+    assert!(connectors.iter().all(|c| c.id == "health"), "{connectors:?}");
     let list: PluginList = phone.get("/v1/plugins").await;
     assert_eq!(list.problem, "");
     assert!(
@@ -70,7 +70,7 @@ async fn a_fresh_container_is_claimed_and_keeps_a_note_across_a_restart() {
         let kept: Vec<ConnectorInfo> = phone.get("/v1/connectors").await;
         assert_eq!(
             kept.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            ["mail"],
+            ["health", "mail"],
             "an installed plugin outlives a restart"
         );
     }

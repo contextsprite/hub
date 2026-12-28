@@ -19,6 +19,7 @@ mod container;
 mod devices;
 mod files;
 mod front_door;
+mod health_source;
 mod home_assistant_source;
 mod leave_on_time;
 mod location_source;

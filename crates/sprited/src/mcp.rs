@@ -312,6 +312,24 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
+/// The plugins this box has. Of those whose items stay on the box, only
+/// what this person shares: no kind of it, and the plugin is not there.
+fn readable_plugins(hub: &Hub, store: &Store) -> Vec<sprite_proto::ConnectorInfo> {
+    let mut plugins = hub.connectors.list();
+    for plugin in plugins.iter_mut().filter(|p| crate::store::HOME_ONLY.contains(&p.id.as_str())) {
+        let shared: Vec<String> = store
+            .sources()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.connector == plugin.id)
+            .flat_map(|s| store.source_shared(&s.id).unwrap_or_default())
+            .collect();
+        plugin.writes.retain(|kind| shared.contains(kind));
+    }
+    plugins.retain(|p| !crate::store::HOME_ONLY.contains(&p.id.as_str()) || !p.writes.is_empty());
+    plugins
+}
+
 struct Caller {
     /// The plugins this box has.
     plugins: Vec<sprite_proto::ConnectorInfo>,
@@ -335,6 +353,10 @@ impl Caller {
     fn sources(&self) -> Result<Vec<crate::store::SourceRow>, String> {
         let mut rows = self.store.sources().map_err(|e| e.to_string())?;
         rows.retain(|row| !self.without.contains(&row.id));
+        // One that stays on the box is there for whom it is shared with.
+        rows.retain(|row| {
+            !crate::store::HOME_ONLY.contains(&row.connector.as_str()) || self.plugins.iter().any(|p| p.id == row.connector && self.can_plugin(p, false))
+        });
         Ok(rows)
     }
 
@@ -544,7 +566,7 @@ impl SpriteMcp {
         let item_counts = caller.store.item_counts_without(&caller.without).map_err(|e| e.to_string())?;
         let sources = caller.sources()?;
         let mut connected = Vec::new();
-        for info in self.hub.connectors.list() {
+        for info in &caller.plugins {
             let mine: Vec<&crate::store::SourceRow> = sources.iter().filter(|s| s.connector == info.id).collect();
             for kind in info.writes.iter().filter(|k| caller.can(k, false) && !mine.is_empty()) {
                 connected.push(kind.clone());
@@ -762,6 +784,19 @@ impl SpriteMcp {
                 out.entry(key).or_insert(value);
             }
         }
+        // What it was before, where it changed: a meeting's former time.
+        let earlier = caller.store.item_earlier(id, 5).unwrap_or_default();
+        if let (Some(out), false) = (out.as_object_mut(), earlier.is_empty()) {
+            let brief = |v: &Value| !v.is_object() && !v.is_array() && v.as_str().is_none_or(|s| s.chars().count() <= 200);
+            let earlier: Vec<Value> = earlier
+                .into_iter()
+                .map(|e| {
+                    let was: Map<String, Value> = e.was.into_iter().filter(|(_, v)| brief(v)).collect();
+                    json!({ "until": iso(e.until), "title": e.title, "at": iso(e.at), "was": was })
+                })
+                .collect();
+            out.entry("earlier").or_insert(earlier.into());
+        }
         Ok(out)
     }
 
@@ -799,7 +834,25 @@ impl SpriteMcp {
         } else {
             ""
         };
-        Ok(json!({ "sources": sources, "note": note }))
+        let mut out = json!({ "sources": sources, "note": note });
+        // Its own model may say why it cannot answer, and what the person can do.
+        let kept = caller.store.sources().unwrap_or_default();
+        if caller.own
+            && let Some(source) = kept.iter().find(|s| crate::store::HOME_ONLY.contains(&s.connector.as_str()))
+        {
+            let shared = caller.store.source_shared(&source.id).unwrap_or_default();
+            let closed: Vec<String> = self.hub.connectors.info(&source.connector).map(|i| i.writes).unwrap_or_default();
+            let closed: Vec<String> = closed.into_iter().filter(|k| !shared.contains(k)).collect();
+            if !closed.is_empty() {
+                out["kept_from_you"] = format!(
+                    "Of the person's {} data these types are not shared with you: {}. They see them in the app, and choose what to share under Sources.",
+                    source.name,
+                    closed.join(", ")
+                )
+                .into();
+            }
+        }
+        Ok(out)
     }
 
     fn refresh(&self, caller: &Caller, args: &Map<String, Value>) -> ToolResult {
@@ -1136,7 +1189,7 @@ impl SpriteMcp {
         let store = self.hub.store(&agent.person_id)?;
         let info = store.agent(&agent.agent_id).ok().flatten().filter(|i| !i.revoked)?;
         Some(Caller {
-            plugins: self.hub.connectors.list(),
+            plugins: readable_plugins(&self.hub, &store),
             person_id: agent.person_id,
             info,
             store,
@@ -1224,7 +1277,7 @@ impl ServerHandler for SpriteMcp {
             _ => return fail("this agent is no longer allowed on this Sprite"),
         };
         let caller = Caller {
-            plugins: self.hub.connectors.list(),
+            plugins: readable_plugins(&self.hub, &store),
             person_id: agent.person_id.clone(),
             info,
             store,
@@ -1433,7 +1486,7 @@ fn who_is(store: &Store, args: &Map<String, Value>) -> ToolResult {
 /// everything they keep here.
 pub(crate) fn own_sql(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, sql: &str) -> anyhow::Result<crate::store::SqlAnswer> {
     let caller = Caller {
-        plugins: hub.connectors.list(),
+        plugins: readable_plugins(hub, store),
         person_id: person_id.to_string(),
         info: AgentInfo {
             agent_id: "box".into(),
@@ -1521,7 +1574,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     }
     let model = hub.model_name(&store);
     let caller = Caller {
-        plugins: hub.connectors.list(),
+        plugins: readable_plugins(&hub, &store),
         person_id: person_id.to_string(),
         info: AgentInfo {
             agent_id: "model".into(),
@@ -2178,7 +2231,7 @@ pub async fn chat(
 /// kept as made by Sprite, with the suggestion it came from and why.
 pub fn propose(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, def: &Value, suggestion: &crate::store::Suggestion) -> Result<Value, String> {
     let caller = Caller {
-        plugins: hub.connectors.list(),
+        plugins: readable_plugins(hub, store),
         person_id: person_id.to_string(),
         info: AgentInfo {
             agent_id: "model".into(),
@@ -2237,6 +2290,8 @@ pub async fn round(
          Worth telling: something that needs them to act or answer, a deadline or appointment they could miss, money that looks wrong or unexpected, \
          something they asked to be kept informed of, something waiting for their yes for a long time. \
          Not worth telling: newsletters, receipts and confirmations of what they did themselves, routine payments, anything they will see anyway and lose nothing by seeing later. \
+         You are shown what you told them before and what they made of it: do not tell them the same thing again unless something about it changed, and then say what changed; tell them less of what they want less of. \
+         An event that moved or went from the calendar is worth telling only if they may not know of it or it leaves something else to settle. \
          When in doubt, do not interrupt. If something is worth it, call `tell` once, with everything in one message; they can answer it and you will have these words before you then. \
          {second}\
          Then see to your own mind. What you hold on it from earlier looks is in the picture: keep what goes on in this person's life and is not finished with `mind_keep`, change it when something moved, \

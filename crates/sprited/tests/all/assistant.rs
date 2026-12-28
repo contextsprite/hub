@@ -166,6 +166,14 @@ async fn mail_is_sorted_dates_wait_for_the_calendar_and_promised_money_is_waited
         ("Landlord", "Sign the renewal of the lease")
     );
     assert_eq!(notices.len(), 1);
+    // They can say how useful it was. Put off, it is away until tomorrow.
+    assert!(notices[0].judged && notices[0].answer.is_empty());
+    let judge = format!("/v1/notices/{}/answer", notices[0].seq);
+    assert_eq!(phone.send("POST", &judge, Some(json!({ "answer": "maybe" }))).await.0, 400);
+    assert_eq!(phone.send("POST", &judge, Some(json!({ "answer": "useful" }))).await.0, 200);
+    assert_eq!(phone.get::<Vec<Notice>>("/v1/notices").await[0].answer, "useful");
+    assert_eq!(phone.send("POST", &judge, Some(json!({ "answer": "later" }))).await.0, 200);
+    assert!(phone.get::<Vec<Notice>>("/v1/notices").await.is_empty());
 
     // Every mail in the inbox was put to the model for sorting; only the
     // ones that looked like a date or like money for the other two.
