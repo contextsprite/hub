@@ -374,6 +374,9 @@ async fn a_parcels_page_is_read_by_itself() {
     // link leads on to a third website: that is a question of its own.
     let asked = async |host: &str| {
         for _ in 0..50 {
+            // The app keeps asking for work, which is when the box thinks of it.
+            let none: Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=0&executor=in_app&behind=true").await;
+            assert!(none.is_none(), "{none:?}");
             let mind: Mind = phone.get("/v1/mind").await;
             if let Some(t) = mind.things.into_iter().find(|t| t.think.contains(host)) {
                 return t;
