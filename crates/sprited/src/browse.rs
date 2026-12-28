@@ -274,6 +274,9 @@ const LOOK_SYSTEM: &str = "You look at one web page for a person and report what
 /// How many times a look is asked what to do next, and how long it may take.
 const LOOKS: usize = 4;
 const LOOK_SECS: u64 = 75;
+/// What a look fails with when the page is on a website that is new, and
+/// then the website.
+pub const NEW_SITE: &str = "new website: ";
 
 /// Read one page out of the person's sight, on a website they allowed, and
 /// have what it says about something in the shape of `report`. Nothing is
@@ -299,6 +302,10 @@ pub async fn look(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, url: &str
 
 async fn looked(run: &mut Run<'_>, url: &str, about: &str, report: Value) -> Result<Option<Value>, String> {
     let (first, _) = run.step(BrowserOp::Open { url: url.into() }, false, "Looking at your parcel").await?;
+    // The link led on to a website that is new.
+    if let Some(host) = wanted(&first) {
+        return Err(format!("{NEW_SITE}{host}"));
+    }
     if !first.ok {
         return Err(first.error);
     }
@@ -328,6 +335,9 @@ async fn looked(run: &mut Run<'_>, url: &str, about: &str, report: Value) -> Res
             return Ok(Some(used["input"].clone()).filter(|r| r["found"] == true));
         }
         let (seen, _) = run.step(BrowserOp::Wait { seconds: 3 }, false, "Waiting for the page").await?;
+        if let Some(host) = wanted(&seen) {
+            return Err(format!("{NEW_SITE}{host}"));
+        }
         let back = json!([{ "type": "tool_result", "tool_use_id": used["id"], "content": told(&seen, &[]) }]);
         messages.push(json!({ "role": "assistant", "content": [used] }));
         messages.push(json!({ "role": "user", "content": back }));

@@ -155,17 +155,88 @@ fn looks(store: &Store) -> BTreeMap<String, Look> {
     serde_json::from_str(&kept).unwrap_or_default()
 }
 
+/// The parcels on their way that have a page: key, name and link. Not
+/// those a carrier's own plugin on this box already asks after.
+fn followed(store: &Store) -> Vec<(String, Value, String)> {
+    let sources = store.sources().unwrap_or_default();
+    let asks = |plugin: &str| sources.iter().any(|s| s.connector == plugin && !s.paused);
+    let own: Vec<&str> = [("DHL", "parcel-dhl-nl"), ("PostNL", "parcel-postnl")]
+        .into_iter()
+        .filter(|(_, plugin)| asks(plugin))
+        .map(|(carrier, _)| carrier)
+        .collect();
+    let all = store.items_of("parcel", 200).unwrap_or_default().into_iter();
+    all.filter_map(|(key, payload)| {
+        let p: Value = serde_json::from_str(&payload).ok()?;
+        let word = |k: &str| p[k].as_str().unwrap_or("");
+        let carried = own.iter().any(|c| c.eq_ignore_ascii_case(word("carrier"))) && !word("code").is_empty();
+        let link = word("link").to_string();
+        let coming = word("delivered") != "yes" && word("received") != "yes" && !carried && !link.is_empty();
+        coming.then_some((key, p, link))
+    })
+    .collect()
+}
+
+// ---- a website that is new ----
+
+/// The websites the person was asked about.
+const ASKED: &str = "parcel_sites";
+
+/// The website a kept question is about, if it is one of these.
+pub fn site_of(def: &str) -> Option<String> {
+    let def: Value = serde_json::from_str(def).ok()?;
+    def["site"].as_str().map(str::to_string)
+}
+
+/// They said yes: the website is one Sprite may use, and is looked at next.
+pub fn allowed(store: &Store, host: &str) -> anyhow::Result<()> {
+    crate::browser::allow(store, host)?;
+    let mut all = looks(store);
+    all.values_mut().filter(|l| l.misses > 0).for_each(|l| (l.at, l.misses) = (0, 0));
+    store.set_meta(LOOKS, &serde_json::to_string(&all)?)
+}
+
+/// Ask once whether a parcel may be followed on a website; one at a time.
+fn ask(store: &Store, shop: &str, host: &str) -> anyhow::Result<bool> {
+    let mut asked: Vec<String> = store.meta(ASKED)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let waits = store.suggestions(u64::MAX)?.iter().any(|s| site_of(&s.def).is_some());
+    if waits || asked.iter().any(|h| h == host) {
+        return Ok(false);
+    }
+    let shop: String = shop.chars().take(40).collect();
+    let title = if shop.is_empty() {
+        "Follow your parcel for you?".into()
+    } else {
+        format!("Follow your parcel from {shop} for you?")
+    };
+    let text = format!(
+        "Its page is on {host}, which Sprite has not used before. With your yes it may use that website, and looks there by itself while the app is open."
+    );
+    store.suggestion_add(&sprite_proto::new_id("sug"), &title, &text, &json!({ "site": host }).to_string())?;
+    asked.push(host.to_string());
+    store.set_meta(ASKED, &serde_json::to_string(&asked)?)?;
+    Ok(true)
+}
+
+/// Ask about the first parcel whose page is on a website not allowed yet.
+fn ask_next(store: &Store) -> bool {
+    let sites = crate::browser::sites(store).unwrap_or_default();
+    followed(store).into_iter().any(|(_, p, link)| {
+        crate::browser::host_of(&link)
+            .filter(|host| !sites.contains(host))
+            .is_some_and(|host| ask(store, p["shop"].as_str().unwrap_or(""), &host).unwrap_or(false))
+    })
+}
+
 /// The parcel to look at now: its key, its name and the page. Only one on
 /// its way, with a page on a website the person allowed.
 fn due(store: &Store, now: u64) -> Option<(String, String, String)> {
     let sites = crate::browser::sites(store).ok()?;
     let today = crate::workflows::moment(now, &crate::workflows::zone(store)).format("%Y-%m-%d").to_string();
     let seen = looks(store);
-    store.items_of("parcel", 200).ok()?.into_iter().find_map(|(key, payload)| {
-        let p: Value = serde_json::from_str(&payload).ok()?;
+    followed(store).into_iter().find_map(|(key, p, link)| {
         let word = |k: &str| p[k].as_str().unwrap_or("").to_string();
-        let link = word("link");
-        if word("delivered") == "yes" || word("received") == "yes" || !sites.contains(&crate::browser::host_of(&link)?) {
+        if !sites.contains(&crate::browser::host_of(&link)?) {
             return None;
         }
         let gap = if word("expected") == today { TODAY_SECS } else { BEFORE_SECS };
@@ -182,6 +253,9 @@ pub fn follow(hub: &Arc<Hub>, person: &str, store: &Arc<Store>) {
         return;
     }
     let Some((key, name, link)) = due(store, crate::now()) else {
+        if ask_next(store) {
+            hub.bump();
+        }
         return end(person);
     };
     let (hub, person, store) = (hub.clone(), person.to_string(), store.clone());
@@ -198,6 +272,10 @@ pub fn follow(hub: &Arc<Hub>, person: &str, store: &Arc<Store>) {
         let about = format!("Where the parcel {name} is and when it comes. It is now {now}. No names, addresses or phone numbers in the report.");
         let said = crate::browse::look(&hub, &person, &store, &link, &about, report).await;
         let mut found = matches!(said, Ok(Some(_)));
+        if let Some(host) = said.as_ref().err().and_then(|e| e.strip_prefix(crate::browse::NEW_SITE)) {
+            let shop = followed(&store).into_iter().find(|(k, ..)| *k == key);
+            let _ = ask(&store, shop.as_ref().and_then(|(_, p, _)| p["shop"].as_str()).unwrap_or(""), host);
+        }
         if let Ok(Some(Value::Object(said))) = &said {
             let only: Map<String, Value> = said
                 .iter()

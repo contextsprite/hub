@@ -28,6 +28,7 @@
     "expected": { "extract": "the day it is expected to be delivered, if the message says", "type": "date" },
     "delivered": { "extract": "yes if the message says it has been delivered or is ready to collect", "type": "choice", "choices": ["yes", "no"], "default": "no" },
     "status": { "extract": "where the parcel is now, in a few words", "default": "" },
+    "link": { "extract": "the address of the page where this parcel can be followed, copied exactly as it is in the message, starting with https://; empty if there is none", "default": "" },
     "known": { "extract": "if this message is about one of the parcels in `open`, that parcel's `key`, copied exactly as written there; empty if it is about none of them or you cannot tell", "default": "" }
   },
   "initial": "CHECK",
@@ -46,7 +47,7 @@
           "record": "parcel",
           "key": "{known}",
           "at": "{expected}",
-          "fields": { "code": "{code}", "status": "{status}", "delivered": "{delivered}", "mail": "{event}" }
+          "fields": { "code": "{code}", "status": "{status}", "link": "{link}", "delivered": "{delivered}", "mail": "{event}" }
         }
       ],
       "final": true
@@ -58,7 +59,7 @@
           "key": "{code}",
           "title": "{shop}: {item}",
           "at": "{expected}",
-          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "mail": "{event}" }
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "link": "{link}", "mail": "{event}" }
         }
       ],
       "final": true
@@ -69,7 +70,7 @@
           "record": "parcel",
           "key": "{code}",
           "title": "{shop}: {item}",
-          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "delivered": "yes" }
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "code": "{code}", "status": "{status}", "link": "{link}", "delivered": "yes" }
         }
       ],
       "final": true
@@ -81,7 +82,7 @@
           "key": "{shop} {item}",
           "title": "{shop}: {item}",
           "at": "{expected}",
-          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "status": "{status}", "delivered": "{delivered}", "mail": "{event}" }
+          "fields": { "shop": "{shop}", "item": "{item}", "carrier": "{carrier}", "status": "{status}", "link": "{link}", "delivered": "{delivered}", "mail": "{event}" }
         }
       ],
       "final": true
