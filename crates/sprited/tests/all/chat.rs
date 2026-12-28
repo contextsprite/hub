@@ -237,7 +237,7 @@ async fn a_person_talks_with_their_box() {
 
     // It was offered every tool, the writing ones too.
     let bodies = asked.lock().unwrap().clone();
-    assert!(bodies[0]["system"].to_string().contains("You are curious about this person"));
+    assert!(bodies[0]["system"].to_string().contains("This is what you are like"));
     let names: Vec<&str> = bodies[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     for tool in ["schema", "search", "save", "update", "send_email", "workflow_propose"] {
         assert!(names.contains(&tool), "{tool} is missing from {names:?}");
