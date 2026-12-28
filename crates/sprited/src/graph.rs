@@ -219,8 +219,15 @@ pub fn grow(store: &Store, most: usize) -> anyhow::Result<usize> {
     if store.meta(MARK)?.as_deref() != Some(mark.as_str()) {
         // The person's addresses or contacts changed: who is who is drawn
         // again from the start. What the person said about someone stays.
-        let db = store.db();
-        db.execute_batch("DELETE FROM graph_link; DELETE FROM graph_entity WHERE id NOT IN (SELECT subject FROM graph_fact);")?;
+        let mut db = store.db();
+        let tx = db.transaction()?;
+        for (address, name) in &known.contacts {
+            now_known(&tx, address, name)?;
+        }
+        tx.execute_batch(
+            "DELETE FROM graph_link; DELETE FROM graph_entity WHERE id NOT IN (SELECT subject FROM graph_fact UNION SELECT subject FROM graph_note);",
+        )?;
+        tx.commit()?;
         drop(db);
         store.set_meta(SEQ, "0")?;
         store.set_meta(MARK, &mark)?;
@@ -269,6 +276,27 @@ pub fn grow(store: &Store, most: usize) -> anyhow::Result<usize> {
     Ok(read)
 }
 
+/// Someone known by an address came into the contacts: what was said and
+/// written about them goes along under the name they have there.
+fn now_known(db: &rusqlite::Connection, address: &str, name: &str) -> rusqlite::Result<()> {
+    let find = |key: String| {
+        db.query_row("SELECT id FROM graph_entity WHERE key = ?1", [key], |r| r.get::<_, i64>(0))
+            .optional()
+    };
+    let key = format!("c:{}", name.to_lowercase());
+    let Some(old) = find(format!("e:{address}"))? else { return Ok(()) };
+    match find(key.clone())? {
+        None => {
+            db.execute("UPDATE graph_entity SET key = ?2, name = ?3 WHERE id = ?1", rusqlite::params![old, key, name])?;
+        }
+        Some(new) => {
+            db.execute("UPDATE graph_fact SET subject = ?2 WHERE subject = ?1", [old, new])?;
+            db.execute("UPDATE OR IGNORE graph_note SET subject = ?2 WHERE subject = ?1", [old, new])?;
+        }
+    }
+    Ok(())
+}
+
 fn day(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|t| t.format("%Y-%m-%d").to_string())
@@ -278,6 +306,22 @@ fn day(at: i64) -> String {
 /// What the box knows about whoever or whatever goes by these words: a
 /// name, part of one, or an address. At most five, the most seen first.
 pub fn about(store: &Store, who: &str) -> anyhow::Result<Value> {
+    let mut found = mentions(store, who)?;
+    for (id, one) in &mut found {
+        // The note says it as the person last had it.
+        if let Some(note) = crate::people::said(store, *id) {
+            one.remove("the_person_said");
+            one.insert("note".into(), json!(note));
+        }
+        let open = crate::people::open(store, *id);
+        if !open.is_empty() {
+            one.insert("still_open".into(), json!(open));
+        }
+    }
+    Ok(json!({ "found": found.into_iter().map(|(_, one)| one).collect::<Vec<_>>() }))
+}
+
+fn mentions(store: &Store, who: &str) -> anyhow::Result<Vec<(i64, Map<String, Value>)>> {
     let who = who.trim();
     if who.len() < 2 {
         anyhow::bail!("say who or what: a name, part of one, or an address");
@@ -356,9 +400,9 @@ pub fn about(store: &Store, who: &str) -> anyhow::Result<Value> {
         if !told.is_empty() {
             one.insert("the_person_said".into(), json!(told));
         }
-        out.push(Value::Object(one));
+        out.push((id, one));
     }
-    Ok(json!({ "found": out }))
+    Ok(out)
 }
 
 fn store_contact(db: &rusqlite::Connection, address: &str) -> rusqlite::Result<Option<(String, String)>> {
@@ -411,6 +455,8 @@ pub fn fact(store: &Store, who: &str, kind: &str, relation: &str, value: &str) -
         )?;
     }
     tx.commit()?;
+    drop(db);
+    crate::people::note(store, id, &crate::people::sentence(&relation, value))?;
     Ok(if value.is_empty() {
         format!("Forgotten: {who} {relation}.")
     } else {
@@ -491,11 +537,11 @@ mod tests {
             "Kept: Anna de Vries is my sister."
         );
         fact(&store, "Dr. Bakker", "person", "is my", "dentist").unwrap();
-        assert_eq!(about(&store, "sister").unwrap()["found"][0]["the_person_said"][0]["value"], "sister");
+        assert!(about(&store, "sister").unwrap()["found"][0]["note"].as_str().unwrap().contains("Is my sister"));
         assert_eq!(about(&store, "bakker").unwrap()["found"][0]["times_in_all"], 0);
         assert!(about(&store, "nobody at all").unwrap()["found"].as_array().unwrap().is_empty());
         fact(&store, "Anna de Vries", "person", "is my", "").unwrap();
-        assert!(about(&store, "anna").unwrap()["found"][0].get("the_person_said").is_none());
+        assert!(about(&store, "anna").unwrap()["found"][0].get("note").is_none_or(|n| n == ""));
 
         // Their own address is nobody to look up; in the test it is not known as theirs yet.
         assert!(!about(&store, "me@example.org").unwrap()["found"].as_array().unwrap().is_empty());

@@ -1620,6 +1620,50 @@ pub struct MindAnswer {
     pub thread: String,
 }
 
+/// Someone the person deals with, in the list of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonRow {
+    pub id: String,
+    /// `person` or `organisation`.
+    pub kind: String,
+    pub name: String,
+    /// What is still open with them, the first of it; empty: nothing is.
+    pub line: String,
+    pub open: u32,
+    /// When they last turned up.
+    pub at: u64,
+}
+
+/// Their page: what the box holds about them, and the note in words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonPage {
+    pub row: PersonRow,
+    /// Addresses and numbers.
+    pub ways: Vec<String>,
+    pub sections: Vec<PersonSection>,
+    /// The note's id; empty: there is none yet.
+    pub note: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonSection {
+    pub title: String,
+    pub things: Vec<PersonThing>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonThing {
+    pub title: String,
+    pub detail: String,
+    /// 0: it has no day.
+    pub at: u64,
+}
+
 /// The conversation, oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
