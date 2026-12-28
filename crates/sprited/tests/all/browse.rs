@@ -246,3 +246,69 @@ async fn a_helper_fetches_a_file_from_a_website_in_the_apps_browser() {
         "{recalled}"
     );
 }
+
+/// Stopped halfway, the helper still says what it had read, and that is
+/// what the conversation gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_read_before_the_browser_stopped_is_not_lost() {
+    let asked: Asked = Default::default();
+    let app = Router::new()
+        .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
+        .route(
+            "/v1/messages",
+            post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
+                asked.lock().unwrap().push(body.clone());
+                let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+                Json(if body["system"].as_str().unwrap_or("").starts_with("You drive a web browser") {
+                    if last.contains("The browser is closed") {
+                        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                        assert!(body["messages"].to_string().contains("Between 12:35 and 15:00"));
+                        uses("finish", json!({ "report": "It comes between 12:35 and 15:00." }))
+                    } else {
+                        uses("read", json!({ "why": "Looking once more" }))
+                    }
+                } else if last.contains("between 12:35 and 15:00") {
+                    json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Between 12:35 and 15:00." }] })
+                } else if last.contains("tool_result") {
+                    json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "I do not know." }] })
+                } else {
+                    uses(
+                        "browse",
+                        json!({ "url": "https://parcels.example/track", "task": "When does the parcel come?" }),
+                    )
+                })
+            }),
+        )
+        .with_state(asked);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let env = [("SPRITE_MODEL_URL", format!("http://{}", listener.local_addr().unwrap()))];
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Arc::new(Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await);
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/browser/sites", Some(json!(["parcels.example"]))).await.0, 200);
+    let browser = {
+        let phone = phone.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(d): Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=5&executor=in_app").await else {
+                    continue;
+                };
+                // The page opens; then the person closes the browser.
+                let mut r = BrowserSeen::failed(&d, "closed", "the browser was closed", BrowserExecution::NotExecuted);
+                if matches!(d.step.action, BrowserOp::Open { .. }) {
+                    r = BrowserSeen::failed(&d, "", "", BrowserExecution::Executed);
+                    r.ok = true;
+                    r.document = "doc1".into();
+                    r.url = "https://parcels.example/track".into();
+                    r.outline = "h2 On its way\nBetween 12:35 and 15:00".into();
+                }
+                let _: Value = phone.post("/v1/browser/done", &r).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(say(&phone, "When does my parcel come?").await.text, "Between 12:35 and 15:00.");
+    browser.abort();
+}

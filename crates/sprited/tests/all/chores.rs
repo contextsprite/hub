@@ -120,9 +120,14 @@ async fn reminders_and_chores_start_workflows() {
         |t| t.contains(&"Ticked off: Call mum".to_string()),
     )
     .await;
-    let read = agent.call("get", json!({ "id": reminder })).await;
+    // When it was done is written just after that it was.
+    let read = until(
+        "the moment it was done",
+        async || agent.call("get", json!({ "id": reminder })).await,
+        |r| r["fields"]["done_at"].as_str().is_some_and(|d| !d.is_empty()),
+    )
+    .await;
     assert_eq!(read["fields"]["status"], "done", "{read}");
-    assert!(read["fields"]["done_at"].as_str().is_some_and(|d| !d.is_empty()), "{read}");
 
     // What is still to do, as the phone lists it: done things are not in it.
     let open: Vec<Todo> = phone.get("/v1/todo").await;

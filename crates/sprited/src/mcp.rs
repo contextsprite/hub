@@ -1773,6 +1773,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "description": "Have something done on a website in the browser of the person's Sprite app, where they are signed in as themselves: \
                             for a site that needs them signed in or that only works in a real browser, such as fetching their invoices from a portal. \
                             A helper drives the browser for this one task; it sees the pages and nothing of what the box holds, so put in `task` all it needs to know: for a parcel its number and the postcode it goes to. \
+                            Ask only for what the person wants to know, such as when the parcel comes: the helper stops when it has that. \
                             It asks the person in the browser to do what is theirs, such as signing in or a code, and waits for them. \
                             What it downloads is kept on the box as files: their ids come back, for `file_read`. \
                             The first time for a website, the person is asked there whether Sprite may use it. \
@@ -2245,6 +2246,9 @@ pub async fn chat(
          What they said in a voice note reaches you as words their phone wrote down: answer it as something they said, and ask when a name or a number looks misheard. \
          Each time you use tools, first write one short line saying what you are doing, such as \"Looking at Friday in your calendar\": \
          the app shows that line while you work, and it is not part of your answer. No ids and no tool names in it. \
+         When they give you a link, or ask again about one from this conversation, go to the page itself first: that is where the answer is, not in their mail or notes. \
+         If a plain read of it comes back empty or asks for a number or a sign-in, use `browse` on it at once, and give the helper what they told you, such as a tracking number and a postcode. \
+         Search what the box holds only for something the page asks for and they did not say. Answer with what the page says, such as the day and time a parcel comes. \
          For a website they have to be signed in to, such as a portal with their invoices, use `browse`: it works in the browser of this app while they have it open, \
          asks them there to sign in, and brings back what it downloads as files for `file_read`. Say first in a line what you are going to fetch. \
          When the answer is a handful of things with times, days or figures, such as their open parcels, what is due or what was spent where, \
