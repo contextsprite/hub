@@ -337,7 +337,7 @@ async fn a_parcels_page_is_read_by_itself() {
     let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
     let phone = Arc::new(Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await);
     assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "a-key" }))).await.0, 200);
-    let kept = |name: &str, host: &str| json!({ "record": "parcel", "key": name, "title": name, "fields": { "delivered": "no", "link": format!("https://{host}/track") } });
+    let kept = |name: &str, host: &str| json!({ "record": "parcel", "key": name, "title": name, "fields": { "delivered": "no", "shop": if name == "lamp" { "Lamp shop" } else { "Bell shop" }, "link": format!("https://{host}/track") } });
     let shipped = json!({ "name": "Shipped", "start": { "now": true }, "initial": "KEEP", "states": { "KEEP": {
         "entry": [kept("bell", "parcels.example"), kept("lamp", "elsewhere.example")], "final": true } } });
     let _: Value = phone.post("/v1/workflows", shipped).await;
@@ -369,6 +369,45 @@ async fn a_parcels_page_is_read_by_itself() {
     }
     // Once: the next look is hours away, and the other website was never allowed.
     assert_eq!(ops, ["open", "close"]);
+
+    // The other one is asked about, once, and looked at after a yes. Its
+    // link leads on to a third website: that is a question of its own.
+    let asked = async |host: &str| {
+        for _ in 0..50 {
+            let mind: Mind = phone.get("/v1/mind").await;
+            if let Some(t) = mind.things.into_iter().find(|t| t.think.contains(host)) {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not asked about {host}");
+    };
+    let one = asked("elsewhere.example").await;
+    assert_eq!((one.line.as_str(), one.choices.len()), ("Follow your parcel from Lamp shop for you?", 2));
+    let _: MindAnswer = phone.post(&format!("/v1/mind/{}", one.id), json!({ "word": "yes" })).await;
+    for op in ["open", "close"] {
+        let d: Option<BrowserDelivery> = phone.get("/v1/browser/next?wait=5&executor=in_app&behind=true").await;
+        let d = d.unwrap_or_else(|| panic!("no {op}"));
+        let mut r = BrowserSeen::failed(&d, "", "", BrowserExecution::Executed);
+        match &d.step.action {
+            BrowserOp::Open { url } => {
+                assert_eq!((op, url.as_str()), ("open", "https://elsewhere.example/track"));
+                r.code = "site:third.example".into();
+            }
+            other => {
+                assert_eq!((op, other), ("close", &BrowserOp::Close));
+                r.ok = true;
+            }
+        }
+        let _: Value = phone.post("/v1/browser/done", &r).await;
+    }
+    let two = asked("third.example").await;
+    let _: MindAnswer = phone.post(&format!("/v1/mind/{}", two.id), json!({ "word": "no" })).await;
+    let sites: Vec<String> = phone.get("/v1/browser/sites").await;
+    assert_eq!(sites, ["elsewhere.example", "parcels.example"]);
+    let mind: Mind = phone.get("/v1/mind").await;
+    assert!(mind.things.is_empty(), "{:?}", mind.things);
+
     let window = json!({ "name": "When", "start": { "now": true }, "initial": "SAY", "connections": { "all": { "items": "parcel" } },
         "states": { "SAY": { "entry": [{ "read": ["all"] }, { "tell": "{all.0.title}: {all.0.window}" }], "final": true } } });
     let _: Value = phone.post("/v1/workflows", window).await;

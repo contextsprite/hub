@@ -160,6 +160,15 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
                 "You said yes. A conversation was opened for it, starting from the suggestion.".to_string(),
             )
         }
+        "yes" if crate::parcels::site_of(&s.def).is_some() => {
+            let host = crate::parcels::site_of(&s.def).unwrap_or_default();
+            crate::parcels::allowed(store, &host).map_err(|e| e.to_string())?;
+            (
+                "yes",
+                String::new(),
+                format!("You said yes. Sprite looks at your parcels on {host} from now on."),
+            )
+        }
         "yes" => {
             // The way a workflow proposed in a conversation goes, with
             // its checks and its wait for the person. Refused there, the

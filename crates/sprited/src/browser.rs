@@ -105,6 +105,12 @@ fn clean_url(raw: &str) -> String {
 pub fn sites(store: &Store) -> Result<Vec<String>> {
     Ok(serde_json::from_str(&store.meta("browser_sites")?.unwrap_or_else(|| "[]".into()))?)
 }
+/// One more website the person lets Sprite use.
+pub fn allow(store: &Store, host: &str) -> Result<()> {
+    let mut all = sites(store)?;
+    all.push(host.to_string());
+    set_sites(store, all).map(drop)
+}
 pub fn set_sites(store: &Store, hosts: Vec<String>) -> Result<Vec<String>> {
     if hosts.len() > 100 {
         bail!("at most 100 websites");
