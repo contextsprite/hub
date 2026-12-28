@@ -108,6 +108,11 @@ fn record(
 pub fn used(store: &Store) -> u64 {
     store.meta(USED).ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
+/// How long to wait before a request is made again when the service was busy.
+#[cfg(not(any(test, feature = "test-hooks")))]
+const BUSY_WAITS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(20)];
+#[cfg(any(test, feature = "test-hooks"))]
+const BUSY_WAITS: [Duration; 0] = [];
 /// The most of one question that is sent, in characters.
 pub const MOST: usize = 60_000;
 
@@ -399,6 +404,14 @@ impl Hub {
         let began = Instant::now();
         let size = body.to_string().len();
         let mut result = self.turn_once(&key, &model, &body).await;
+        // A service that is busy for a moment does not end a long task.
+        for wait in BUSY_WAITS {
+            if !matches!(result, Err((429 | 500..=599, _))) {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            result = self.turn_once(&key, &model, &body).await;
+        }
         // A request the service will not take, with photos in it: the
         // model may be one that takes no pictures. Ask again without them.
         let mut again = false;
@@ -430,6 +443,13 @@ impl Hub {
     /// Send one request for a turn; an answer, or the service's status
     /// (0 when it could not be reached) and why not in words.
     async fn turn_once(&self, key: &str, model: &str, body: &Value) -> std::result::Result<Value, (u16, String)> {
+        let mut body = body.clone();
+        if !mistral(model) {
+            // Each step sends the whole task again; what was sent before is
+            // read from the service's cache, at a fraction of the price.
+            body["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        let body = &body;
         let ask = if mistral(model) {
             self.http
                 .post(format!("{}/v1/chat/completions", mistral_base()))
@@ -443,7 +463,7 @@ impl Hub {
                 .json(body)
         };
         let answer = ask
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(300))
             .send()
             .await
             .map_err(|_| (0, "could not reach the model's service".to_string()))?;

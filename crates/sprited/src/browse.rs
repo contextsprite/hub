@@ -8,7 +8,7 @@ use sprite_proto::*;
 use std::{sync::Arc, time::Duration};
 
 /// How many times the helper is asked what to do next.
-const TURNS: usize = 40;
+const TURNS: usize = 150;
 const REPORT_MOST: usize = 4000;
 /// How much of an earlier page stays in what the helper is sent.
 const EARLIER: usize = 200;
@@ -24,6 +24,8 @@ const SYSTEM: &str = "You drive a web browser on a person's phone to do one task
     When a step is refused because the website is new, the person is asked whether you may use it; told they agreed, do the step again. \
     A tap on a download link saves the file to their box, and the answer says which file was saved: you cannot read files, only save them. \
     Each tool takes `why`: a few plain words for the person on what the step is for. \
+    A page that shows little or nothing is often still loading: `wait` and look again, up to three times, before you decide that it has nothing. \
+    A form that asks for what the task gives you, such as a number or a postcode, is there to be filled in; ask the person for what you were not given. \
     When the task is done, or cannot be done, call `finish` with a short report: what you did, what was saved, and what is left or stood in the way.";
 
 fn tools() -> Value {

@@ -86,9 +86,16 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                 } else {
                     fetched_words(&m.files)
                 };
-                // A card it showed earlier is recalled in plain lines.
-                let laid_out = m.cards.iter().map(card_words).collect::<Vec<_>>().join("\n\n");
-                let words = [m.text.as_str(), told.as_str(), laid_out.as_str()]
+                // One it once wrote out in words is recalled as the card it stood for.
+                let (text, mut cards) = if m.from == "you" {
+                    (m.text.clone(), Vec::new())
+                } else {
+                    written_out(&m.text)
+                };
+                if !m.cards.is_empty() {
+                    cards.clone_from(&m.cards);
+                }
+                let words = [text.as_str(), told.as_str()]
                     .into_iter()
                     .filter(|w| !w.is_empty())
                     .collect::<Vec<_>>()
@@ -103,6 +110,7 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                     person: m.from == "you",
                     words,
                     photos,
+                    cards,
                 }
             })
             .collect();
@@ -130,6 +138,12 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
         let kept = match answered {
             None => Ok(()),
             Some(Ok((text, steps))) => {
+                // Words that stand for a card are shown as the card.
+                let (text, written) = written_out(&text);
+                let mut laid_out = cards(&steps);
+                if laid_out.is_empty() {
+                    laid_out = written;
+                }
                 // An answer that took a while: they may have put the phone away.
                 if crate::now() >= began + SLOW_SECS {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
@@ -141,7 +155,7 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                     &crate::store::ChatExtras {
                         steps: &names(&steps),
                         waits: &waits(&steps),
-                        cards: &cards(&steps),
+                        cards: &laid_out,
                         files: &fetched(&store, &steps),
                     },
                 )
@@ -277,9 +291,64 @@ fn fetched_words(files: &[sprite_proto::ChatFile]) -> String {
         .join("\n")
 }
 
-/// A card in plain lines, for the model to recall what it showed.
-fn card_words(card: &sprite_proto::ChatCard) -> String {
-    let mut out = vec![format!("[You showed a card, \"{}\":", card.title)];
+/// What a card in plain lines begins with.
+const CARD_IN_WORDS: &str = "[You showed a card, \"";
+
+/// Cards that the model wrote out in the words the log has for them,
+/// instead of showing them: the text without those, and the cards.
+fn written_out(text: &str) -> (String, Vec<sprite_proto::ChatCard>) {
+    let (mut said, mut cards, mut rest) = (String::new(), Vec::new(), text);
+    while let Some(at) = rest.find(CARD_IN_WORDS) {
+        let after = &rest[at + CARD_IN_WORDS.len()..];
+        let Some((title, body)) = after.split_once("\":").filter(|(title, _)| !title.contains('\n')) else {
+            break;
+        };
+        // It ends with the first line that closes it, or with the text.
+        let end = body
+            .match_indices(']')
+            .map(|(i, _)| i)
+            .find(|i| matches!(body[i + 1..].chars().next(), None | Some('\n')));
+        let (inside, next) = end.map_or((body, ""), |i| (&body[..i], &body[i + 1..]));
+        said.push_str(&rest[..at]);
+        match card_from_words(title, inside) {
+            Some(card) if cards.len() < MOST_CARDS => cards.push(card),
+            // Not one that can be drawn: its words are still the answer.
+            _ => said.push_str(&format!("{title}\n{}", inside.trim())),
+        }
+        rest = next;
+    }
+    if cards.is_empty() {
+        return (text.to_string(), cards);
+    }
+    said.push_str(rest);
+    (said.trim().to_string(), cards)
+}
+
+/// The card that [`card_words`] would have written these lines for.
+fn card_from_words(title: &str, lines: &str) -> Option<sprite_proto::ChatCard> {
+    let (mut headline, mut text, mut sections) = (String::new(), Vec::new(), Vec::<Value>::new());
+    for line in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(row) = ["- ", "\u{2022} ", "* "].iter().find_map(|mark| line.strip_prefix(mark)) {
+            if sections.is_empty() {
+                sections.push(serde_json::json!({ "title": "", "rows": [] }));
+            }
+            sections.last_mut()?["rows"].as_array_mut()?.push(serde_json::json!({ "title": row }));
+        } else if let Some(name) = line.strip_suffix(':') {
+            sections.push(serde_json::json!({ "title": name, "rows": [] }));
+        } else if headline.is_empty() {
+            headline = line.to_string();
+        } else {
+            text.push(line);
+        }
+    }
+    let whole = serde_json::json!({ "title": title, "headline": headline, "text": text.join("\n"), "sections": sections });
+    let checked = card(whole.as_object()?).ok()?;
+    serde_json::from_value(checked["card"].clone()).ok()
+}
+
+/// A card in plain lines, for the log of what the model was given.
+pub(crate) fn card_words(card: &sprite_proto::ChatCard) -> String {
+    let mut out = vec![format!("{CARD_IN_WORDS}{}\":", card.title)];
     out.extend([&card.headline, &card.text].into_iter().filter(|t| !t.is_empty()).cloned());
     for section in &card.sections {
         if !section.title.is_empty() {
@@ -303,4 +372,29 @@ fn sentence(why: &str) -> String {
     let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
     let rest = chars.as_str();
     format!("{first}{rest}{}", if rest.ends_with(['.', '?', '!']) { "" } else { "." })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_written_out_in_words_is_the_card() {
+        let said = "I couldn't load it.\n\n[You showed a card, \"Package tracking\":\nTracking not retrieved\nCode: 21_1\nStatus:\n- Ask me to retry.\n- The page [was] empty.]";
+        let (text, cards) = written_out(said);
+        assert_eq!((text.as_str(), cards.len()), ("I couldn't load it.", 1));
+        let card = &cards[0];
+        assert_eq!(
+            (card.title.as_str(), card.headline.as_str(), card.text.as_str()),
+            ("Package tracking", "Tracking not retrieved", "Code: 21_1")
+        );
+        assert_eq!((card.sections[0].title.as_str(), card.sections[0].rows.len()), ("Status", 2));
+        assert_eq!(card.sections[0].rows[1].title, "The page [was] empty.");
+        // What the log writes for a card reads back as one.
+        let (text, again) = written_out(&format!("{}\n\nAnything else?", card_words(card)));
+        assert_eq!((text.as_str(), again.as_slice()), ("Anything else?", cards.as_slice()));
+        for plain in ["Nothing here", "[You showed a card, \"", "A [note] of \"mine\":"] {
+            assert_eq!(written_out(plain), (plain.to_string(), vec![]));
+        }
+    }
 }

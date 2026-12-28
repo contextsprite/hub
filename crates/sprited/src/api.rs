@@ -128,6 +128,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/mind", get(mind))
         .route("/v1/mind/{id}", post(mind_answer).delete(mind_put_away))
         .route("/v1/goals", get(goals))
+        .route("/v1/goals/{id}", get(goal).post(goal_change).delete(goal_stop))
         .route("/v1/calendar/adds", get(calendar_adds).post(calendar_added))
         .route("/v1/todo", get(todo))
         .route("/v1/todo/{id}/done", post(todo_done))
@@ -1298,22 +1299,47 @@ async fn goals(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: H
     let mut out = Vec::new();
     for (id, title, _, fields) in store.notes_of("goal")? {
         let fields: serde_json::Value = serde_json::from_str(&fields).unwrap_or_default();
-        let number = |k: &str| fields[k].as_str().and_then(|v| v.trim().parse::<f64>().ok());
-        if fields["status"] == "done" {
-            continue;
+        if fields["status"] != "done" {
+            out.push(crate::goals::shown(&id, &title, &fields));
         }
-        out.push(Goal {
-            id,
-            title,
-            per: fields["per"].as_str().unwrap_or("").into(),
-            target: number("at_most").or(number("at_least")).unwrap_or(0.0),
-            at_most: number("at_most").is_some(),
-            value: number("value").unwrap_or(0.0),
-            state: fields["state"].as_str().unwrap_or("unknown").into(),
-        });
     }
     out.sort_by(|a, b| a.title.cmp(&b.title));
     Ok(Json(out))
+}
+
+/// Why a goal stands as it does.
+async fn goal(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<GoalDetail> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    let now = crate::goals::here(&store);
+    let found = crate::goals::detail(&hub, &device.person_id, &store, &id, now)?;
+    found.map(Json).ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such goal"))
+}
+
+/// The person sets another number to hold to.
+async fn goal_change(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<GoalDetail> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let change: GoalChange = serde_json::from_slice(&body).map_err(|e| ApiErr::bad(e.to_string()))?;
+    if !crate::goals::change(&store, &id, change.target).map_err(|e| ApiErr::bad(e.to_string()))? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such goal"));
+    }
+    let now = crate::goals::here(&store);
+    crate::goals::count(&hub, &device.person_id, &store, now)?;
+    hub.bump();
+    let found = crate::goals::detail(&hub, &device.person_id, &store, &id, now)?;
+    found.map(Json).ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such goal"))
+}
+
+/// The person no longer holds to it.
+async fn goal_stop(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Res<serde_json::Value> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    if !crate::goals::stop(&store, &id)? {
+        return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such goal"));
+    }
+    hub.bump();
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// The reminders and chores still to do: the dated ones soonest first,

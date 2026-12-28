@@ -121,9 +121,12 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
                     return (StatusCode::OK, Json(uses("who_is", who)));
                 }
                 if words.contains("my parcels") {
-                    // What it showed before is recalled to it in plain lines.
+                    // What it showed before is recalled to it as the call that showed it.
                     if words.contains("again") {
-                        let before = messages.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("[You showed a card, \"Parcels\":") && c.contains("- Fri 11, A bell, The Bike Shop")));
+                        let before = messages.iter().any(|m| {
+                            let call = &m["content"][0];
+                            call["name"] == "card_show" && call["input"]["title"] == "Parcels" && call["input"]["sections"][0]["rows"][0]["title"] == "A bell"
+                        }) && !messages.iter().any(|m| m["content"].to_string().contains("You showed a card"));
                         return (StatusCode::OK, Json(says(if before { "As on the card above." } else { "I do not recall a card." })));
                     }
                     let card = if words.contains("empty") {
@@ -334,7 +337,7 @@ async fn a_person_talks_with_their_box() {
     let far = say(&phone, "Do the long job").await;
     assert_eq!(
         (far.text.as_str(), far.state.as_str(), far.steps.len()),
-        ("I got halfway. Ask me to go on.", "", 24)
+        ("I got halfway. Ask me to go on.", "", 200)
     );
     let parts = say(&phone, "Keep the big table").await;
     assert_eq!((parts.text.as_str(), parts.state.as_str()), ("Kept, in parts.", ""));
@@ -401,7 +404,7 @@ async fn a_person_talks_with_their_box() {
     // What went to the model is in the log, word for word.
     let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
     let tools: Vec<&str> = log.iter().map(|e| e.tool.as_str()).collect();
-    assert!(tools.contains(&"chat") && tools.contains(&"chat:save"), "{tools:?}");
+    assert!(tools.contains(&"chat") && tools.contains(&"chat:who_is"), "{tools:?}");
 
     // A thread of its own: what is said there stays there, it takes its
     // first words as its title, and the main conversation knows nothing of it.
@@ -445,7 +448,7 @@ async fn a_person_talks_with_their_box() {
     // Every 15 to 60 minutes; an app that knows only hours cannot set none.
     assert_eq!(
         (set["rounds"]["every_minutes"].as_u64(), set["tokens_limit"].as_u64()),
-        (Some(20), Some(300_000))
+        (Some(20), Some(1_000_000))
     );
     for (minutes, hours) in [(5, 1), (0, 0)] {
         (quieter.every_minutes, quieter.every_hours) = (minutes, hours);

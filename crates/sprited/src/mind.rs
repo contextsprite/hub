@@ -43,6 +43,10 @@ const HOW: &str = "mind_how";
 const HOW_TITLE: &str = "How I like things";
 /// A line of that note on the Mind page: this and its block's id.
 const LIKE: &str = "like_";
+/// A question that waited this long is no longer written large.
+const PRESSING_SECS: u64 = 86_400;
+/// A matter grows one step quieter each time nothing about it moved for so long.
+const QUIETER_SECS: u64 = 3 * 86_400;
 /// A matter nobody touched for so long is let go.
 const OLD_SECS: u64 = 60 * 86_400;
 const THOUGHTS: usize = 8;
@@ -205,7 +209,7 @@ pub fn tools(chat: bool) -> Vec<Value> {
         json!({
             "name": "mind_keep",
             "description": "Hold a matter in mind, or change one you hold by giving its `id`: something going on in the person's life that is not finished and that you will come back to, \
-                            such as a refund that is late, a trip in doubt, a repair that is booked. Not a passing fact, not what a workflow already follows, and not the day's appointments. \
+                            such as a refund that is late, a trip in doubt, a repair that is booked. Not a passing fact, not what a workflow already follows, not a bill or payment that only has to run its course, and not the day's appointments. \
                             They read it on their Mind page in your words, so write to them as \"you\", short and plain. Say only what you read or were told, and what you make of it as yours. \
                             It interrupts nobody. Twelve at most.",
             "input_schema": { "type": "object", "required": ["line", "note", "next", "weight"], "properties": {
@@ -551,6 +555,12 @@ fn wants_something(choices: &[String]) -> bool {
     matches!(choices, [only] if only == "skip")
 }
 
+/// How much a matter weighs now, when nothing moved since it was touched.
+fn quieter(weight: u8, touched: u64) -> u8 {
+    let steps = crate::now().saturating_sub(touched) / QUIETER_SECS;
+    weight.saturating_sub(steps.min(4) as u8).max(1)
+}
+
 pub fn page(store: &Store) -> Result<Mind, String> {
     let mut mind = Mind {
         model: crate::model::has(store),
@@ -570,7 +580,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             line: n.title,
             think: n.text,
             next: if missing { String::new() } else { "Waiting for you".into() },
-            weight: 4,
+            weight: if crate::now().saturating_sub(n.at) < PRESSING_SECS { 4 } else { 2 },
             since: n.at,
             at: n.at,
             choices: n.choices,
@@ -600,7 +610,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             line: now.line,
             think: now.text,
             next: m.kept.next,
-            weight: m.kept.weight,
+            weight: quieter(m.kept.weight, m.touched),
             since: m.at,
             at: m.touched,
             choices: m.kept.choices,
@@ -609,9 +619,9 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             note: m.kept.note.note,
         }
     }));
-    // What asks something first, then by weight, then the latest.
+    // What asks something and is fresh first, then by weight, then the latest.
     mind.things
-        .sort_by_key(|t| (t.choices.is_empty(), std::cmp::Reverse(t.weight), std::cmp::Reverse(t.at)));
+        .sort_by_key(|t| (t.choices.is_empty() || t.weight < 3, std::cmp::Reverse(t.weight), std::cmp::Reverse(t.at)));
     mind.missing.sort_by_key(|t| std::cmp::Reverse(t.since));
     let looks = store.decisions(60).map_err(|e| e.to_string())?;
     mind.thoughts = looks
@@ -714,6 +724,12 @@ pub fn put_away(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
         }
         memory::take_out(store, &mut w, block)?;
         how_keep(store, &w)?;
+        hub.bump();
+        return Ok(());
+    }
+    // The question of a workflow: it goes from the page, and the workflow goes on.
+    if store.run(id).map_err(|e| e.to_string())?.is_some() {
+        store.notices_done_for(id, true, &[]).map_err(|e| e.to_string())?;
         hub.bump();
         return Ok(());
     }

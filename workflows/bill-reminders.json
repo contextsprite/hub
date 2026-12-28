@@ -2,17 +2,36 @@
   "name": "Bill reminders",
   "events": {
     "bill": { "item": "bill" },
-    "paid": { "reply": "paid" }
+    "paid": { "reply": "paid" },
+    "hide": { "reply": "hide" }
   },
   "start": { "on": ["bill"] },
   "capture": {
     "key": { "field": "key" },
     "what": { "field": "title" },
     "due": { "field": "at" },
-    "collected": { "field": "collected", "default": "no" }
+    "collected": { "field": "collected", "default": "no" },
+    "amount": { "field": "amount", "default": "0" },
+    "word": { "field": "payee", "pattern": "(?i)^(?:(?:the|de|het|stichting|gemeente|coop|paypal|mollie|stripe|www|via)\\W+)*(\\w[\\w-]{2,})", "default": "nobody-named" }
   },
   "connections": {
-    "open": { "items": "bill", "where": { "field": "paid", "op": "exists", "value": false }, "from": "today - 60d", "until": "today + 90d", "limit": 20 }
+    "open": { "items": "bill", "where": { "field": "paid", "op": "exists", "value": false }, "from": "today - 60d", "until": "today + 90d", "limit": 20 },
+    "sent": {
+      "items": "transaction",
+      "optional": true,
+      "where": {
+        "all": [
+          { "field": "amount", "op": "eq", "value": "-{amount}" },
+          { "any": [
+            { "field": "counterparty", "op": "matches", "value": "(?i)\\b{word}\\b" },
+            { "field": "description", "op": "matches", "value": "(?i)\\b{word}\\b" },
+            { "field": "title", "op": "matches", "value": "(?i)\\b{word}\\b" }
+          ] }
+        ]
+      },
+      "from": "{since}",
+      "limit": 1
+    }
   },
   "templates": {
     "list": "{#open}- {title}, by {day}\n{/open}{^open}Nothing to pay.\n{/open}"
@@ -21,31 +40,37 @@
   "states": {
     "NEW": {
       "entry": [
-        { "set": { "early": { "from": "due", "add": "-63h" }, "last": { "from": "due", "add": "9h" }, "over": { "from": "due", "add": "24h" } } },
-        { "read": ["open"] },
+        { "set": { "early": { "from": "due", "add": "-63h" }, "last": { "from": "due", "add": "9h" }, "over": { "from": "due", "add": "24h" }, "since": { "from": "due", "add": "-30d" } } },
+        { "read": ["open", "sent"] },
         { "show": "Bills", "headline": "{open.count} to pay", "template": "list" }
       ],
       "always": [
+        { "if": { "field": "sent.count", "op": "gt", "value": 0 }, "target": "PAID" },
         { "if": { "field": "collected", "op": "eq", "value": "yes" }, "target": "COLLECTED" },
         { "target": "OPEN" }
       ]
     },
     "OPEN": {
-      "on": [{ "event": "paid", "target": "PAID" }],
+      "on": [{ "event": "paid", "target": "PAID" }, { "event": "hide", "target": "HIDDEN" }],
       "after": [
-        { "delay": { "before": "early", "by": "1m" }, "do": [{ "tell": "To pay in 3 days: {what}", "text": "By {last.day}.", "choices": ["paid"] }] },
-        { "delay": { "before": "last", "by": "1m" }, "do": [{ "tell": "To pay today: {what}", "choices": ["paid"] }] },
-        { "delay": { "before": "over", "by": "1m" }, "target": "LATE" }
-      ]
+        { "delay": { "before": "early", "by": "1m" }, "do": [{ "tell": "To pay in 3 days: {what}", "text": "By {last.day}.", "choices": ["paid", "hide"] }] },
+        { "delay": { "before": "last", "by": "1m" }, "do": [{ "tell": "To pay today: {what}", "choices": ["paid", "hide"] }] },
+        { "delay": { "before": "over", "by": "1m" }, "target": "LATE" },
+        { "delay": "3h", "do": [{ "read": ["sent"] }], "repeat": { "every": "3h", "for": "120d" } }
+      ],
+      "checks": [{ "if": { "field": "sent.count", "op": "gt", "value": 0 }, "target": "PAID" }]
     },
     "LATE": {
-      "entry": [{ "tell": "Past its day: {what}", "text": "It was to be paid by {last.day}.", "choices": ["paid"] }],
-      "on": [{ "event": "paid", "target": "PAID" }],
-      "stale": { "after": "30d", "target": "PAID" }
+      "entry": [{ "tell": "Past its day: {what}", "text": "It was to be paid by {last.day}.", "choices": ["paid", "hide"] }],
+      "on": [{ "event": "paid", "target": "PAID" }, { "event": "hide", "target": "HIDDEN" }],
+      "after": [{ "delay": "3h", "do": [{ "read": ["sent"] }], "repeat": { "every": "3h" } }],
+      "checks": [{ "if": { "field": "sent.count", "op": "gt", "value": 0 }, "target": "PAID" }],
+      "stale": { "after": "7d", "target": "HIDDEN" }
     },
     "COLLECTED": {
       "after": [{ "delay": { "before": "over", "by": "1m" }, "target": "PAID" }]
     },
+    "HIDDEN": { "final": true },
     "PAID": {
       "entry": [
         { "record": "bill", "key": "{key}", "title": "{what}", "fields": { "paid": "yes" } },
