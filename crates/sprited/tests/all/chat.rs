@@ -337,7 +337,7 @@ async fn a_person_talks_with_their_box() {
     let far = say(&phone, "Do the long job").await;
     assert_eq!(
         (far.text.as_str(), far.state.as_str(), far.steps.len()),
-        ("I got halfway. Ask me to go on.", "", 24)
+        ("I got halfway. Ask me to go on.", "", 200)
     );
     let parts = say(&phone, "Keep the big table").await;
     assert_eq!((parts.text.as_str(), parts.state.as_str()), ("Kept, in parts.", ""));
@@ -404,7 +404,7 @@ async fn a_person_talks_with_their_box() {
     // What went to the model is in the log, word for word.
     let log: Vec<AccessEntry> = phone.get("/v1/access_log").await;
     let tools: Vec<&str> = log.iter().map(|e| e.tool.as_str()).collect();
-    assert!(tools.contains(&"chat") && tools.contains(&"chat:save"), "{tools:?}");
+    assert!(tools.contains(&"chat") && tools.contains(&"chat:who_is"), "{tools:?}");
 
     // A thread of its own: what is said there stays there, it takes its
     // first words as its title, and the main conversation knows nothing of it.
@@ -448,7 +448,7 @@ async fn a_person_talks_with_their_box() {
     // Every 15 to 60 minutes; an app that knows only hours cannot set none.
     assert_eq!(
         (set["rounds"]["every_minutes"].as_u64(), set["tokens_limit"].as_u64()),
-        (Some(20), Some(300_000))
+        (Some(20), Some(1_000_000))
     );
     for (minutes, hours) in [(5, 1), (0, 0)] {
         (quieter.every_minutes, quieter.every_hours) = (minutes, hours);

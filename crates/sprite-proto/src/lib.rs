@@ -1279,6 +1279,51 @@ pub struct Goal {
     pub state: String,
 }
 
+/// Why a goal stands as it does: what was counted, and how it went before.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalDetail {
+    pub goal: Goal,
+    /// In a sentence or two: how far, how far it should be by now, and
+    /// what is left to do in the time left.
+    pub why: String,
+    /// The running period: its first day and its last, as YYYY-MM-DD.
+    pub from: String,
+    pub until: String,
+    /// What was counted in the running period, the latest first.
+    pub counted: Vec<GoalCounted>,
+    /// More was counted than is listed, or it could not be listed.
+    pub more: bool,
+    /// The periods before this one, the latest first.
+    pub before: Vec<GoalPeriod>,
+}
+
+/// One thing that counted towards a goal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalCounted {
+    pub title: String,
+    /// The day, as YYYY-MM-DD, or empty.
+    pub day: String,
+    /// What it added, such as an amount; empty when each counts as one.
+    pub figure: String,
+}
+
+/// How a goal went in an earlier period.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalPeriod {
+    pub from: String,
+    pub value: f64,
+    pub held: bool,
+}
+
+/// `POST /v1/goals/{id}`: another number to hold to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalChange {
+    pub target: f64,
+}
+
 /// Someone in the person's address book, as their phone gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
@@ -1337,7 +1382,7 @@ pub struct Rounds {
     /// The most model tokens, in and out together, the box's own looks
     /// may use in one day of the person's own calendar; at the limit it
     /// stops looking until the next day. 20,000 to 5,000,000. 0 or left
-    /// out when setting: it stays as it was (300,000 unless set).
+    /// out when setting: it stays as it was (1,000,000 unless set).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub tokens_a_day: u64,
     /// The most rounds in a day that news may bring about: once so many
@@ -1404,11 +1449,18 @@ impl Rounds {
 
     /// The day's token limit for looks.
     pub fn token_limit(&self) -> u64 {
-        if self.tokens_a_day == 0 { Self::TOKENS_A_DAY } else { self.tokens_a_day }
+        if [0, Self::TOKENS_BEFORE].contains(&self.tokens_a_day) {
+            Self::TOKENS_A_DAY
+        } else {
+            self.tokens_a_day
+        }
     }
 
     /// The day's token limit unless one is set.
-    pub const TOKENS_A_DAY: u64 = 300_000;
+    pub const TOKENS_A_DAY: u64 = 1_000_000;
+    /// What it was at first. No app offers it as a choice, so where it is
+    /// kept it was only filled in.
+    const TOKENS_BEFORE: u64 = 300_000;
 }
 
 impl Default for Rounds {

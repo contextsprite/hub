@@ -148,7 +148,7 @@ async fn a_bill_in_the_mail_becomes_a_record_a_card_and_a_reminder() {
     assert!(cards[0].text.starts_with("- Waterworks: 41.5 EUR, by "), "{}", cards[0].text);
     let notices = until("the reminder", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
     assert_eq!(notices[0].title, "To pay in 3 days: Waterworks: 41.5 EUR");
-    assert_eq!(notices[0].choices, ["paid"]);
+    assert_eq!(notices[0].choices, ["paid", "hide"]);
 
     // The model was asked about the two that looked like bills, not the dinner.
     let asked = asked.lock().unwrap().clone();
@@ -258,4 +258,91 @@ async fn a_model_key_can_be_handed_over_as_a_file() {
         let info = until("the key to be tried", async || phone.get::<ModelInfo>("/v1/model").await, |i| i.set == kept).await;
         assert_eq!(info.set, kept);
     }
+}
+
+/// A workflow that keeps records of a kind at once: what it is, its key,
+/// how many days from now, and its fields.
+fn keep(name: &str, rows: &[(&str, &str, i64, Value)]) -> Value {
+    let entry: Vec<Value> = rows
+        .iter()
+        .map(|(kind, key, days, fields)| {
+            let day = (chrono::Utc::now() + chrono::Duration::days(*days)).format("%Y-%m-%d").to_string();
+            json!({ "record": kind, "key": key, "title": key, "at": day, "fields": fields })
+        })
+        .collect();
+    json!({ "name": name, "start": { "now": true }, "initial": "KEEP", "states": { "KEEP": { "entry": entry, "final": true } } })
+}
+
+/// A bill the bank shows as paid is not asked about, one paid later stops
+/// being asked about, and one the person does not care about goes away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bill_settles_by_its_payment_and_can_be_put_out_of_sight() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, dir.path()).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(json!({ "utc_offset_min": 0 }))).await.0, 200);
+    let bill = |payee: &str, amount: f64| json!({ "payee": payee, "amount": amount, "currency": "EUR" });
+    let paid = |to: &str, amount: f64| json!({ "counterparty": to, "amount": amount, "currency": "EUR" });
+    let before = [
+        ("transaction", "t1", -3, paid("VOLTAGE B.V. Amsterdam", -152.57)),
+        // The same amount to somebody else, and another amount to the same company.
+        ("transaction", "t2", -3, paid("Somebody", -41.5)),
+        ("transaction", "t3", -3, paid("Waterworks", -40.0)),
+    ];
+    let _: WorkflowInfo = phone.post("/v1/workflows", keep("Before", &before)).await;
+    // As shipped it looks for the payment every three hours; here once, when
+    // what comes before it has been seen.
+    let quick = REMINDERS
+        .replace(r#""delay": "3h""#, r#""delay": "12s""#)
+        .replace(r#""every": "3h""#, r#""every": "1m""#);
+    let reminding: WorkflowInfo = phone.post("/v1/workflows", serde_json::from_str::<Value>(&quick).unwrap()).await;
+    let bills = [
+        ("bill", "Voltage bill", 2, bill("Voltage", 152.57)),
+        ("bill", "Water bill", 2, bill("Waterworks", 41.5)),
+        ("bill", "Phone bill", 2, bill("Phone company", 20.0)),
+        ("bill", "Rent bill", 2, bill("Rental", 30.0)),
+    ];
+    let _: WorkflowInfo = phone.post("/v1/workflows", keep("Bills", &bills)).await;
+
+    let on_mind = async |titles: &[&str]| {
+        until(
+            "what is on the Mind page",
+            async || phone.get::<Mind>("/v1/mind").await.things,
+            |things| {
+                let mut lines: Vec<&str> = things.iter().map(|t| t.line.trim_start_matches("To pay in 3 days: ")).collect();
+                lines.sort_unstable();
+                lines == titles
+            },
+        )
+        .await
+    };
+    let things = on_mind(&["Phone bill", "Rent bill", "Water bill"]).await;
+    assert!(things.iter().all(|t| t.choices == ["paid", "hide"]), "{things:?}");
+    let id = |name: &str| things.iter().find(|t| t.line.ends_with(name)).unwrap().id.clone();
+
+    // Hidden with its button: the reminder is over, and the bill is not called paid.
+    assert_eq!(
+        phone
+            .send("POST", &format!("/v1/mind/{}", id("Phone bill")), Some(json!({ "word": "hide" })))
+            .await
+            .0,
+        200
+    );
+    on_mind(&["Rent bill", "Water bill"]).await;
+    // Put away from the page, as any question can be.
+    assert_eq!(phone.send("DELETE", &format!("/v1/mind/{}", id("Rent bill")), None).await.0, 200);
+    on_mind(&["Water bill"]).await;
+    // Paid after all: the bank shows it, and nobody has to say so.
+    let _: WorkflowInfo = phone
+        .post("/v1/workflows", keep("Later", &[("transaction", "t4", 0, paid("Waterworks NV", -41.5))]))
+        .await;
+    on_mind(&[]).await;
+    let info: WorkflowInfo = phone.get(&format!("/v1/workflows/{}", reminding.id)).await;
+    assert_eq!(
+        info.recent.iter().filter(|r| r.ended_at == 0).count(),
+        1,
+        "only the one put away still waits for its payment"
+    );
+    let cards: Vec<Card> = phone.get("/v1/cards").await;
+    assert_eq!(cards[0].headline, "2 to pay", "{cards:?}");
 }

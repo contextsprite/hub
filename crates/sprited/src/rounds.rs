@@ -1327,6 +1327,73 @@ mod tests {
         assert!(found["notes"][0]["note"].as_str().unwrap().contains("He asked nothing for it."), "{found}");
     }
 
+    /// A model that keeps reading as long as it is given something to
+    /// read with, and tells the person once it no longer is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_that_used_up_its_reading_still_decides() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _one = ONE_MODEL.lock().await;
+        let asked: Asked = Default::default();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
+                    let mut all = asked.lock().unwrap();
+                    all.push(body.clone());
+                    let has = |name: &str| body["tools"].as_array().unwrap().iter().any(|t| t["name"] == name);
+                    let told = body["messages"].to_string().contains("They have been told.");
+                    let (why, content) = if told {
+                        ("end_turn", json!({ "type": "text", "text": "I told you of the sign-in." }))
+                    } else if has("search") {
+                        (
+                            "tool_use",
+                            json!({ "type": "tool_use", "id": format!("r{}", all.len()), "name": "search", "input": { "query": "sign-in" } }),
+                        )
+                    } else {
+                        (
+                            "tool_use",
+                            json!({ "type": "tool_use", "id": "t", "name": "tell", "input": { "title": "A new sign-in", "text": "Was this you?" } }),
+                        )
+                    };
+                    Json(json!({ "stop_reason": why, "usage": { "input_tokens": 10, "output_tokens": 5 }, "content": [content] }))
+                }),
+            )
+            .with_state(asked.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        unsafe { std::env::set_var("SPRITE_MODEL_URL", format!("http://{}", listener.local_addr().unwrap())) };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(&crate::Config::new(dir.path(), "127.0.0.1:0".parse().unwrap()), None).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("claim.txt")).unwrap();
+        let claim = hub
+            .claim(&ClaimRequest {
+                code: text.lines().next().unwrap().into(),
+                person_name: "Person".into(),
+                device_name: "Phone".into(),
+                device_key: DeviceKey::generate().public_b64(),
+                person_key: String::new(),
+            })
+            .unwrap();
+        let store = hub.store(&claim.person_id).unwrap();
+        store.set_meta("model_key", "a-key").unwrap();
+        store
+            .set_meta(
+                SETTINGS,
+                r#"{"on":true,"every_hours":4,"most_a_day":8,"from_hour":0,"to_hour":24,"wake":["email"]}"#,
+            )
+            .unwrap();
+        store.set_meta(LOOKED, "0").unwrap();
+        store.item_put("src_mail", "", "email", "1", 1, "A new sign-in", "", "{}").unwrap();
+
+        let made = run(hub.clone(), claim.person_id.clone(), store.clone(), "time").await.unwrap().unwrap();
+        assert_eq!((made.state.as_str(), made.said.as_str()), ("", "I told you of the sign-in."), "{made:?}");
+        assert!(!made.thread.is_empty(), "{made:?}");
+        assert_eq!(made.steps.iter().filter(|s| *s == "search").count(), 40);
+        let all = asked.lock().unwrap();
+        assert!(all[40]["messages"].to_string().contains("used all the steps for looking"));
+        assert!(!all[39]["messages"].to_string().contains("used all the steps"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_look_can_end_in_a_quiet_suggestion_answered_with_yes_or_no() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1722,11 +1789,11 @@ mod tests {
         store.set_meta("model_key", "a-key").unwrap();
         store.set_meta(LOOKED, "0").unwrap();
 
-        // Unless set: every 20 minutes, 07 to 22, and 300,000 tokens a day.
+        // Unless set: every 20 minutes, 07 to 22, and a million tokens a day.
         let unset = settings(&store);
         assert_eq!(
             (unset.every_secs(), unset.from_hour, unset.to_hour, unset.token_limit()),
-            (20 * 60, 7, 22, 300_000)
+            (20 * 60, 7, 22, 1_000_000)
         );
         let all_day = Rounds {
             from_hour: 0,
@@ -1843,7 +1910,7 @@ mod tests {
         store.set_meta(LAST, "1").unwrap();
         assert_eq!(due(&store), Some("time"));
         let used = info(&store).tokens_today;
-        assert_eq!((used, info(&store).tokens_limit), (4 * 15, 300_000));
+        assert_eq!((used, info(&store).tokens_limit), (4 * 15, 1_000_000));
         assert!(
             set(
                 &store,

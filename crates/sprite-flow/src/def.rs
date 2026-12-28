@@ -89,8 +89,9 @@ pub struct Connection {
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Fields>,
-    /// With `tool`: the workflow does without it on a box that does not
-    /// have the plugin. Reading it then leaves only `name.error`.
+    /// The workflow does without it on a box that does not have the plugin,
+    /// or on which nothing brings in such items. Reading a tool then leaves
+    /// only `name.error`, and reading items finds none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
 }
@@ -706,13 +707,13 @@ impl Workflow {
             }
             match (&c.items, &c.tool) {
                 (Some(kind), None) => {
-                    if !self.known(kind, catalog) && !catalog.own(kind) {
+                    if !c.optional && !self.known(kind, catalog) && !catalog.own(kind) {
                         out.push(format!(
                             "{at}: no source on this box brings in \"{kind}\", and no workflow keeps it as a record"
                         ));
                     }
-                    if c.args.is_some() || c.optional {
-                        out.push(format!("{at}: args and optional go with a tool"));
+                    if c.args.is_some() {
+                        out.push(format!("{at}: args go with a tool"));
                     }
                     if c.limit.is_some_and(|n| n == 0 || n > 50) {
                         out.push(format!("{at}: limit is 1 to 50"));
