@@ -127,6 +127,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/decisions", get(decisions))
         .route("/v1/mind", get(mind))
         .route("/v1/mind/{id}", post(mind_answer).delete(mind_put_away))
+        .route("/v1/mind/{id}/later", post(mind_later))
         .route("/v1/goals", get(goals))
         .route("/v1/goals/{id}", get(goal).post(goal_change).delete(goal_stop))
         .route("/v1/calendar/adds", get(calendar_adds).post(calendar_added))
@@ -1280,8 +1281,16 @@ async fn mind_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method
     let store = store_for(&hub, &device)?;
     let reply: RunReply = parse(&body)?;
     Ok(Json(
-        crate::mind::answer(&hub, &device.person_id, &store, &id, &reply.word).map_err(ApiErr::bad)?,
+        crate::mind::answer(&hub, &device.person_id, &store, &id, &reply.word, &reply.picked).map_err(ApiErr::bad)?,
     ))
+}
+
+/// Not now: it is back on the page tomorrow morning.
+async fn mind_later(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Mind> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    crate::mind::later(&hub, &store, &id).map_err(ApiErr::bad)?;
+    Ok(Json(crate::mind::page(&store).map_err(ApiErr::bad)?))
 }
 
 /// The person wants it off its mind.
@@ -1456,7 +1465,7 @@ async fn run_reply(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
         ));
     }
     Ok(Json(
-        hub.workflow_reply(&device.person_id, &store, &id, &reply.word)
+        hub.workflow_reply(&device.person_id, &store, &id, &reply.word, &reply.picked)
             .map_err(|e| ApiErr::bad(e.to_string()))?,
     ))
 }

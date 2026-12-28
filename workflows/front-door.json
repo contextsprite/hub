@@ -13,11 +13,11 @@
     "all": {
       "reply": "all"
     },
-    "some": {
-      "reply": "some"
-    },
     "none": {
       "reply": "none"
+    },
+    "picked": {
+      "reply": "picked"
     }
   },
   "start": {
@@ -88,7 +88,8 @@
           }
         ]
       },
-      "limit": 3
+      "limit": 20,
+      "near": "{at}"
     }
   },
   "templates": {
@@ -104,7 +105,10 @@
               "from": "at",
               "add": "0m"
             },
-            "shot.picture": ""
+            "shot.picture": "",
+            "shot.why": "",
+            "shot.error": "",
+            "no_picture": ""
           }
         },
         {
@@ -131,7 +135,7 @@
           "target": "SOON"
         },
         {
-          "target": "ASK"
+          "target": "NO_PICTURE"
         }
       ]
     },
@@ -192,6 +196,50 @@
       ],
       "always": [
         {
+          "if": {
+            "field": "shot.picture",
+            "op": "ne",
+            "value": ""
+          },
+          "target": "ASK"
+        },
+        {
+          "target": "NO_PICTURE"
+        }
+      ]
+    },
+    "NO_PICTURE": {
+      "entry": [
+        {
+          "set": {
+            "no_picture": " No picture came with it: {shot.why}{shot.error}."
+          }
+        }
+      ],
+      "always": [
+        {
+          "if": {
+            "field": "ring",
+            "op": "eq",
+            "value": ""
+          },
+          "target": "NO_EVENT"
+        },
+        {
+          "target": "ASK"
+        }
+      ]
+    },
+    "NO_EVENT": {
+      "entry": [
+        {
+          "set": {
+            "no_picture": " No picture came with it: Home Assistant did not say which one belongs to this ring."
+          }
+        }
+      ],
+      "always": [
+        {
           "target": "ASK"
         }
       ]
@@ -222,7 +270,7 @@
         },
         {
           "tell": "Did it arrive? {due.0.title}",
-          "text": "Someone rang at {when.time}.",
+          "text": "Someone rang at {when.time}.{no_picture}",
           "picture": "{shot.picture}",
           "choices": [
             "yes",
@@ -274,28 +322,36 @@
     "SEVERAL": {
       "entry": [
         {
-          "tell": "Did your parcels arrive?",
-          "template": "list",
+          "record": "parcel",
+          "each": "due",
+          "key": "{each.key}",
+          "fields": {
+            "asked": "yes"
+          }
+        },
+        {
+          "tell": "Which parcels arrived?",
+          "text": "Someone rang at {when.time}.{no_picture}",
           "picture": "{shot.picture}",
+          "pick": "due",
           "choices": [
             "all",
-            "some",
             "none"
           ]
         }
       ],
       "on": [
         {
+          "event": "picked",
+          "target": "PICKED"
+        },
+        {
           "event": "all",
           "target": "ALL_HERE"
         },
         {
-          "event": "some",
-          "target": "QUIET"
-        },
-        {
           "event": "none",
-          "target": "QUIET"
+          "target": "NONE_HERE"
         }
       ],
       "stale": {
@@ -303,20 +359,36 @@
         "target": "QUIET"
       }
     },
-    "ALL_HERE": {
+    "PICKED": {
       "entry": [
         {
           "record": "parcel",
-          "key": "{due.0.key}",
+          "each": "due",
+          "key": "{each.key}",
           "fields": {
-            "received": "yes",
-            "delivered": "yes",
-            "status": "received"
+            "asked": "no"
           }
         },
         {
           "record": "parcel",
-          "key": "{due.1.key}",
+          "each": "picked",
+          "key": "{each.key}",
+          "fields": {
+            "asked": "yes",
+            "received": "yes",
+            "delivered": "yes",
+            "status": "received"
+          }
+        }
+      ],
+      "final": true
+    },
+    "ALL_HERE": {
+      "entry": [
+        {
+          "record": "parcel",
+          "each": "due",
+          "key": "{each.key}",
           "fields": {
             "received": "yes",
             "delivered": "yes",
@@ -324,29 +396,16 @@
           }
         }
       ],
-      "always": [
-        {
-          "if": {
-            "field": "due.count",
-            "op": "eq",
-            "value": 3
-          },
-          "target": "THIRD_HERE"
-        },
-        {
-          "target": "QUIET"
-        }
-      ]
+      "final": true
     },
-    "THIRD_HERE": {
+    "NONE_HERE": {
       "entry": [
         {
           "record": "parcel",
-          "key": "{due.2.key}",
+          "each": "due",
+          "key": "{each.key}",
           "fields": {
-            "received": "yes",
-            "delivered": "yes",
-            "status": "received"
+            "asked": "no"
           }
         }
       ],

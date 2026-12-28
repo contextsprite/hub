@@ -1580,6 +1580,8 @@ pub struct MindThing {
     pub how: Vec<MindStep>,
     /// The file id of a picture that goes with a question.
     pub picture: String,
+    /// What a question is about, when the person may pick more than one.
+    pub picks: Vec<Pick>,
     /// The note a matter is written out in, which the person may change.
     pub note: String,
 }
@@ -1915,6 +1917,16 @@ pub struct Accelerator {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReply {
     pub word: String,
+    /// With the word `picked`: the ids of what they picked from a notice's `picks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<String>,
+}
+
+/// One of several things a question is about, such as a parcel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick {
+    pub id: String,
+    pub name: String,
 }
 
 /// A workflow that comes with the box and the person does not have, or
@@ -2061,6 +2073,10 @@ pub struct Notice {
     /// `/v1/files/{id}` gives. Empty when it has none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub picture: String,
+    /// Things the person can pick from, one or more, answered with the
+    /// word `picked` and their ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<Pick>,
     /// Whether the person can say how useful it was, with
     /// `POST /v1/notices/{seq}/answer`: it told them something unasked.
     #[serde(default)]

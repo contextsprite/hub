@@ -24,6 +24,7 @@ pub mod mind;
 pub mod model;
 pub mod money;
 pub mod oauth;
+pub mod parcels;
 pub mod picture;
 pub mod plugins;
 pub mod presence;

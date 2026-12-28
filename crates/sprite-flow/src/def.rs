@@ -84,6 +84,9 @@ pub struct Connection {
     /// At most this many; 20 unless said, never over 50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// A moment: the items dated nearest to it come first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<String>,
     /// A tool of a plugin that only reads, as `plugin.tool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -259,6 +262,11 @@ pub struct Action {
     /// With `tell`: reply words offered as buttons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// With `tell`: the person can pick one or more of what this
+    /// connection read. The reply event `picked` follows, and what they
+    /// picked is kept as `picked.count` and `picked.0.field`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
     /// Keep a note, under this title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -324,6 +332,10 @@ pub struct Action {
     /// started the run. One that repeats comes due again by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<String>,
+    /// With `record`: one record for each thing in this list, a
+    /// connection's or `picked`; `{each.field}` stands for its fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub each: Option<String>,
     /// With `record`: what makes it this record and not another, such as
     /// "{reference}". Recording the same key again adds to that record:
     /// fields given are replaced, the others stay.
@@ -734,8 +746,8 @@ impl Workflow {
                         Some(true) => out.push(format!("{at}: \"{tool}\" changes things; a connection only reads")),
                         Some(false) => {}
                     }
-                    if c.where_.is_some() || c.from.is_some() || c.until.is_some() || c.limit.is_some() {
-                        out.push(format!("{at}: where, from, until and limit go with items"));
+                    if c.where_.is_some() || c.from.is_some() || c.until.is_some() || c.limit.is_some() || c.near.is_some() {
+                        out.push(format!("{at}: where, from, until, limit and near go with items"));
                     }
                 }
                 _ => out.push(format!("{at}: a connection reads either items or a tool")),
@@ -1163,6 +1175,23 @@ impl Workflow {
         }
         if a.show.is_none() && a.tell.is_none() && a.map.is_some() {
             out.push(format!("{at}: a map goes with show or tell"));
+        }
+        if a.each.is_some() && a.record.is_none() {
+            out.push(format!("{at}: each goes with record"));
+        }
+        if let Some(list) = a.each.as_ref().filter(|l| *l != "picked" && !self.connections.contains_key(*l)) {
+            out.push(format!("{at}: there is no connection \"{list}\" to go through"));
+        }
+        if let Some(list) = &a.pick {
+            if a.tell.is_none() {
+                out.push(format!("{at}: pick goes with tell"));
+            }
+            if self.connections.get(list).is_none_or(|c| c.items.is_none()) {
+                out.push(format!("{at}: there is no connection \"{list}\" that reads items to pick from"));
+            }
+            if !self.events.values().any(|e| e.reply.as_deref() == Some("picked")) {
+                out.push(format!("{at}: pick needs an event with the reply \"picked\""));
+            }
         }
         if a.tell.is_none() && a.picture.is_some() {
             out.push(format!("{at}: a picture goes with tell"));

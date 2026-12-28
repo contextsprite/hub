@@ -1253,9 +1253,9 @@ mod tests {
         );
 
         // One guess is right, the other is not: only then is either gone by.
-        crate::mind::answer(&hub, &person, &store, &page.guesses[0].id, "yes").unwrap();
-        assert!(crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "maybe").is_err());
-        crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "no").unwrap();
+        crate::mind::answer(&hub, &person, &store, &page.guesses[0].id, "yes", &[]).unwrap();
+        assert!(crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "maybe", &[]).is_err());
+        crate::mind::answer(&hub, &person, &store, &page.guesses[1].id, "no", &[]).unwrap();
         let (trip, boiler) = (page.things[0].id.clone(), page.things[1].id.clone());
         let changed = json!({ "type": "tool_use", "id": "c", "name": "mind_keep", "input": { "id": boiler, "line": "The boiler is fixed.", "note": "The engineer came.", "look_on": "2020-01-02", "next": "Settled", "weight": 1 } });
         let (_, picture, after) = look(json!([changed, guess("You want to pay bills yourself")])).await;
@@ -1275,7 +1275,7 @@ mod tests {
         assert_eq!((page.guesses.len(), page.told[0].text.as_str()), (0, "You like a day to think"));
 
         // Answered, it goes on in a conversation, and is not asked again.
-        let went = crate::mind::answer(&hub, &person, &store, &trip, "It's off").unwrap();
+        let went = crate::mind::answer(&hub, &person, &store, &trip, "It's off", &[]).unwrap();
         let said = store.chat(&went.thread, 0, 10).unwrap();
         assert!(said[0].text.starts_with("Is the trip off?") && said[1].text == "It's off", "{said:?}");
         assert!(crate::mind::page(&store).unwrap().things.iter().all(|t| t.choices.is_empty()));
@@ -1308,7 +1308,7 @@ mod tests {
 
         // Put away by them, it is not taken up again.
         crate::mind::put_away(&hub, &store, &trip).unwrap();
-        assert!(crate::mind::answer(&hub, &person, &store, &trip, "Hello").is_err());
+        assert!(crate::mind::answer(&hub, &person, &store, &trip, "Hello", &[]).is_err());
         for _ in 0..100 {
             if store.chat(&went.thread, 0, 10).unwrap().last().unwrap().state != "thinking" {
                 break;

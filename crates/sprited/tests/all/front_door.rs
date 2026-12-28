@@ -223,6 +223,65 @@ async fn a_ring_with_a_parcel_due_asks_whether_it_came_and_shows_who_rang() {
     assert_eq!(source.items, 2);
 }
 
+/// Several due: the one expected nearest to the ring comes first, and only
+/// the ones picked are written down as here. The doorbell gave no picture,
+/// and the question says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ring_with_several_parcels_due_asks_which_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(plugins) = connectors(&dir.path().join("connectors")) else { return };
+    let (rings, _) = broadcast::channel(8);
+    let (_sprite, phone, _) = connected(dir.path(), plugins, &rings).await;
+    // As shipped it tries for the picture for three quarters of a minute.
+    let mut def: Value = serde_json::from_str(FRONT_DOOR).unwrap();
+    for state in ["SOON", "LATER"] {
+        def["states"][state]["after"][0]["delay"] = json!("1s");
+    }
+    let door: WorkflowInfo = phone.post("/v1/workflows", def).await;
+    let runs = async || phone.get::<WorkflowInfo>(&format!("/v1/workflows/{}", door.id)).await.recent;
+    let at = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let one = |name: &str, hours: i64| json!({ "record": "parcel", "key": name, "title": name, "at": at(hours), "fields": { "delivered": "no" } });
+    let all = json!({ "name": "Shipped", "start": { "now": true }, "initial": "KEEP", "states": { "KEEP": {
+        "entry": [one("lamp", 30), one("bell", 1), one("book", 40), one("soap", 50), one("tea", 60)], "final": true } } });
+    written(&phone, all).await;
+
+    rings.send(("nothing", 120)).unwrap();
+    let asked = until("the question", async || phone.get::<Vec<Notice>>("/v1/notices").await, |n| !n.is_empty()).await;
+    assert_eq!(asked[0].title, "Which parcels arrived?");
+    let names: Vec<&str> = asked[0].picks.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["bell", "lamp", "book", "soap", "tea"]);
+    assert_eq!(asked[0].choices, ["all", "none"]);
+    assert!(asked[0].picture.is_empty());
+    assert!(
+        asked[0].text.contains("No picture came with it: the picture is not there, or not yet."),
+        "{}",
+        asked[0].text
+    );
+
+    // The Mind page has the same to pick from. Nothing picked is no answer.
+    let mind: sprite_proto::Mind = phone.get("/v1/mind").await;
+    assert_eq!(mind.things[0].picks, asked[0].picks);
+    let path = format!("/v1/mind/{}", asked[0].run);
+    assert_eq!(phone.send("POST", &path, Some(json!({ "word": "picked", "picked": [] }))).await.0, 400);
+    let _: Value = phone.post(&path, json!({ "word": "picked", "picked": ["0", "2"] })).await;
+    until("the answer", runs, |r| r.iter().all(|r| r.outcome == "done")).await;
+
+    // The next ring asks about the ones that did not come.
+    rings.send(("later", 0)).unwrap();
+    let again = until(
+        "the next question",
+        async || phone.get::<Vec<Notice>>("/v1/notices").await,
+        |n| !n.is_empty() && n[0].run != asked[0].run,
+    )
+    .await;
+    let names: Vec<&str> = again[0].picks.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["lamp", "soap", "tea"]);
+    // Put off until tomorrow, it leaves the page and the dashboard.
+    let mind: sprite_proto::Mind = phone.post(&format!("/v1/mind/{}/later", again[0].run), json!({})).await;
+    assert!(mind.things.is_empty(), "{:?}", mind.things);
+    assert!(phone.get::<Vec<Notice>>("/v1/notices").await.iter().all(|n| n.run != again[0].run));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parcel_said_to_be_delivered_is_held_against_what_the_door_saw() {
     let dir = tempfile::tempdir().unwrap();
