@@ -72,6 +72,15 @@
     "json_sha256": "fd25604dcfbe499146d9caf6b8842e14f901566d503998912cb07744623d9491"
   },
   {
+    "id": "netalertx",
+    "name": "NetAlertX",
+    "about": "Notices when a device you have not had before joins your home network, through your own NetAlertX. It never passes on which devices come and go.",
+    "repo": "contextsprite/plugin-netalertx",
+    "tag": "v0.1.0",
+    "wasm_sha256": "1ac43dc0a38eb77d3948c9ed34442b567c19278ed2642540c442f15b15ff06da",
+    "json_sha256": "837e8fec223f94010bfbfd6796a7255877a6bfc751a26915b54433f4761dffcb"
+  },
+  {
     "id": "parcel-dhl-nl",
     "name": "DHL parcels",
     "about": "Where a DHL parcel in the Netherlands is and when it will come, by its tracking code. No account needed.",
