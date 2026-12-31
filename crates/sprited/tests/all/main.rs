@@ -31,6 +31,7 @@ mod memory_notes;
 mod missing_invoices;
 mod more_room;
 mod morning_report;
+mod new_device;
 mod parcel_dhl_nl_source;
 mod parcel_postnl_source;
 mod parcels;
