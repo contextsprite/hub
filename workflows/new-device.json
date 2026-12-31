@@ -1,0 +1,94 @@
+{
+  "name": "New device on your network",
+  "events": {
+    "joined": {
+      "item": "network_device"
+    },
+    "ours": {
+      "reply": "ours"
+    },
+    "unknown": {
+      "reply": "unknown"
+    },
+    "done": {
+      "reply": "done"
+    }
+  },
+  "start": {
+    "on": [
+      "joined"
+    ]
+  },
+  "capture": {
+    "what": {
+      "field": "title"
+    },
+    "about": {
+      "field": "about"
+    },
+    "at": {
+      "field": "at"
+    }
+  },
+  "initial": "ASK",
+  "states": {
+    "ASK": {
+      "entry": [
+        {
+          "set": {
+            "when": {
+              "from": "at",
+              "add": "0m"
+            }
+          }
+        },
+        {
+          "tell": "{what}",
+          "text": "Seen at {when.time}. {about}\nIs it yours, or a guest's?",
+          "choices": [
+            "ours",
+            "unknown"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "ours",
+          "target": "FINE"
+        },
+        {
+          "event": "unknown",
+          "target": "WHAT_NOW"
+        }
+      ],
+      "stale": {
+        "after": "1d",
+        "target": "FINE"
+      }
+    },
+    "WHAT_NOW": {
+      "entry": [
+        {
+          "tell": "What to do about a device you don't know",
+          "text": "{about}\n1. Ask the others at home: a new phone, a guest or a new gadget is the usual reason.\n2. If nobody knows it, block that address on your router's page.\n3. Then change the Wi-Fi password. A phone can make up a new address, so blocking alone may not keep it out.",
+          "choices": [
+            "done"
+          ]
+        }
+      ],
+      "on": [
+        {
+          "event": "done",
+          "target": "FINE"
+        }
+      ],
+      "stale": {
+        "after": "7d",
+        "target": "FINE"
+      }
+    },
+    "FINE": {
+      "final": true
+    }
+  }
+}

@@ -36,6 +36,12 @@ const SHIPPED: &[Shipped] = &[
         def: include_str!("../../../workflows/house-check.json"),
     },
     Shipped {
+        id: "new-device",
+        about: "Asks whether it is yours when a device joins your home network for the first time.",
+        needs: &[("network_device", "Connect NetAlertX")],
+        def: include_str!("../../../workflows/new-device.json"),
+    },
+    Shipped {
         id: "card-statement",
         about: "Asks for your credit card statement when the bill leaves your account.",
         needs: &[("transaction", "Connect your bank")],
