@@ -97,7 +97,8 @@ pub struct Hub {
     /// Join codes and devices waiting for their person's data to be open.
     pub(crate) joins: Mutex<crate::devices::Joins>,
     /// The calls going on, by person and conversation.
-    pub(crate) ears: Mutex<HashMap<(String, String), crate::voice::Ear>>,
+    /// The call each person is in, if any, and the conversation it listens to.
+    pub(crate) ears: Mutex<HashMap<String, (String, crate::voice::Ear)>>,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,

@@ -19,6 +19,8 @@ pub enum Spoken {
     End,
     /// It failed, and why, in words for the person.
     Failed(String),
+    /// The person started another call: this one is over.
+    Over,
 }
 
 /// Where a call listens for the answers in its conversation.
@@ -47,29 +49,34 @@ pub const SPOKEN: &str = "\n\nThey are talking with you in a call: what they sai
      When you show a card or a view, or something waits for their yes, say in one sentence what is on their screen now; do not read it out. \
      When a name or a number may have been misheard, say it back and ask.";
 
+/// What a call is told when the person starts another.
+pub const OVER: &str = "You started another call, so this one ended.";
+
 impl Hub {
-    /// A call starts listening to a conversation. One call at a time: a
-    /// new one takes the place of the one before.
+    /// A call starts listening to a conversation. A person is in one call
+    /// at a time, whatever the device or conversation: a new one ends the
+    /// one before.
     pub fn ear_set(&self, person_id: &str, thread: &str, ear: Ear) {
-        self.ears.lock().unwrap().insert((person_id.to_string(), thread.to_string()), ear);
+        let before = self.ears.lock().unwrap().insert(person_id.to_string(), (thread.to_string(), ear));
+        if let Some((_, before)) = before {
+            let _ = before.send(Spoken::Over);
+        }
     }
 
     /// The call is over, unless another took its place meanwhile.
-    pub fn ear_clear(&self, person_id: &str, thread: &str, ear: &Ear) {
+    pub fn ear_clear(&self, person_id: &str, ear: &Ear) {
         let mut ears = self.ears.lock().unwrap();
-        let at = (person_id.to_string(), thread.to_string());
-        if ears.get(&at).is_some_and(|e| e.same_channel(ear)) {
-            ears.remove(&at);
+        if ears.get(person_id).is_some_and(|(_, e)| e.same_channel(ear)) {
+            ears.remove(person_id);
         }
     }
 
     /// The call listening to this conversation, if one is.
     pub(crate) fn ear(&self, person_id: &str, thread: &str) -> Option<Ear> {
         let mut ears = self.ears.lock().unwrap();
-        let at = (person_id.to_string(), thread.to_string());
-        if ears.get(&at).is_some_and(|e| e.is_closed()) {
-            ears.remove(&at);
+        if ears.get(person_id).is_some_and(|(_, e)| e.is_closed()) {
+            ears.remove(person_id);
         }
-        ears.get(&at).cloned()
+        ears.get(person_id).filter(|(at, _)| at == thread).map(|(_, e)| e.clone())
     }
 }

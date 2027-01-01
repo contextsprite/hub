@@ -82,7 +82,7 @@ pub async fn run(hub: Arc<Hub>, device: Device, store: Arc<Store>, thread: Strin
     let (ear, mut answers) = tokio::sync::mpsc::unbounded_channel();
     hub.ear_set(&device.person_id, &thread, ear.clone());
     let ended = call(&hub, &device, &store, &thread, &mut out, &mut from, &mut answers).await;
-    hub.ear_clear(&device.person_id, &thread, &ear);
+    hub.ear_clear(&device.person_id, &ear);
     if let Err(why) = ended {
         let _ = tell(&mut out, &CallHears::Failed { why }).await;
     }
@@ -258,6 +258,7 @@ async fn call(
             },
             answer = answers.recv() => match answer {
                 None => break Ok(()),
+                Some(Spoken::Over) => break Err(super::OVER.to_string()),
                 Some(Spoken::Words(words)) => {
                     if !skipping {
                         for phrase in phrases.push(&words) {

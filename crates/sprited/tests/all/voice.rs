@@ -23,11 +23,15 @@ type Call = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream
 /// Start a call from this phone: the request is signed like any other,
 /// and only the box's own certificate is trusted.
 async fn call(phone: &Phone, addr: std::net::SocketAddr, device: &str) -> Result<Call, u16> {
+    call_in(phone, addr, device, "").await
+}
+
+async fn call_in(phone: &Phone, addr: std::net::SocketAddr, device: &str, thread: &str) -> Result<Call, u16> {
     let info: Info = phone.http.get(format!("{}/v1/info", phone.base)).send().await.unwrap().json().await.unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(sprited::hub::pem_to_der(&info.cert_pem).unwrap().into()).unwrap();
     let tls = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let path = "/v1/voice?thread=";
+    let path = &format!("/v1/voice?thread={thread}");
     let time = sprited::now();
     let mut request = format!("wss://{TLS_NAME}:{}{path}", addr.port()).into_client_request().unwrap();
     let headers = request.headers_mut();
@@ -205,6 +209,32 @@ async fn a_person_talks_with_their_box_out_loud() {
     // What went to the voice service to be spoken is in the access log.
     let log = phone.send("GET", "/v1/access_log", None).await.1.to_string();
     assert!(log.contains("voxtral-mini-tts-3-0") && log.contains("Your afternoon is clear."), "{log}");
+
+    // One call at a time: starting another, in any conversation, ends this one.
+    let (status, made) = phone.send("POST", "/v1/threads", Some(json!({}))).await;
+    assert_eq!(status, 200, "{made}");
+    let other = made["id"].as_str().expect("the new conversation's id").to_string();
+    let second = call_in(&phone, sprite.addr, &phone.device_id, &other).await.unwrap();
+    let got = until(&mut on, |g| *g == Got::Told(CallHears::Ended)).await;
+    assert!(
+        got.contains(&Got::Told(CallHears::Failed {
+            why: "You started another call, so this one ended.".into()
+        })),
+        "{got:?}"
+    );
+    let mut on = second;
+    until(&mut on, |g| {
+        matches!(
+            g,
+            Got::Told(CallHears::State {
+                state: CallState::Listening,
+                ..
+            })
+        )
+    })
+    .await;
+    speak(&mut on, "Am I free on Saturday afternoon?").await;
+    until(&mut on, |g| matches!(g, Got::Sound(_, said) if said.contains("walk"))).await;
 
     // With the microphone off nothing is heard. Hanging up ends it.
     on.send(Message::text(json!({ "type": "mute", "on": true }).to_string())).await.unwrap();
