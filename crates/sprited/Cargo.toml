@@ -26,7 +26,10 @@ sprite-wasm = { path = "../sprite-wasm" }
 base64.workspace = true
 url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-util", "fs"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+# The voice services a call talks to.
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 rustls = "0.23"
 rcgen = "0.14"

@@ -96,6 +96,9 @@ pub struct Hub {
     pub(crate) in_use_secs: u64,
     /// Join codes and devices waiting for their person's data to be open.
     pub(crate) joins: Mutex<crate::devices::Joins>,
+    /// The calls going on, by person and conversation.
+    /// The call each person is in, if any, and the conversation it listens to.
+    pub(crate) ears: Mutex<HashMap<String, (String, crate::voice::Ear)>>,
     box_db: Mutex<Connection>,
     open: Mutex<HashMap<String, Arc<Store>>>,
     household: Mutex<Option<Arc<Store>>>,
@@ -206,6 +209,7 @@ impl Hub {
             .with_wasm_cache(config.wasm_cache.clone()),
             plugin_index: config.plugin_index.trim().to_string(),
             plugin_index_seen: Mutex::new(None),
+            ears: Mutex::new(HashMap::new()),
             runners: Mutex::new(Default::default()),
             sources_kick: tokio::sync::Notify::new(),
             news: Mutex::new(Vec::new()),

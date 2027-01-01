@@ -1566,6 +1566,10 @@ struct Talk<'a> {
     /// Told before the tools of a turn are used and after each of them:
     /// all it used so far, and what the model says it is doing now.
     seen: Option<SeenFn<'a>>,
+    /// Told the words of the answer while they are written, for a voice.
+    heard: Option<crate::heard::Heard<'a>>,
+    /// Another model than the usual one, when the box can ask it.
+    model: Option<String>,
     /// When the box works by itself: how it tells the person something,
     /// given a title and the words. Offered as the tool `tell`.
     tell: Option<TellFn<'a>>,
@@ -1614,7 +1618,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     if !crate::model::has(&store) {
         return Err("this box has no model key yet. Add one under Box, Model.".into());
     }
-    let model = hub.model_name(&store);
+    let model = talk
+        .model
+        .clone()
+        .filter(|m| crate::model::usable(&store, m))
+        .unwrap_or_else(|| hub.model_name(&store));
     let caller = Caller {
         plugins: readable_plugins(&hub, &store),
         person_id: person_id.to_string(),
@@ -1844,7 +1852,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "tools": offered,
             "output_config": { "effort": talk.effort },
         });
-        let answer = hub.model_turn(&store, &asked, body).await?;
+        let answer = hub.model_turn_heard(&store, &asked, body, talk.heard, talk.model.as_deref()).await?;
+        if let Some(heard) = talk.heard {
+            // What it says next is a new sentence, not more of this one.
+            heard("\n\n");
+        }
         let blocks = answer["content"].as_array().cloned().unwrap_or_default();
         match answer["stop_reason"].as_str() {
             Some("refusal") => return Err("the model declined to answer this".into()),
@@ -1995,7 +2007,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         "tool_choice": { "type": "none" },
         "output_config": { "effort": talk.effort },
     });
-    let answer = hub.model_turn(&store, &asked, body).await?;
+    let answer = hub.model_turn_heard(&store, &asked, body, talk.heard, talk.model.as_deref()).await?;
     let text: Vec<&str> = answer["content"]
         .as_array()
         .into_iter()
@@ -2052,6 +2064,8 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
+        model: None,
         tell: None,
         suggest: None,
         mind: false,
@@ -2124,6 +2138,8 @@ pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[spr
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
+        model: None,
         tell: None,
         suggest: None,
         mind: false,
@@ -2169,11 +2185,16 @@ pub struct Place {
     pub cut: bool,
     /// The thing it was answered on, when it goes on on a card.
     pub card: String,
+    /// The call that speaks the answer, when they are talking out loud.
+    pub ear: Option<crate::voice::Ear>,
 }
 
 impl Place {
     fn words(&self) -> String {
         let mut out = String::new();
+        if self.ear.is_some() {
+            out.push_str(crate::voice::SPOKEN);
+        }
         if !self.card.is_empty() {
             out.push_str(
                 "\n\nThey answered this on a card in the app, and what you say is shown on a card too, not in a conversation: \
@@ -2371,6 +2392,11 @@ pub async fn chat(
         true,
         &format!("{system}\n\n{}", whole.join("\n\n")),
     );
+    let heard = |words: &str| {
+        if let Some(ear) = &place.ear {
+            let _ = ear.send(crate::voice::Spoken::Words(words.to_string()));
+        }
+    };
     let asked = Talk {
         by: "chat",
         system: format!("{system} {}", crate::IN_ENGLISH),
@@ -2379,8 +2405,10 @@ pub async fn chat(
         writes: true,
         card: true,
         turns: CHAT_TURNS,
-        effort: "medium",
+        effort: if place.ear.is_some() { "low" } else { "medium" },
         seen: Some(&seen),
+        heard: place.ear.as_ref().map(|_| &heard as crate::heard::Heard<'_>),
+        model: place.ear.as_ref().map(|_| crate::voice::model(&store)),
         tell: None,
         suggest: None,
         mind: true,
@@ -2487,6 +2515,8 @@ pub async fn round(
         turns: ROUND_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
+        model: None,
         tell: Some(&tell),
         suggest,
         mind: true,

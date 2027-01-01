@@ -45,6 +45,7 @@ mod returns;
 mod tables;
 mod traffic_nl_source;
 mod train_ns_source;
+mod voice;
 mod weather_source;
 mod workflow_tools;
 mod workflows;

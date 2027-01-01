@@ -13,6 +13,7 @@ pub mod devices;
 pub mod files;
 pub mod goals;
 pub mod graph;
+pub mod heard;
 pub mod hub;
 pub mod keeper;
 pub mod lease;
@@ -38,6 +39,7 @@ pub mod store;
 pub mod suggestions;
 pub mod update;
 pub mod views;
+pub mod voice;
 pub mod workflows;
 
 use std::net::{SocketAddr, TcpListener};

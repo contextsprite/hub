@@ -3,6 +3,7 @@
 //! and an MCP client for an agent.
 
 pub mod cloud;
+pub mod voice;
 
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
