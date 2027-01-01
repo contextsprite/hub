@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sprite_proto::{Mind, MindAnswer, MindNote, MindStep, MindThing, MindThought};
+use sprite_proto::{DoneThing, Mind, MindAnswer, MindNote, MindStep, MindThing, MindThought};
 
 use sprite_notes::BlockKind;
 
@@ -600,7 +600,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             how: Vec::new(),
             picture: n.picture,
             picks: n.picks,
-            note: String::new(),
+            ..MindThing::default()
         };
         if missing { &mut mind.missing } else { &mut mind.things }.push(thing);
     }
@@ -629,11 +629,13 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             at: m.touched,
             choices: m.kept.choices,
             how: m.kept.how,
-            picture: String::new(),
-            picks: Vec::new(),
             note: m.kept.note.note,
+            ..MindThing::default()
         }
     }));
+    for thing in &mut mind.things {
+        thing.talk = store.card_talk(&thing.id).map_err(|e| e.to_string())?;
+    }
     let off = put_off(store);
     mind.things.retain(|t| !off.contains_key(&t.id));
     mind.missing.retain(|t| !off.contains_key(&t.id));
@@ -685,7 +687,7 @@ pub fn page(store: &Store) -> Result<Mind, String> {
 
 /// The person's word on something on the page: the answer to a question,
 /// a yes or no to a suggestion or a guess, or anything they want to say
-/// about a matter, which goes on in a conversation of its own.
+/// about a matter, which goes on on its card.
 pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, word: &str, picked: &[String]) -> Result<MindAnswer, String> {
     let said = word.trim();
     if said.is_empty() {
@@ -710,6 +712,9 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
             like(store, &guess.kept.line)?;
         }
         store.mind_state(&guess.id, &word).map_err(|e| e.to_string())?;
+        store
+            .answered_add(&guess.id, &guess.kept.line, &word, "", word == "no")
+            .map_err(|e| e.to_string())?;
         hub.bump();
         return Ok(MindAnswer::default());
     }
@@ -717,13 +722,23 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
         return Err("this is not on Sprite's mind any more".into());
     };
     let now = live(store, &matter.kept);
-    let thread = store.thread_add(&now.line, "sprite").map_err(|e| e.to_string())?;
-    let words = format!("{}\n\n{}", now.line, now.text);
-    store.chat_tell(&thread, &words).map_err(|e| e.to_string())?;
+    // What is said about it stays together, until the person makes a
+    // conversation of that.
+    let before = store.card_talk(id).map_err(|e| e.to_string())?.thread;
+    let thread = if before.is_empty() {
+        let thread = store.thread_add_on(&now.line, id).map_err(|e| e.to_string())?;
+        store.chat_tell(&thread, &format!("{}\n\n{}", now.line, now.text)).map_err(|e| e.to_string())?;
+        thread
+    } else {
+        before.clone()
+    };
     if let Err(why) = crate::chat::say(hub, person_id, store, &thread, said, &[]) {
-        let _ = store.chat_clear(&thread);
+        if before.is_empty() {
+            let _ = store.chat_clear(&thread);
+        }
         return Err(why);
     }
+    store.answered_add(id, &now.line, &line(said, 200), "", false).map_err(|e| e.to_string())?;
     // Asked once: what follows is up to the conversation.
     matter.kept.choices.clear();
     matter.kept.answered = line(said, 200);
@@ -788,9 +803,50 @@ pub fn put_away(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
     };
     // Remembered as refused.
     store.mind_state(id, "no").map_err(|e| e.to_string())?;
+    let what = live(store, &row.kept).line;
+    store.answered_add(id, &what, "Put away", "", true).map_err(|e| e.to_string())?;
     if row.kind == "matter" {
         memory::archive(store, &row.kept.note)?;
     }
+    hub.bump();
+    Ok(())
+}
+
+/// What the person answered or put away today, the latest first. What
+/// asks them something again is not done.
+pub fn done(store: &Store) -> Result<Vec<DoneThing>, String> {
+    let open = page(store)?;
+    let asks = |id: &str| {
+        open.things
+            .iter()
+            .chain(&open.missing)
+            .any(|t| t.id == id && !(t.choices.is_empty() && t.picks.is_empty()))
+    };
+    let mut all = store.answered(crate::rounds::today(store, crate::now())).map_err(|e| e.to_string())?;
+    all.retain(|d| !asks(&d.id));
+    Ok(all)
+}
+
+/// Take back a no, or what was put away: it is on the page again.
+pub fn undo(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !store.answered(0).map_err(|e| e.to_string())?.iter().any(|d| d.id == id && d.undo) {
+        return Err("this cannot be taken back".into());
+    }
+    if crate::suggestions::is(id) {
+        store.suggestion_undo(id).map_err(|e| e.to_string())?;
+    } else {
+        let mut all = rows(store, "matter")?;
+        all.extend(rows(store, "guess")?);
+        let Some(row) = all.into_iter().find(|r| r.id == id && r.state == "no") else {
+            return Err("this is not there any more".into());
+        };
+        store.mind_state(id, "").map_err(|e| e.to_string())?;
+        if row.kind == "matter" {
+            memory::bring_back(store, &row.kept.note)?;
+        }
+    }
+    store.answered_remove(id).map_err(|e| e.to_string())?;
     hub.bump();
     Ok(())
 }

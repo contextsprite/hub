@@ -147,18 +147,14 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
     let (answer, thread, said) = match word.trim().to_lowercase().as_str() {
         "no" => ("no", String::new(), "You said no, so it was put away.".to_string()),
         "yes" if s.def.is_empty() => {
-            // Together, in a conversation that starts from its words.
-            let thread = store.thread_add(&s.title, "sprite").map_err(|e| e.to_string())?;
-            let words = format!(
-                "{}\n\nYou said yes to this. Tell me how you want it done, or just say go, and we do it here together.",
-                s.text
-            );
-            store.chat_tell(&thread, &words).map_err(|e| e.to_string())?;
-            (
-                "yes",
-                thread,
-                "You said yes. A conversation was opened for it, starting from the suggestion.".to_string(),
-            )
+            // It is taken up at once, and goes on on its card.
+            let thread = store.thread_add_on(&s.title, &s.id).map_err(|e| e.to_string())?;
+            store.chat_tell(&thread, &s.text).map_err(|e| e.to_string())?;
+            if let Err(why) = crate::chat::say(hub, person_id, store, &thread, "Yes, go ahead.", &[]) {
+                let _ = store.chat_clear(&thread);
+                return Err(why);
+            }
+            ("yes", thread, "You said yes, so Sprite took it up.".to_string())
         }
         "yes" if crate::parcels::site_of(&s.def).is_some() => {
             let host = crate::parcels::site_of(&s.def).unwrap_or_default();
@@ -192,6 +188,7 @@ pub fn answer(hub: &Arc<Hub>, person_id: &str, store: &Arc<Store>, id: &str, wor
     if !store.suggestion_answer(id, answer).map_err(|e| e.to_string())? {
         return Err("this suggestion has been answered already".into());
     }
+    store.answered_add(id, &s.title, answer, &said, answer == "no").map_err(|e| e.to_string())?;
     // Each answer is in the log of what the box did by itself.
     let _ = store.decision_add("answer", &format!("Suggestion: {}", s.title), &said, &[], &thread, "", 0);
     hub.bump();

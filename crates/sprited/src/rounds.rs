@@ -169,6 +169,11 @@ fn midnight(now: u64, offset: i64) -> u64 {
     (local - local.rem_euclid(86_400) - offset * 60).max(0) as u64
 }
 
+/// When today began, by the person's calendar.
+pub fn today(store: &Store, now: u64) -> u64 {
+    midnight(now, offset_min(store))
+}
+
 /// When something put off for later comes back: the next day, at the hour
 /// the box starts looking.
 pub fn tomorrow(store: &Store, now: u64) -> u64 {
@@ -1435,9 +1440,11 @@ mod tests {
             }
         };
         let last_round = || {
+            // A yes is taken up in a conversation: that is no round.
             let all = asked.lock().unwrap();
-            let first = all.iter().rev().find(|b| b["messages"].as_array().unwrap().len() == 1).cloned().unwrap();
-            (first, all.last().cloned().unwrap())
+            let rounds = || all.iter().rev().filter(|b| b["messages"][0]["content"] != "Yes, go ahead.");
+            let first = rounds().find(|b| b["messages"].as_array().unwrap().len() == 1).cloned().unwrap();
+            (first, rounds().next().cloned().unwrap())
         };
 
         // A round suggests once; the second suggestion in the same round is refused.
@@ -1535,7 +1542,8 @@ mod tests {
         assert!(crate::suggestions::answer(&hub, &person, &store, &id("Keep track of big chores"), "yes").is_err());
         assert_eq!(store.workflows().unwrap().len(), 1);
 
-        // Yes without one: a thread that starts from the suggestion's words, and no notice for it.
+        // Yes without one: it is taken up at once on its card, from the
+        // suggestion's words, and there is no notice for it.
         let notices = store.notices(10).unwrap().len();
         crate::suggestions::answer(&hub, &person, &store, &id("A third thing"), "yes").unwrap();
         let threads = store.threads().unwrap();
@@ -1543,6 +1551,8 @@ mod tests {
         assert_eq!((threads[0].title.as_str(), threads[0].by.as_str()), ("A third thing", "sprite"));
         let opened = store.chat(&threads[0].id, 0, 10).unwrap();
         assert!(opened[0].text.starts_with("I could take care of this for you: A third thing."), "{opened:?}");
+        assert_eq!((opened[1].from.as_str(), opened[1].text.as_str()), ("you", "Yes, go ahead."));
+        assert!(crate::suggestions::is(&threads[0].card));
         assert_eq!(store.decisions(1).unwrap()[0].thread, threads[0].id);
         assert_eq!(store.notices(10).unwrap().len(), notices);
 

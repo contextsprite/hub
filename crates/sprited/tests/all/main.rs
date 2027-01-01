@@ -17,6 +17,7 @@ mod chores;
 mod cloud_assistant;
 mod console;
 mod container;
+mod conversations;
 mod devices;
 mod files;
 mod front_door;
