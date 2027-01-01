@@ -254,6 +254,10 @@ pub struct Made<'a> {
     /// For Sprite's own: the suggestion it came from, and its title.
     pub suggestion: &'a str,
     pub suggestion_title: &'a str,
+    /// The box's own model wrote it: one of its own it may rewrite.
+    pub own: bool,
+    /// The person told Sprite to do just this, once.
+    pub ordered: bool,
 }
 
 impl<'a> Made<'a> {
@@ -3334,6 +3338,36 @@ impl Store {
         let mut stmt = db.prepare("SELECT at, agent, tool, detail, ok, id, gave, bytes FROM access_log ORDER BY id DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit as i64], access_entry)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What the box's own model used its tools for, the latest first:
+    /// those from `from` until `until` that have every one of `words` in
+    /// what was asked or in what came back.
+    pub fn own_steps(&self, words: &[String], from: u64, until: u64, limit: usize) -> Result<Vec<sprite_proto::AccessSent>> {
+        let db = self.db();
+        // What the model itself was sent has no colon in its name; the pages it was shown are steps.
+        let mut stmt = db.prepare(
+            "SELECT at, agent, tool, detail, ok, id, gave, bytes, sent FROM access_log
+             WHERE agent_id = 'model' AND (tool LIKE '%:%' OR tool = 'browse') AND tool NOT LIKE '%:what_i_did' AND at >= ?1 AND at < ?2 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([from as i64, until.min(i64::MAX as u64) as i64], |r| {
+            Ok(sprite_proto::AccessSent {
+                entry: access_entry(r)?,
+                sent: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let step = row?;
+            let all = format!("{} {} {}", step.entry.tool, step.entry.detail, step.sent).to_lowercase();
+            if words.iter().all(|w| all.contains(&w.to_lowercase())) {
+                out.push(step);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// One call, with everything that was sent.

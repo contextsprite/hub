@@ -80,6 +80,7 @@ pub fn make(hub: &Hub, person_id: &str, store: &Store, title: &str, text: &str, 
             reason: &text,
             suggestion: &id,
             suggestion_title: &title,
+            ..crate::store::Made::default()
         };
         if let Ok(Some(info)) = hub.workflow_by_itself(person_id, store, def, &made) {
             let _ = store.suggestion_answer(&id, ON);
@@ -527,6 +528,7 @@ mod tests {
             reason: "it is Monday",
             suggestion: "sug_1",
             suggestion_title: "Chores",
+            ..crate::store::Made::default()
         };
         assert!(hub.workflow_by_itself(&person, &store, &simple("While off"), &made).unwrap().is_none());
         assert!(on("While off").is_none() && store.notices(10).unwrap().is_empty());

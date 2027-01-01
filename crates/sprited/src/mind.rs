@@ -474,6 +474,7 @@ pub fn for_chat(store: &Store) -> String {
     if !likes.is_empty() {
         out.push_str(&format!("How they like things, as they told you or wrote it, which you go by:\n{likes}\n"));
     }
+    out.push_str(&crate::learn::text(store));
     let held: Vec<String> = matters(store)
         .iter()
         .map(|m| format!("- [{}] {} Next: {}", m.id, line(&live(store, &m.kept).line, 120), line(&m.kept.next, 80)))
@@ -504,6 +505,11 @@ pub fn remembered(store: &Store, today: &str) -> Remembered {
         out.parts.push("rules");
         out.text
             .push_str(&format!("\nHow they like things, as they told you or wrote it. Go by it:\n{likes}\n"));
+    }
+    let lessons = crate::learn::text(store);
+    if !lessons.is_empty() {
+        out.parts.push("lessons");
+        out.text.push_str(&format!("\n{lessons}"));
     }
     let ago = |at: u64| crate::now().saturating_sub(at) / 86_400;
     let mut held: Vec<(bool, Row, Live)> = Vec::new();
@@ -681,6 +687,8 @@ pub fn page(store: &Store) -> Result<Mind, String> {
             why: String::new(),
         })
         .collect();
+    // What it learned from its mistakes stands with what it goes by.
+    mind.told.extend(crate::learn::notes(store));
     mind.how = how.note;
     Ok(mind)
 }
@@ -780,6 +788,11 @@ pub fn later(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
 
 /// The person puts a matter away, or takes back what Sprite goes by.
 pub fn put_away(hub: &Hub, store: &Store, id: &str) -> Result<(), String> {
+    if id.starts_with(crate::learn::LESSON) {
+        crate::learn::take_out(store, id)?;
+        hub.bump();
+        return Ok(());
+    }
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(block) = id.strip_prefix(LIKE) {
         let mut w = how(store)?;
