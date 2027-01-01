@@ -1212,6 +1212,55 @@ pub struct ChatThread {
     pub last: String,
     /// The box said something here the person has not read.
     pub unread: bool,
+    /// Put out of the way: by the person, or because it has been quiet
+    /// for a month. Saying something in it brings it back.
+    #[serde(default)]
+    pub archived: bool,
+    /// What it was answered on, when it goes on on a card instead of
+    /// among the conversations: the id of that thing.
+    #[serde(default)]
+    pub card: String,
+}
+
+/// A change to a conversation; what is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSet {
+    /// Empty: the first conversation.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    /// Take it off its card: it is a conversation from now on.
+    #[serde(default)]
+    pub conversation: bool,
+}
+
+/// What goes on on a card after the person answered it there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardTalk {
+    /// Where it is said; empty: nothing was.
+    pub thread: String,
+    /// `working`, `answered` or `failed`.
+    pub state: String,
+    /// The box's answer, or why there is none.
+    pub text: String,
+    pub at: u64,
+}
+
+/// Something the person answered or put away today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoneThing {
+    pub id: String,
+    pub at: u64,
+    pub line: String,
+    /// What they answered.
+    pub word: String,
+    /// What came of it, when it was settled at once.
+    pub said: String,
+    /// It can be taken back.
+    pub undo: bool,
+    pub talk: CardTalk,
 }
 
 /// A new thread to open.
@@ -1584,6 +1633,8 @@ pub struct MindThing {
     pub picks: Vec<Pick>,
     /// The note a matter is written out in, which the person may change.
     pub note: String,
+    /// What was said about it since the person answered it here.
+    pub talk: CardTalk,
 }
 
 /// `step` is `noticed`, `wondered`, `looked`, `think`, `unsure` or `so`.

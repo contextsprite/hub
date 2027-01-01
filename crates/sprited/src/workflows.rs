@@ -2559,6 +2559,15 @@ impl Hub {
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str(), picked)?;
         engine.save(&run, &data)?;
+        let asked = store
+            .notices_all(500)?
+            .into_iter()
+            .find(|(n, done)| !done && n.run == run.id && !n.choices.is_empty());
+        if let Some((n, _)) = asked {
+            let names: Vec<&str> = n.picks.iter().filter(|p| picked.contains(&p.id)).map(|p| p.name.as_str()).collect();
+            let word = if names.is_empty() { word.trim().to_string() } else { names.join(", ") };
+            store.answered_add(&run.id, &n.title, &word, "", false)?;
+        }
         // Answered: what the run said before is done with.
         store.notices_done_for(&run.id, false, &engine.notices)?;
         let mut news = self.news.lock().unwrap();

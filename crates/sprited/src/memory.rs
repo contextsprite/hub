@@ -177,6 +177,15 @@ pub fn archive(store: &Store, w: &Written) -> Result<(), String> {
     Ok(())
 }
 
+/// Bring back a note that was archived.
+pub fn bring_back(store: &Store, w: &Written) -> Result<(), String> {
+    // An archived note is not one to read, so it is asked for as it is.
+    if let Some(v) = store.note(&w.note).map_err(|e| e.to_string())? {
+        store.note_edit(&w.note, &v.note.version(), &[], Some(false), BY).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

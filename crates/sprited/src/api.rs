@@ -122,7 +122,9 @@ pub fn router(hub: Arc<Hub>) -> Router {
             post(file_add).layer(axum::extract::DefaultBodyLimit::max(crate::files::MOST * 4 / 3 + 65_536)),
         )
         .route("/v1/files/{id}", get(file_get))
-        .route("/v1/threads", get(threads).post(thread_new))
+        .route("/v1/threads", get(threads).post(thread_new).put(thread_set))
+        .route("/v1/done", get(done))
+        .route("/v1/done/{id}/undo", post(done_undo))
         .route("/v1/rounds", get(rounds).put(rounds_set))
         .route("/v1/rounds/now", post(round_now))
         .route("/v1/decisions", get(decisions))
@@ -933,9 +935,12 @@ async fn approval_answer(State(hub): State<Arc<Hub>>, Path(id): Path<String>, me
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let answer: ApprovalAnswer = parse(&body)?;
-    hub.approval_answer(&store, &id, answer.approve)
-        .map(Json)
-        .map_err(|e| ApiErr::new(StatusCode::CONFLICT, e.to_string()))
+    let info = hub
+        .approval_answer(&store, &id, answer.approve)
+        .map_err(|e| ApiErr::new(StatusCode::CONFLICT, e.to_string()))?;
+    let line = if info.about.is_empty() { &info.action } else { &info.about };
+    store.answered_add(&id, line, if answer.approve { "yes" } else { "no" }, "", false)?;
+    Ok(Json(info))
 }
 
 // ---- workflows and what the box tells its person ----
@@ -1151,7 +1156,7 @@ async fn chat(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, method: M
     // The number first: a message that lands meanwhile is then asked for again.
     let seq = store.last_seq()?;
     let messages = store.chat(&q.thread, q.before, q.limit.unwrap_or(50).min(200))?;
-    if !q.thread.is_empty() && q.before == 0 {
+    if q.before == 0 {
         store.thread_seen(&q.thread)?;
     }
     Ok(Json(Chat {
@@ -1237,10 +1242,49 @@ async fn chat_clear(State(hub): State<Arc<Hub>>, Query(q): Query<ChatQuery>, met
     }))
 }
 
-/// The threads beside the main conversation.
-async fn threads(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ChatThread>> {
+#[derive(Deserialize)]
+struct ThreadsQuery {
+    /// Every conversation: the first one, archived ones and those on a
+    /// card too. Without it, what apps from before the archive expect.
+    #[serde(default)]
+    all: bool,
+    /// Only those where this was said.
+    #[serde(default)]
+    q: String,
+}
+
+/// The person's conversations, the latest spoken in first.
+async fn threads(State(hub): State<Arc<Hub>>, Query(q): Query<ThreadsQuery>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<ChatThread>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
-    Ok(Json(store_for(&hub, &device)?.threads()?))
+    let store = store_for(&hub, &device)?;
+    Ok(Json(if q.all { store.conversations(&q.q)? } else { store.threads()? }))
+}
+
+/// Archive a conversation or bring it back, or make one of what went on
+/// on a card.
+async fn thread_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<ChatThread> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let set: ThreadSet = parse(&body)?;
+    store.thread_set(&set)?;
+    hub.bump();
+    let now = store.conversations("")?.into_iter().find(|t| t.id == set.id);
+    now.map(Json).ok_or_else(|| ApiErr::new(StatusCode::NOT_FOUND, "no such conversation"))
+}
+
+/// What the person answered or put away today.
+async fn done(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<DoneThing>> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(crate::mind::done(&store).map_err(ApiErr::bad)?))
+}
+
+/// Take one of those back, where that can be.
+async fn done_undo(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<Vec<DoneThing>> {
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    crate::mind::undo(&hub, &store, &id).map_err(ApiErr::bad)?;
+    Ok(Json(crate::mind::done(&store).map_err(ApiErr::bad)?))
 }
 
 /// Open a thread to talk about one thing in.

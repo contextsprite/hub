@@ -316,6 +316,13 @@ pub struct SearchHit {
 /// The source that records kept by workflows are filed under.
 pub const RECORDS: &str = "records";
 
+/// A conversation nothing was said in for this long is archived.
+const QUIET_SECS: u64 = 30 * 86_400;
+
+/// The first conversation, which had no row of its own before there were
+/// others beside it, is one among them.
+const FIRST_THREAD: &str = "INSERT OR IGNORE INTO threads (id, title, created_at, by) VALUES ('', 'Earlier with Sprite', ?1, 'you')";
+
 /// The most rows one question in SQL gets back.
 pub const MOST_ROWS: usize = 200;
 
@@ -527,6 +534,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS threads (
                id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
                by TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS chat_notes (
+               thread TEXT PRIMARY KEY, upto INTEGER NOT NULL, words TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS answered (
+               id TEXT PRIMARY KEY, at INTEGER NOT NULL, line TEXT NOT NULL, word TEXT NOT NULL,
+               said TEXT NOT NULL, undo INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS files (
                id TEXT PRIMARY KEY, at INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
                size INTEGER NOT NULL, body BLOB NOT NULL, text TEXT NOT NULL, about TEXT NOT NULL,
@@ -573,6 +585,19 @@ impl Store {
                id TEXT PRIMARY KEY, title TEXT NOT NULL, about TEXT NOT NULL, queries TEXT NOT NULL,
                html TEXT NOT NULL, by TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         )?;
+        // Stores made before conversations could be archived.
+        if conn.prepare("SELECT archived FROM threads LIMIT 0").is_err() {
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN back INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN card TEXT NOT NULL DEFAULT '';",
+            )?;
+            if conn.prepare("SELECT 1 FROM chat WHERE thread = '' LIMIT 1")?.exists([])? {
+                conn.execute(FIRST_THREAD, [crate::now() as i64])?;
+                // It was read where it was.
+                conn.execute("UPDATE threads SET seen = (SELECT max(seq) FROM chat WHERE thread = '') WHERE id = ''", [])?;
+            }
+        }
         for column in ["request TEXT", "images INTEGER", "truncated INTEGER", "counts TEXT", "lookup TEXT"] {
             let name = column.split_whitespace().next().unwrap();
             if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('model_calls') WHERE name=?)", [name], |r| {
@@ -1725,6 +1750,12 @@ impl Store {
     fn chat_put(&self, thread: &str, who: &str, text: &str, state: &str) -> Result<sprite_proto::ChatMessage> {
         let seq = {
             let db = self.db();
+            if thread.is_empty() {
+                db.execute(FIRST_THREAD, [crate::now() as i64])?;
+            }
+            if who == "you" {
+                db.execute("UPDATE threads SET archived = 0 WHERE id = ?1 AND archived = 1", [thread])?;
+            }
             db.execute(
                 "INSERT INTO chat (at, who, text, state, thread) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![crate::now() as i64, who, text, state, thread],
@@ -1828,6 +1859,49 @@ impl Store {
         Ok(all)
     }
 
+    /// What was said in a thread after one message and before another
+    /// (0: to the end), oldest first: all of it.
+    pub fn chat_between(&self, thread: &str, after: u64, before: u64) -> Result<Vec<sprite_proto::ChatMessage>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT seq, at, who, text, state, extra, thread FROM chat
+             WHERE thread = ?1 AND seq > ?2 AND (?3 = 0 OR seq < ?3) ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![thread, after as i64, before as i64], Self::chat_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The notes the model keeps of the older part of a long thread, and
+    /// the last message they cover (0: there are none).
+    pub fn chat_notes(&self, thread: &str) -> Result<(u64, String)> {
+        Ok(self
+            .db()
+            .query_row("SELECT upto, words FROM chat_notes WHERE thread = ?1", [thread], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Keep new notes of a thread, made from those that covered `was`.
+    /// Whether they were kept: not when others were made meanwhile, or
+    /// the thread is gone.
+    pub fn chat_notes_put(&self, thread: &str, was: u64, upto: u64, words: &str) -> Result<bool> {
+        let db = self.db();
+        let now: Option<i64> = db
+            .query_row("SELECT upto FROM chat_notes WHERE thread = ?1", [thread], |r| r.get(0))
+            .optional()?;
+        if now.unwrap_or(0) as u64 != was {
+            return Ok(false);
+        }
+        let n = db.execute(
+            "INSERT OR REPLACE INTO chat_notes (thread, upto, words)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM chat WHERE seq = ?2 AND thread = ?1)",
+            rusqlite::params![thread, upto as i64, words],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Forget a thread's conversation; a thread other than the main one
     /// goes with it.
     pub fn chat_clear(&self, thread: &str) -> Result<()> {
@@ -1835,6 +1909,7 @@ impl Store {
             let db = self.db();
             db.execute("DELETE FROM files WHERE seq IN (SELECT seq FROM chat WHERE thread = ?1)", [thread])?;
             db.execute("DELETE FROM chat WHERE thread = ?1", [thread])?;
+            db.execute("DELETE FROM chat_notes WHERE thread = ?1", [thread])?;
             db.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
         }
         self.changed("chat", "", "delete");
@@ -1850,18 +1925,119 @@ impl Store {
             "INSERT INTO threads (id, title, created_at, by) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, title, crate::now() as i64, by],
         )?;
-        // Keep the latest 200 threads.
-        let old: Vec<String> = {
-            let db = self.db();
-            let mut stmt = db.prepare("SELECT id FROM threads ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 200")?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for gone in old {
-            self.chat_clear(&gone)?;
-        }
         self.changed("chat", "", "create");
         Ok(id)
+    }
+
+    /// Open a thread that goes on on the card of one thing.
+    pub fn thread_add_on(&self, title: &str, card: &str) -> Result<String> {
+        let id = self.thread_add(title, "sprite")?;
+        self.db().execute("UPDATE threads SET card = ?2 WHERE id = ?1", [&id, card])?;
+        Ok(id)
+    }
+
+    /// The card a thread goes on on; empty: it is a conversation.
+    pub fn thread_card(&self, id: &str) -> Result<String> {
+        let card = self.db().query_row("SELECT card FROM threads WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(card.unwrap_or_default())
+    }
+
+    /// Archive a thread or bring it back, or take it off its card.
+    /// Whether there is such a thread.
+    pub fn thread_set(&self, set: &sprite_proto::ThreadSet) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE threads SET archived = coalesce(?2, archived), card = CASE WHEN ?3 THEN '' ELSE card END,
+                    back = CASE WHEN ?2 = 0 THEN ?4 ELSE back END WHERE id = ?1",
+            rusqlite::params![set.id, set.archived, set.conversation, crate::now() as i64],
+        )?;
+        if n > 0 {
+            self.changed("chat", "", "update");
+        }
+        Ok(n > 0)
+    }
+
+    /// What goes on on the card of one thing.
+    pub fn card_talk(&self, card: &str) -> Result<sprite_proto::CardTalk> {
+        let last = self
+            .db()
+            .query_row(
+                "SELECT t.id, c.who, c.text, c.state, c.at FROM threads t JOIN chat c ON c.thread = t.id
+                 WHERE t.card = ?1 AND t.card <> '' ORDER BY t.rowid DESC, c.seq DESC LIMIT 1",
+                [card],
+                |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)),
+            )
+            .optional()?;
+        let Some((thread, who, text, state, at)) = last else {
+            return Ok(Default::default());
+        };
+        let state = match (who.as_str(), state.as_str()) {
+            ("you", _) | (_, "thinking") => "working",
+            (_, "") => "answered",
+            _ => "failed",
+        };
+        Ok(sprite_proto::CardTalk {
+            thread,
+            state: state.into(),
+            text: if state == "working" { String::new() } else { text },
+            at: at as u64,
+        })
+    }
+
+    // ---- what the person answered ----
+
+    /// Keep what the person answered or put away, the latest word on
+    /// each thing, for a month.
+    pub fn answered_add(&self, id: &str, line: &str, word: &str, said: &str, undo: bool) -> Result<()> {
+        let now = crate::now() as i64;
+        let db = self.db();
+        db.execute("DELETE FROM answered WHERE at < ?1", [now - 30 * 86_400])?;
+        db.execute(
+            "INSERT OR REPLACE INTO answered (id, at, line, word, said, undo) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, now, line, word, said, undo],
+        )?;
+        Ok(())
+    }
+
+    /// What the person answered since a moment, the latest first.
+    pub fn answered(&self, since: u64) -> Result<Vec<sprite_proto::DoneThing>> {
+        let all: Vec<sprite_proto::DoneThing> = {
+            let db = self.db();
+            let mut stmt = db.prepare("SELECT id, at, line, word, said, undo FROM answered WHERE at >= ?1 ORDER BY at DESC, rowid DESC")?;
+            let rows = stmt.query_map([since as i64], |r| {
+                Ok(sprite_proto::DoneThing {
+                    id: r.get(0)?,
+                    at: r.get::<_, i64>(1)? as u64,
+                    line: r.get(2)?,
+                    word: r.get(3)?,
+                    said: r.get(4)?,
+                    undo: r.get(5)?,
+                    talk: Default::default(),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        all.into_iter()
+            .map(|mut one| {
+                one.talk = self.card_talk(&one.id)?;
+                Ok(one)
+            })
+            .collect()
+    }
+
+    pub fn answered_remove(&self, id: &str) -> Result<()> {
+        self.db().execute("DELETE FROM answered WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Take back the no to a suggestion. Whether there was one.
+    pub fn suggestion_undo(&self, id: &str) -> Result<bool> {
+        let n = self
+            .db()
+            .execute("UPDATE suggestions SET answer = '', answered_at = 0 WHERE id = ?1 AND answer = 'no'", [id])?;
+        if n > 0 {
+            self.changed("card", &format!("suggestion:{id}"), "create");
+        }
+        Ok(n > 0)
     }
 
     pub fn thread_exists(&self, id: &str) -> bool {
@@ -1889,27 +2065,45 @@ impl Store {
         Ok(())
     }
 
-    /// The threads beside the main conversation, the latest spoken in first.
+    /// The threads beside the first conversation that the person did not
+    /// archive, as apps from before the archive know them.
     pub fn threads(&self) -> Result<Vec<sprite_proto::ChatThread>> {
+        self.threads_where("t.id <> '' AND t.archived = 0", "")
+    }
+
+    /// Every conversation something was said in, archived ones and those
+    /// on a card too; with `find`, those where that was said.
+    pub fn conversations(&self, find: &str) -> Result<Vec<sprite_proto::ChatThread>> {
+        self.threads_where("EXISTS (SELECT 1 FROM chat c WHERE c.thread = t.id)", find.trim())
+    }
+
+    fn threads_where(&self, which: &str, find: &str) -> Result<Vec<sprite_proto::ChatThread>> {
         let db = self.db();
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT t.id, t.title, t.by, t.created_at, t.seen,
                     coalesce((SELECT max(seq) FROM chat c WHERE c.thread = t.id), 0),
                     coalesce((SELECT at FROM chat c WHERE c.thread = t.id ORDER BY seq DESC LIMIT 1), t.created_at),
                     coalesce((SELECT text FROM chat c WHERE c.thread = t.id AND c.state = '' ORDER BY seq DESC LIMIT 1), ''),
-                    coalesce((SELECT max(seq) FROM chat c WHERE c.thread = t.id AND c.who = 'sprite' AND c.state = ''), 0)
-             FROM threads t ORDER BY 7 DESC, t.rowid DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
+                    coalesce((SELECT max(seq) FROM chat c WHERE c.thread = t.id AND c.who = 'sprite' AND c.state = ''), 0),
+                    t.archived, t.back, t.card
+             FROM threads t WHERE {which} AND (?1 = '' OR instr(lower(t.title), lower(?1)) > 0
+                    OR EXISTS (SELECT 1 FROM chat c WHERE c.thread = t.id AND instr(lower(c.text), lower(?1)) > 0))
+             ORDER BY 7 DESC, t.rowid DESC",
+        ))?;
+        let quiet = crate::now().saturating_sub(QUIET_SECS) as i64;
+        let rows = stmt.query_map([find], |r| {
             let seen: i64 = r.get(4)?;
             let said: i64 = r.get(8)?;
+            let at: i64 = r.get(6)?;
             Ok(sprite_proto::ChatThread {
                 id: r.get(0)?,
                 title: r.get(1)?,
                 by: r.get(2)?,
-                at: r.get::<_, i64>(6)? as u64,
+                at: at as u64,
                 last: r.get::<_, String>(7)?.chars().take(140).collect(),
                 unread: said > seen,
+                archived: r.get(9)? || at.max(r.get(10)?) < quiet,
+                card: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -3210,6 +3404,60 @@ mod tests {
 
     fn store(dir: &Path) -> Store {
         Store::open(&dir.join("p.db"), &[7; 32], true).unwrap()
+    }
+
+    #[test]
+    fn a_conversation_quiet_for_a_month_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.thread_add("The garden", "you").unwrap();
+        store.chat_say(&id, "Hello", &[]).unwrap();
+        let archived = || store.conversations("").unwrap()[0].archived;
+        let said = |days: u64| {
+            let at = (crate::now() - days * 86_400) as i64;
+            store.db().execute("UPDATE chat SET at = ?1", [at]).unwrap();
+        };
+        said(29);
+        assert!(!archived());
+        said(31);
+        assert!(archived());
+        // Apps that have no archive to look in still list it.
+        assert_eq!(store.threads().unwrap().len(), 1);
+        // Brought back, it has another month.
+        let back = sprite_proto::ThreadSet {
+            id,
+            archived: Some(false),
+            conversation: false,
+        };
+        assert!(store.thread_set(&back).unwrap() && !archived());
+    }
+
+    #[test]
+    fn a_store_from_before_the_archive_keeps_its_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = store(dir.path());
+            store.chat_say("", "Hello", &[]).unwrap();
+            store.chat_tell("", "Good morning").unwrap();
+            let id = store.thread_add("The garden", "you").unwrap();
+            store.chat_say(&id, "About the hedge", &[]).unwrap();
+            store
+                .db()
+                .execute_batch(
+                    "DELETE FROM threads WHERE id = ''; DROP TABLE chat_notes; DROP TABLE answered;
+                     ALTER TABLE threads DROP COLUMN archived; ALTER TABLE threads DROP COLUMN back; ALTER TABLE threads DROP COLUMN card;",
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let store = store(dir.path());
+            let mut all = store.conversations("").unwrap();
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            let titles: Vec<&str> = all.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(titles, ["Earlier with Sprite", "The garden"]);
+            assert!(all.iter().all(|t| !t.unread && !t.archived && t.card.is_empty()), "{all:?}");
+            assert_eq!(store.chat("", 0, 10).unwrap().len(), 2);
+        }
     }
 
     #[test]
