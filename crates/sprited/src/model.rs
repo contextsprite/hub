@@ -182,7 +182,7 @@ fn said(status: u16, body: &Value) -> String {
 }
 
 /// The text of a Mistral message's content: a string, or chunks of text.
-fn words(content: &Value) -> String {
+pub(crate) fn words(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(chunks) => chunks.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join(""),
@@ -411,20 +411,32 @@ impl Hub {
     /// One turn with the model, for a conversation that uses tools: the
     /// body is a Messages request without its model. Whoever calls keeps
     /// the log of what is sent; how the request went is kept here.
-    pub async fn model_turn(&self, store: &Store, asked: &Asked<'_>, mut body: Value) -> std::result::Result<Value, String> {
+    pub async fn model_turn(&self, store: &Store, asked: &Asked<'_>, body: Value) -> std::result::Result<Value, String> {
+        self.model_turn_heard(store, asked, body, None).await
+    }
+
+    /// The same turn, with its words handed to `heard` while the answer
+    /// is still being written. What comes back is the whole answer.
+    pub async fn model_turn_heard(
+        &self,
+        store: &Store,
+        asked: &Asked<'_>,
+        mut body: Value,
+        heard: Option<crate::heard::Heard<'_>>,
+    ) -> std::result::Result<Value, String> {
         let key = key(store).ok_or("this box has no model key")?;
         let model = name(store);
         body["model"] = json!(model);
         let began = Instant::now();
         let size = body.to_string().len();
-        let mut result = self.turn_once(&key, &model, &body).await;
+        let mut result = self.turn_once(&key, &model, &body, heard).await;
         // A service that is busy for a moment does not end a long task.
         for wait in BUSY_WAITS {
             if !matches!(result, Err((429 | 500..=599, _))) {
                 break;
             }
             tokio::time::sleep(wait).await;
-            result = self.turn_once(&key, &model, &body).await;
+            result = self.turn_once(&key, &model, &body, heard).await;
         }
         // A request the service will not take, with photos in it: the
         // model may be one that takes no pictures. Ask again without them.
@@ -432,7 +444,7 @@ impl Hub {
         if let (Err((400 | 413 | 422, _)), Some(plain)) = (&result, without_photos(&body)) {
             again = true;
             body = plain;
-            result = self.turn_once(&key, &model, &body).await;
+            result = self.turn_once(&key, &model, &body, heard).await;
         }
         let result = result.map_err(|(_, why)| why);
         record(
@@ -456,7 +468,7 @@ impl Hub {
 
     /// Send one request for a turn; an answer, or the service's status
     /// (0 when it could not be reached) and why not in words.
-    async fn turn_once(&self, key: &str, model: &str, body: &Value) -> std::result::Result<Value, (u16, String)> {
+    async fn turn_once(&self, key: &str, model: &str, body: &Value, heard: Option<crate::heard::Heard<'_>>) -> std::result::Result<Value, (u16, String)> {
         let mut body = body.clone();
         if !mistral(model) {
             // Each step sends the whole task again; what was sent before is
@@ -465,16 +477,21 @@ impl Hub {
         }
         let body = &body;
         let ask = if mistral(model) {
-            self.http
-                .post(format!("{}/v1/chat/completions", mistral_base()))
-                .bearer_auth(key)
-                .json(&to_mistral(body))
+            let mut sent = to_mistral(body);
+            if heard.is_some() {
+                sent["stream"] = json!(true);
+            }
+            self.http.post(format!("{}/v1/chat/completions", mistral_base())).bearer_auth(key).json(&sent)
         } else {
+            let mut sent = body.clone();
+            if heard.is_some() {
+                sent["stream"] = json!(true);
+            }
             self.http
                 .post(format!("{}/v1/messages", base()))
                 .header("x-api-key", key)
                 .header("anthropic-version", VERSION)
-                .json(body)
+                .json(&sent)
         };
         let answer = ask
             .timeout(Duration::from_secs(300))
@@ -482,6 +499,9 @@ impl Hub {
             .await
             .map_err(|_| (0, "could not reach the model's service".to_string()))?;
         let status = answer.status().as_u16();
+        if let (200, Some(heard)) = (status, heard) {
+            return crate::heard::gather(answer, mistral(model), heard).await;
+        }
         let body: Value = answer
             .json()
             .await

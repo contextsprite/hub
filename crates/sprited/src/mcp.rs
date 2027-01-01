@@ -1566,6 +1566,8 @@ struct Talk<'a> {
     /// Told before the tools of a turn are used and after each of them:
     /// all it used so far, and what the model says it is doing now.
     seen: Option<SeenFn<'a>>,
+    /// Told the words of the answer while they are written, for a voice.
+    heard: Option<crate::heard::Heard<'a>>,
     /// When the box works by itself: how it tells the person something,
     /// given a title and the words. Offered as the tool `tell`.
     tell: Option<TellFn<'a>>,
@@ -1844,7 +1846,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             "tools": offered,
             "output_config": { "effort": talk.effort },
         });
-        let answer = hub.model_turn(&store, &asked, body).await?;
+        let answer = hub.model_turn_heard(&store, &asked, body, talk.heard).await?;
+        if let Some(heard) = talk.heard {
+            // What it says next is a new sentence, not more of this one.
+            heard("\n\n");
+        }
         let blocks = answer["content"].as_array().cloned().unwrap_or_default();
         match answer["stop_reason"].as_str() {
             Some("refusal") => return Err("the model declined to answer this".into()),
@@ -1995,7 +2001,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         "tool_choice": { "type": "none" },
         "output_config": { "effort": talk.effort },
     });
-    let answer = hub.model_turn(&store, &asked, body).await?;
+    let answer = hub.model_turn_heard(&store, &asked, body, talk.heard).await?;
     let text: Vec<&str> = answer["content"]
         .as_array()
         .into_iter()
@@ -2052,6 +2058,7 @@ pub async fn ask(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, question: &s
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
         tell: None,
         suggest: None,
         mind: false,
@@ -2124,6 +2131,7 @@ pub async fn fill(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, said: &[spr
         turns: ASK_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
         tell: None,
         suggest: None,
         mind: false,
@@ -2381,6 +2389,7 @@ pub async fn chat(
         turns: CHAT_TURNS,
         effort: "medium",
         seen: Some(&seen),
+        heard: None,
         tell: None,
         suggest: None,
         mind: true,
@@ -2487,6 +2496,7 @@ pub async fn round(
         turns: ROUND_TURNS,
         effort: "low",
         seen: None,
+        heard: None,
         tell: Some(&tell),
         suggest,
         mind: true,

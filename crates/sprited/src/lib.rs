@@ -13,6 +13,7 @@ pub mod devices;
 pub mod files;
 pub mod goals;
 pub mod graph;
+pub mod heard;
 pub mod hub;
 pub mod keeper;
 pub mod lease;
