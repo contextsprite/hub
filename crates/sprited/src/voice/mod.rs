@@ -5,6 +5,7 @@
 
 pub mod call;
 pub mod mistral;
+pub mod openai;
 pub mod phrases;
 
 use crate::hub::Hub;

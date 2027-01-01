@@ -112,6 +112,89 @@ async fn speaks(mut socket: WebSocket) {
     }
 }
 
+/// Sound for the GPT-Live stand-in: each letter as one sample, twice, so
+/// that it is still readable once the box has brought it to 24 kHz.
+pub fn live_sound(text: &str) -> Vec<u8> {
+    text.bytes().flat_map(|c| [c, 0, c, 0]).collect()
+}
+
+/// OpenAI's GPT-Live, standing in: it reads the letters in the sound. A
+/// sentence with "Hello" it answers by itself. Any other it hands to the
+/// client, with half of its words coming after the handing over, and it
+/// speaks the answer it is given. What it was sent is kept in `asked`.
+async fn lives(mut socket: WebSocket, asked: Asked) {
+    let say = |event: Value| Ws::text(event.to_string());
+    let sound = |text: &str| {
+        let mut bytes = text.as_bytes().to_vec();
+        if bytes.len() % 2 == 1 {
+            bytes.push(b' ');
+        }
+        B64.encode(bytes)
+    };
+    let (mut at, mut heard, mut started) = (0usize, String::new(), false);
+    while let Some(Ok(Ws::Text(message))) = socket.recv().await {
+        let event: Value = serde_json::from_str(&message).unwrap();
+        match event["type"].as_str().unwrap() {
+            "session.start" => {
+                assert!(!started);
+                started = true;
+                assert_eq!(event["session"]["model"], "gpt-live-1.2");
+                assert_eq!(event["session"]["audio"]["format"], json!({ "type": "audio/pcm", "rate": 24000 }));
+                assert_eq!(event["session"]["delegation"]["type"], "client");
+                asked.lock().unwrap().push(event.clone());
+                let _ = socket.send(say(json!({ "type": "session.started", "session": { "id": "sess_1" } }))).await;
+            }
+            "session.input_audio.append" => {
+                assert!(started, "sound before the session had started");
+                let pcm = B64.decode(event["audio"].as_str().unwrap()).unwrap();
+                for pair in pcm.as_chunks::<2>().0 {
+                    let sample = i16::from_le_bytes(*pair);
+                    if at % 3 == 0 && (1..256).contains(&sample) {
+                        heard.push(sample as u8 as char);
+                    }
+                    at += 1;
+                }
+                if !heard.ends_with(['.', '?', '!']) {
+                    continue;
+                }
+                let said = std::mem::take(&mut heard);
+                if said.contains("Hello") {
+                    let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": said }))).await;
+                    let _ = socket
+                        .send(say(json!({ "type": "session.output_transcript.delta", "delta": "Hello there." })))
+                        .await;
+                    let _ = socket
+                        .send(say(json!({ "type": "session.output_audio.delta", "delta": sound("Hello there.") })))
+                        .await;
+                    continue;
+                }
+                let (first, rest) = said.split_at(said.len() / 2);
+                let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": first }))).await;
+                let handed =
+                    json!({ "type": "session.delegation.created", "offset_ms": 1, "delegation": { "id": "item_1", "type": "delegation", "target": "client" } });
+                let _ = socket.send(say(handed)).await;
+                let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": rest }))).await;
+            }
+            "session.commentary.append" => {
+                asked.lock().unwrap().push(event.clone());
+                let content = event["content"].as_str().unwrap();
+                let _ = socket
+                    .send(say(json!({ "type": "session.commentary.appended", "client_event_id": event["event_id"] })))
+                    .await;
+                let _ = socket.send(say(json!({ "type": "session.output_transcript.delta", "delta": content }))).await;
+                let _ = socket.send(say(json!({ "type": "session.output_audio.delta", "delta": sound(content) }))).await;
+            }
+            "session.input_audio.mute" | "session.input_audio.unmute" => asked.lock().unwrap().push(event.clone()),
+            "session.close" => {
+                let _ = socket
+                    .send(say(json!({ "type": "session.closed", "reason": "close_requested", "usage": { "seconds": 1 } })))
+                    .await;
+            }
+            other => panic!("GPT-Live was sent {other}"),
+        }
+    }
+}
+
 /// The model and the voice services at one address; the key is `m-key`.
 /// Asked about Saturday it looks something up first, asked for a story it
 /// tells one whose first phrase takes two seconds to play, and to
@@ -168,6 +251,24 @@ pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
                 }
                 assert_eq!(uri.query(), Some("model=voxtral-mini-tts-3-0"));
                 upgrade.on_upgrade(speaks)
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer o-key") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                axum::Json(serde_json::json!({ "data": [] })).into_response()
+            }),
+        )
+        .route(
+            "/v1/live/sessions",
+            get(|State(asked): State<Asked>, headers: HeaderMap, upgrade: WebSocketUpgrade| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer o-key") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                upgrade.on_upgrade(move |socket| lives(socket, asked))
             }),
         )
         .with_state(asked);
