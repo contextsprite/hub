@@ -36,6 +36,12 @@ const API: &str = "https://api.openai.com";
 const MOST: usize = 1500;
 /// How long after it hands a request over the words of it may still come.
 const SETTLE: Duration = Duration::from_millis(350);
+/// GPT-Live sends sound all the time, silence too. A tenth of a second
+/// whose loudest sample is above this is the voice (between sentences it
+/// stays under 200 of 32768; speech is in the thousands).
+const VOICED: u16 = 300;
+/// The voice counts as having stopped when it has been silent this long.
+const PAUSE: Duration = Duration::from_millis(700);
 
 const INSTRUCTIONS: &str = "You are the voice of Sprite, an assistant that lives on this person's own box at home. \
      You hear them and speak to them; the box does the work. \
@@ -87,6 +93,28 @@ impl Up {
         }
         out
     }
+}
+
+/// What was written down from speech comes in pieces with their own
+/// spaces, and a mark may come alone: one space between words, none before a mark.
+fn tidy(heard: &str) -> String {
+    let mut out = String::new();
+    for word in heard.split_whitespace() {
+        if !out.is_empty() && !word.starts_with(['.', ',', '?', '!', ';', ':']) {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Add a piece of what was written down. A new sentence can come
+/// without its space: it gets one.
+fn add(whole: &mut String, piece: &str) {
+    if whole.ends_with(['.', '?', '!', ',']) && piece.starts_with(char::is_alphanumeric) {
+        whole.push(' ');
+    }
+    whole.push_str(piece);
 }
 
 async fn tell(out: &mut super::call::ToDevice, says: &CallHears) -> Result<(), String> {
@@ -204,7 +232,9 @@ pub(crate) async fn call(
     let mut generation = 0u32;
     // After the device said stop: the voice is not passed on until the person speaks again.
     let mut deaf = false;
-    let mut playing = Instant::now();
+    // Whether the voice is speaking, and when it last made a sound.
+    let mut speaking = false;
+    let mut voiced = Instant::now();
     let mut stopped: Option<Instant> = None;
     let mut heard_bytes = 0usize;
     let mut last_sound = Instant::now();
@@ -215,7 +245,7 @@ pub(crate) async fn call(
     macro_rules! cut {
         () => {{
             generation += 1;
-            playing = Instant::now();
+            speaking = false;
             says.clear();
             tell(out, &CallHears::Cut { generation }).await?;
             tell(
@@ -266,12 +296,12 @@ pub(crate) async fn call(
                         stopped = Some(Instant::now());
                         deaf = false;
                         // They talk over the voice: what the device still has is dropped.
-                        if Instant::now() < playing {
+                        if speaking {
                             cut!();
                         }
                         says.clear();
-                        turn.push_str(event["delta"].as_str().unwrap_or(""));
-                        tell(out, &CallHears::Caption { who: "you".into(), text: turn.trim().to_string(), last: false }).await?;
+                        add(&mut turn, event["delta"].as_str().unwrap_or(""));
+                        tell(out, &CallHears::Caption { who: "you".into(), text: tidy(&turn), last: false }).await?;
                         // Words of a request already handed over: wait for the rest of them.
                         if asking.is_some() {
                             asking = Some(tokio::time::Instant::now() + SETTLE);
@@ -286,12 +316,16 @@ pub(crate) async fn call(
                     "session.output_transcript.delta" => {
                         // It answers by itself: what they said was small talk, and is not kept.
                         if asking.is_none() && !turn.is_empty() {
-                            let text = std::mem::take(&mut turn).trim().to_string();
+                            let text = tidy(&std::mem::take(&mut turn));
                             tell(out, &CallHears::Caption { who: "you".into(), text, last: true }).await?;
                         }
+                        // What the voice says is shown a sentence at a time, as with Mistral's.
                         if !deaf {
-                            says.push_str(event["delta"].as_str().unwrap_or(""));
-                            tell(out, &CallHears::Caption { who: "sprite".into(), text: says.trim().to_string(), last: false }).await?;
+                            add(&mut says, event["delta"].as_str().unwrap_or(""));
+                            if says.trim_end().ends_with(['.', '?', '!']) {
+                                let text = tidy(&std::mem::take(&mut says));
+                                if text.contains(char::is_alphanumeric) { tell(out, &CallHears::Caption { who: "sprite".into(), text, last: true }).await?; }
+                            }
                         }
                     }
                     "session.output_audio.delta" => {
@@ -299,13 +333,20 @@ pub(crate) async fn call(
                         if pcm.is_empty() || deaf {
                             continue;
                         }
-                        let now = Instant::now();
-                        if now >= playing {
-                            let after_ms = stopped.take().map(|at| at.elapsed().as_millis() as u64);
-                            tell(out, &CallHears::State { state: CallState::Speaking, after_ms }).await?;
+                        let loudest = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b).unsigned_abs()).max().unwrap_or(0);
+                        if loudest > VOICED {
+                            if !speaking {
+                                speaking = true;
+                                let after_ms = stopped.take().map(|at| at.elapsed().as_millis() as u64);
+                                tell(out, &CallHears::State { state: CallState::Speaking, after_ms }).await?;
+                            }
+                            voiced = Instant::now();
+                            last_word = voiced;
                         }
-                        playing = playing.max(now) + Duration::from_micros(pcm.len() as u64 * 1_000_000 / (CALL_RATE_OUT as u64 * 2));
-                        last_word = playing;
+                        // Silence is passed on only inside what is being said.
+                        if !speaking {
+                            continue;
+                        }
                         let mut frame = generation.to_le_bytes().to_vec();
                         frame.extend_from_slice(&pcm);
                         out.send(Message::binary(frame)).await.map_err(|_| "the device is gone".to_string())?;
@@ -321,7 +362,7 @@ pub(crate) async fn call(
             // The words of what was handed over have had time to come: it is asked.
             _ = async { match asking { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                 asking = None;
-                let text = std::mem::take(&mut turn).trim().to_string();
+                let text = tidy(&std::mem::take(&mut turn));
                 let ids = std::mem::take(&mut handed);
                 let Some(id) = ids.last().cloned() else { continue };
                 if text.is_empty() {
@@ -363,7 +404,16 @@ pub(crate) async fn call(
                 if !muted && last_sound.elapsed() > Duration::from_millis(200) {
                     send!(json!({ "type": "session.input_audio.append", "audio": B64.encode(up.push(&[0u8; CALL_RATE_IN as usize * 2 / 10])) }));
                 }
-                if asked.is_empty() && last_word.elapsed() > super::call::QUIET && Instant::now() > playing {
+                if speaking && voiced.elapsed() > PAUSE {
+                    speaking = false;
+                    if !says.is_empty() {
+                        let text = tidy(&std::mem::take(&mut says));
+                        tell(out, &CallHears::Caption { who: "sprite".into(), text, last: true }).await?;
+                    }
+                    let state = if asked.is_empty() { CallState::Listening } else { CallState::Thinking };
+                    tell(out, &CallHears::State { state, after_ms: None }).await?;
+                }
+                if asked.is_empty() && !speaking && last_word.elapsed() > super::call::QUIET {
                     break Ok(());
                 }
                 if checked.elapsed() > super::call::RECHECK {
@@ -397,6 +447,19 @@ mod tests {
         let mut pieces = up.push(&sound[..2]);
         pieces.extend(up.push(&sound[2..]));
         assert_eq!(pieces.len(), 12);
+    }
+
+    #[test]
+    fn what_was_heard_is_put_together_as_written() {
+        let mut whole = String::from(" for a walk.");
+        add(&mut whole, "Am");
+        add(&mut whole, " I");
+        add(&mut whole, "?");
+        assert_eq!(tidy(&whole), "for a walk. Am I?");
+        assert_eq!(
+            tidy(" Am I free on Saturday afternoon  ? I was thinking of going for a walk ."),
+            "Am I free on Saturday afternoon? I was thinking of going for a walk."
+        );
     }
 
     #[test]

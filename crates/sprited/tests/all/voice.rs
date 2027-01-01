@@ -267,6 +267,11 @@ async fn a_real_call_with_mistral() {
     assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-5-flash" }))).await.0, 200);
     let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": key }))).await;
     assert_eq!(status, 200, "{info}");
+    // With OPENAI_API_KEY as well, the call goes through GPT-Live.
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        let (status, now) = phone.send("PUT", "/v1/voice", Some(json!({ "provider": "openai", "openai_key": key }))).await;
+        assert_eq!(status, 200, "{now}");
+    }
 
     let began = std::time::Instant::now();
     let mut on = call(&phone, sprite.addr, &phone.device_id).await.unwrap();
@@ -349,6 +354,18 @@ async fn a_call_can_go_through_gpt_live() {
     assert_eq!(got.last(), Some(&Got::Sound(0, "Hello there.".into())));
     let chat: Chat = phone.get("/v1/chat").await;
     assert!(chat.messages.is_empty(), "{:?}", chat.messages);
+    assert!(got.contains(&sprite_said("Hello there.")), "{got:?}");
+    // It sends sound all the time; the box says when the voice has stopped.
+    until(&mut on, |g| {
+        matches!(
+            g,
+            Got::Told(CallHears::State {
+                state: CallState::Listening,
+                ..
+            })
+        )
+    })
+    .await;
 
     // A request is handed to the box, whole, though half its words came
     // after the handing over; it is asked in the conversation as if typed,
