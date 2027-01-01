@@ -163,9 +163,15 @@ async fn lives(mut socket: WebSocket, asked: Asked) {
                     let _ = socket
                         .send(say(json!({ "type": "session.output_transcript.delta", "delta": "Hello there." })))
                         .await;
+                    // The voice starts softly, as a real one does, and a mark of what
+                    // they said comes late, when it is already speaking.
+                    let _ = socket
+                        .send(say(json!({ "type": "session.output_audio.delta", "delta": B64.encode(live_sound("mm")) })))
+                        .await;
                     let _ = socket
                         .send(say(json!({ "type": "session.output_audio.delta", "delta": sound("Hello there.") })))
                         .await;
+                    let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": "?" }))).await;
                     continue;
                 }
                 let (first, rest) = said.split_at(said.len() / 2);

@@ -46,7 +46,9 @@ pub const SPOKEN: &str = "\n\nThey are talking with you in a call: what they sai
      Short, plain sentences, the answer first, and as a rule no more than three; they can ask for more. \
      No Markdown, no lists, no links, no emoji, nothing that only reads well on a screen. \
      Say figures the way people say them: times as \"half past three\" or \"three thirty\", amounts rounded unless the exact figure matters, dates as \"Friday the third\". \
-     The line you write before using tools is spoken too: make it a natural thing to say while they wait, such as \"Let me look at Friday.\" \
+     The line you write before using tools is spoken too, before you know how it turns out: make it a few words to fill the wait, \
+     such as \"Let me look at Friday.\" or \"One moment.\", with nothing of the answer in it. \
+     When the tools are done, say what came of it once: do not say again what you said while they waited. \
      When you show a card or a view, or something waits for their yes, say in one sentence what is on their screen now; do not read it out. \
      When a name or a number may have been misheard, say it back and ask.";
 

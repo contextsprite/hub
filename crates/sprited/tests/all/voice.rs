@@ -358,13 +358,17 @@ async fn a_call_can_go_through_gpt_live() {
 
     // Small talk it answers by itself, and none of it is kept.
     on.send(Message::binary(sprite_testkit::voice::live_sound("Hello."))).await.unwrap();
-    let got = until(&mut on, |g| matches!(g, Got::Sound(..))).await;
+    let got = until(&mut on, |g| matches!(g, Got::Sound(_, said) if said.contains("Hello"))).await;
     assert_eq!(got.last(), Some(&Got::Sound(0, "Hello there.".into())));
+    // The quiet start of the voice is not lost: it comes just before.
+    let quiet = String::from_utf8(sprite_testkit::voice::live_sound("mm")).unwrap();
+    assert_eq!(got.iter().rev().nth(1), Some(&Got::Sound(0, quiet)), "{got:?}");
     let chat: Chat = phone.get("/v1/chat").await;
     assert!(chat.messages.is_empty(), "{:?}", chat.messages);
     assert!(got.contains(&sprite_said("Hello there.")), "{got:?}");
     // It sends sound all the time; the box says when the voice has stopped.
-    until(&mut on, |g| {
+    // A mark that came late, with no word in it, is not them talking over the voice.
+    let got = until(&mut on, |g| {
         matches!(
             g,
             Got::Told(CallHears::State {
@@ -374,6 +378,7 @@ async fn a_call_can_go_through_gpt_live() {
         )
     })
     .await;
+    assert!(!got.iter().any(|g| matches!(g, Got::Told(CallHears::Cut { .. }))), "{got:?}");
 
     // A request is handed to the box, whole, though half its words came
     // after the handing over; it is asked in the conversation as if typed,
