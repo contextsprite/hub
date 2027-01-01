@@ -205,6 +205,11 @@ pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/chat/completions",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
+                if crate::checks_an_answer(&body) {
+                    let found = json!({ "promise": "", "wrong": "" }).to_string();
+                    let message = json!({ "role": "assistant", "content": found });
+                    return Json(json!({ "choices": [{ "index": 0, "finish_reason": "stop", "message": message }], "usage": {} })).into_response();
+                }
                 asked.lock().unwrap().push(body.clone());
                 assert_eq!(body["stream"], true, "an answer in a call is asked for as it is written");
                 let messages = body["messages"].as_array().unwrap();

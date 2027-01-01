@@ -35,6 +35,9 @@ async fn model(shared: Shared) -> std::net::SocketAddr {
             "/v1/messages",
             post(|State(shared): State<Shared>, Json(body): Json<Value>| async move {
                 let says = |text: &str| json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] });
+                if checks_an_answer(&body) {
+                    return (StatusCode::OK, Json(says(&json!({ "promise": "", "wrong": "" }).to_string())));
+                }
                 if body["output_config"]["format"].to_string().contains("\"title\"") {
                     let mut now = shared.lock().unwrap();
                     now.names.push(body.clone());

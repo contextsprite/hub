@@ -16,6 +16,7 @@ pub mod graph;
 pub mod heard;
 pub mod hub;
 pub mod keeper;
+pub mod learn;
 pub mod lease;
 pub mod machine;
 pub mod mcp;
@@ -277,6 +278,7 @@ pub async fn serve(config: Config, socket: Option<TcpListener>) -> Result<()> {
     sources::spawn(hub.clone());
     workflows::spawn(hub.clone());
     rounds::spawn(hub.clone());
+    learn::spawn(hub.clone());
     update::spawn(hub.clone());
     backup::spawn(hub.clone());
 

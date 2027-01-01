@@ -2107,6 +2107,68 @@ pub fn not_simple(w: &Workflow, replaces: &str) -> Vec<String> {
     why
 }
 
+/// How the reasons to wait for a yes begin that are told apart by it.
+const ACTS: &str = "it does things outside the box";
+const OFTEN: &str = "it would have started";
+
+/// Whether the box's own model wrote this workflow, in a conversation or
+/// by itself.
+pub fn own(store: &Store, w: &WorkflowInfo) -> bool {
+    match w.made_by.as_str() {
+        "sprite" => true,
+        "assistant" => w.written_by == crate::model::name(store) || crate::model::MODELS.contains(&w.written_by.as_str()),
+        _ => false,
+    }
+}
+
+/// Whether a workflow does what it does once and is over: it starts at a
+/// moment or right away, and nothing in it happens again and again.
+fn one_off(w: &Workflow) -> bool {
+    w.start.on.is_empty()
+        && w.start.every.is_none()
+        && (w.start.at.is_some() || w.start.now)
+        && w.states.values().all(|s| s.poll.is_none() && s.after.iter().all(|a| a.repeat.is_none()))
+}
+
+/// Each use of a tool that changes something, with what it is given.
+fn acts(hub: &Hub, w: &Workflow) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+        match v {
+            Value::Object(o) => {
+                if let Some(tool) = o.get("call").and_then(Value::as_str) {
+                    out.push((tool.to_string(), o.get("args").unwrap_or(&Value::Null).to_string()));
+                }
+                o.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    walk(&serde_json::to_value(&w.states).unwrap_or_default(), &mut all);
+    all.retain(|(tool, _)| tool_of(hub, tool).is_none_or(|(_, action)| action.approval != "never"));
+    all.into_iter().map(|(tool, args)| format!("{tool} {args}")).collect()
+}
+
+/// Whether a rewritten workflow reaches no further than the one before:
+/// it does nothing outside the box that one did not do just so, uses no
+/// other tools, reads no other kinds of things, has the model read
+/// nothing new, and is not started by more.
+pub fn no_wider(hub: &Hub, before: &Workflow, after: &Workflow) -> bool {
+    let within = |new: Vec<String>, old: Vec<String>| new.iter().all(|n| old.contains(n));
+    let kinds = |w: &Workflow| -> Vec<String> {
+        let read = w.connections.values().filter_map(|c| c.items.clone());
+        read.chain(w.events.values().filter_map(|e| e.item.clone())).collect()
+    };
+    within(acts(hub, after), acts(hub, before))
+        && within(after.tools(), before.tools())
+        && within(kinds(after), kinds(before))
+        && within(after.needs_model(), before.needs_model())
+        && within(after.start.with.clone(), before.start.with.clone())
+        && (after.start.on.is_empty() || !before.start.on.is_empty())
+        && (after.start.every.is_none() || after.start.every.as_ref().map(|e| &e.freq) == before.start.every.as_ref().map(|e| &e.freq))
+}
+
 /// The key the time of the last switch-on by the box itself is kept under.
 const BY_ITSELF_AT: &str = "wf_by_itself_at";
 
@@ -2180,7 +2242,7 @@ impl Hub {
                 .filter(|t| tool_of(self, t).is_some_and(|(_, action)| action.approval != "never"))
                 .collect();
             if !acting.is_empty() {
-                info.needs_yes.push(format!("it does things outside the box ({})", acting.join(", ")));
+                info.needs_yes.push(format!("{ACTS} ({})", acting.join(", ")));
             }
             if !info.needs_model.is_empty() {
                 info.needs_yes.push("it has the model read what comes in".into());
@@ -2202,7 +2264,7 @@ impl Hub {
             };
             if lately > days {
                 info.needs_yes.push(format!(
-                    "it would have started {lately} times in the last {}",
+                    "{OFTEN} {lately} times in the last {}",
                     if days == 1 { "day".into() } else { format!("{days} days") }
                 ));
             }
@@ -2279,7 +2341,27 @@ impl Hub {
         let id = new_id("wf");
         store.workflow_propose(&id, &serde_json::to_string(&w)?, made, replaces)?;
         let info = self.workflow_info(store, &id)?.ok_or_else(|| anyhow!("the workflow was not kept"))?;
-        if info.needs_yes.is_empty() {
+        // One of Sprite's own, put right without reaching any further:
+        // it is rewritten where it is, and the version before is kept.
+        if made.own
+            && !info.needs_yes.iter().any(|why| why.starts_with(OFTEN))
+            && let Some(earlier) = all.iter().find(|o| o.id == replaces && !o.waiting && own(store, o))
+            && let Ok(before) = parse(&earlier.def)
+            && no_wider(self, &before, &w)
+        {
+            store.workflow_remove(&id)?;
+            return self.workflow_rewrite(person_id, store, earlier, &before, &w, made.reason);
+        }
+        // What the person told Sprite to do once needs no second yes.
+        // What the plugin itself asks about, such as a lock, still asks
+        // when its time comes.
+        let told = made.ordered
+            && one_off(&w)
+            && info.needs_yes.iter().all(|why| why.starts_with(ACTS))
+            && w.tools()
+                .iter()
+                .all(|t| tool_of(self, t).is_some_and(|(_, action)| matches!(action.approval.as_str(), "never" | "some")));
+        if info.needs_yes.is_empty() || told {
             // Nothing in it calls for the person's yes: it is on at once,
             // and they hear of it.
             let _ = store.set_meta(&format!("wf_next:{id}"), "");
@@ -2310,6 +2392,62 @@ impl Hub {
             &format!("agent:{by}"),
         )?;
         Ok(info)
+    }
+
+    /// Put a new version in a workflow's place, and tell the person. What
+    /// is under way goes on as it began, unless it was to happen once: then
+    /// the new one is instead of it.
+    fn workflow_rewrite(&self, person_id: &str, store: &Store, info: &WorkflowInfo, before: &Workflow, w: &Workflow, reason: &str) -> Result<WorkflowInfo> {
+        if one_off(before) {
+            for (mut run, data) in store.runs_active()?.into_iter().filter(|(r, _)| r.workflow_id == info.id) {
+                end(&mut run, "stopped", "The workflow was written anew.");
+                take_back(store, &data)?;
+                store.run_save(&run, &data)?;
+            }
+        }
+        store.workflow_put(&info.id, &serde_json::to_string(w)?)?;
+        let _ = store.set_meta(&format!("wf_next:{}", info.id), "");
+        let why = match reason.trim().trim_end_matches('.') {
+            "" => String::new(),
+            why => format!(" {why}."),
+        };
+        self.tell(
+            person_id,
+            store,
+            "Sprite changed a workflow of its own",
+            &format!(
+                "“{}” works differently now.{why} Tell Sprite to put it back if you liked it better before.",
+                w.name
+            ),
+            "sprite",
+        )?;
+        self.workflow_info(store, &info.id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
+    }
+
+    /// Put a workflow of Sprite's own back to the version before this one,
+    /// on the person's word.
+    pub fn workflow_back(&self, store: &Store, id: &str) -> Result<WorkflowInfo> {
+        let info = store
+            .workflows()?
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or_else(|| anyhow!("there is no workflow {id}"))?;
+        if !own(store, &info) {
+            bail!("this one is not yours to change");
+        }
+        let before = match info.version {
+            0 | 1 => None,
+            v => store.workflow_version(id, v - 1)?,
+        };
+        let Some(before) = before else { bail!("there is no version before this one") };
+        // A time that has passed would start it again at once.
+        if parse(&serde_json::from_str(&before)?).is_ok_and(|w| one_off(&w)) {
+            bail!("it was to happen once, so there is nothing to go back to; write a new one");
+        }
+        store.workflow_put(id, &before)?;
+        let _ = store.set_meta(&format!("wf_next:{id}"), "");
+        self.bump();
+        self.workflow_info(store, id)?.ok_or_else(|| anyhow!("the workflow was not kept"))
     }
 
     /// The box switches a suggested workflow on by itself, without the

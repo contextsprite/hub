@@ -472,9 +472,17 @@ pub fn text_of(result: &CallToolResult) -> String {
         .join("\n")
 }
 
-/// Whether a model is asked to name a conversation. The box does that
-/// beside everything else after an answer, so a stand-in model leaves it
-/// out of what it was asked.
+/// Whether a model is asked to name a conversation, or to look at an
+/// answer before it goes out. The box does that beside everything else
+/// around an answer, so a stand-in model leaves it out of what it was asked.
 pub fn names_a_conversation(body: &Value) -> bool {
-    body["output_config"]["format"]["schema"]["properties"]["title"].is_object()
+    body["output_config"]["format"]["schema"]["properties"]["title"].is_object() || checks_an_answer(body)
+}
+
+/// Whether a model is asked to look at an answer before it goes out.
+pub fn checks_an_answer(body: &Value) -> bool {
+    let mistral = &body["response_format"]["json_schema"]["schema"];
+    [&body["output_config"]["format"]["schema"], mistral]
+        .iter()
+        .any(|s| s["properties"]["promise"].is_object())
 }
