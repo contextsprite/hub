@@ -21,7 +21,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 let turns = body["messages"].as_array().map_or(0, Vec::len);
                 if turns == 1 {
                     return Json(json!({ "usage": { "input_tokens": 20, "output_tokens": 7, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100 }, "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": "use_1", "name": "schema", "input": {} }] }));

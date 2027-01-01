@@ -38,7 +38,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
                 if let Some(back) = last["content"][0]["content"].as_str() {
                     return Json(says(back));

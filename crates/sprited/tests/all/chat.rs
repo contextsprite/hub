@@ -35,7 +35,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/chat/completions",
             post(|State(asked): State<Asked>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer m-key") {
                     return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Unauthorized" })));
                 }
@@ -52,7 +54,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 let messages = body["messages"].as_array().cloned().unwrap_or_default();
                 let last = messages.last().cloned().unwrap_or_default();
                 // What the person said last, also while tools go back and forth.
