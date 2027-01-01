@@ -821,12 +821,16 @@ mod tests {
     /// A model that tells the person when it is shown an overdue invoice,
     /// and otherwise only says what it looked at. Shown "Model down", it
     /// fails as a service that is down does.
+    use sprite_testkit::names_a_conversation;
+
     async fn model(asked: Asked) -> std::net::SocketAddr {
         let app = Router::new()
             .route(
                 "/v1/messages",
                 post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                    asked.lock().unwrap().push(body.clone());
+                    if !names_a_conversation(&body) {
+                        asked.lock().unwrap().push(body.clone());
+                    }
                     if body["messages"][0]["content"].as_str().is_some_and(|shown| shown.contains("Model down")) {
                         return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
                     }
@@ -1158,7 +1162,9 @@ mod tests {
             .route(
                 "/v1/messages",
                 post(|State((asked, script)): State<(Asked, Script)>, Json(body): Json<Value>| async move {
-                    asked.lock().unwrap().push(body.clone());
+                    if !names_a_conversation(&body) {
+                        asked.lock().unwrap().push(body.clone());
+                    }
                     let last = body["messages"].as_array().and_then(|m| m.last().cloned()).unwrap_or_default();
                     let usage = json!({ "input_tokens": 10, "output_tokens": 5 });
                     let next = if last["content"][0]["type"] == "tool_result" {

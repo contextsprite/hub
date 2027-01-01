@@ -598,6 +598,10 @@ impl Store {
                 conn.execute("UPDATE threads SET seen = (SELECT max(seq) FROM chat WHERE thread = '') WHERE id = ''", [])?;
             }
         }
+        // And before they were given a name of their own.
+        if conn.prepare("SELECT named FROM threads LIMIT 0").is_err() {
+            conn.execute_batch("ALTER TABLE threads ADD COLUMN named INTEGER NOT NULL DEFAULT 0;")?;
+        }
         for column in ["request TEXT", "images INTEGER", "truncated INTEGER", "counts TEXT", "lookup TEXT"] {
             let name = column.split_whitespace().next().unwrap();
             if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('model_calls') WHERE name=?)", [name], |r| {
@@ -2049,6 +2053,38 @@ impl Store {
         let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
         self.db()
             .execute("UPDATE threads SET title = ?2 WHERE id = ?1 AND title = ''", rusqlite::params![id, title])?;
+        Ok(())
+    }
+
+    /// The conversations whose name can be better than it is, `thread`
+    /// first and then the latest others, each with how often it was named.
+    /// One is named when it was answered, and once more when the person
+    /// said a third thing, which may be what it is about.
+    pub fn threads_to_name(&self, thread: &str, most: usize) -> Result<Vec<(String, u32)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT t.id, t.named FROM threads t WHERE t.id <> '' AND t.archived = 0 AND t.card = ''
+               AND EXISTS (SELECT 1 FROM chat c WHERE c.thread = t.id AND c.who = 'sprite' AND c.state = '')
+               AND (t.named = 0 OR (t.named = 1 AND (SELECT count(*) FROM chat c WHERE c.thread = t.id AND c.who = 'you') >= 3))
+             ORDER BY t.id = ?1 DESC, (SELECT max(seq) FROM chat c WHERE c.thread = t.id) DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![thread, most as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Name a conversation that was named `was` times before; an empty
+    /// name leaves the one it has.
+    pub fn thread_name(&self, id: &str, was: u32, name: &str) -> Result<()> {
+        // With three things said already, this is the name it keeps.
+        let n = self.db().execute(
+            "UPDATE threads SET title = CASE WHEN ?3 = '' THEN title ELSE ?3 END,
+                    named = CASE WHEN (SELECT count(*) FROM chat c WHERE c.thread = ?1 AND c.who = 'you') >= 3 THEN 2 ELSE 1 END
+             WHERE id = ?1 AND named = ?2",
+            rusqlite::params![id, was, name],
+        )?;
+        if n > 0 {
+            self.changed("chat", "", "update");
+        }
         Ok(())
     }
 
