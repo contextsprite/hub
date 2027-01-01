@@ -24,6 +24,8 @@ use crate::store::Store;
 pub(crate) const MOST_FRAME: usize = CALL_RATE_IN as usize * 2 * 2;
 /// A call in which nothing is said for this long is ended.
 pub(crate) const QUIET: Duration = Duration::from_secs(300);
+/// For how long the voice stays soft when a sound of theirs neither became words nor ended.
+const LOWERED: Duration = Duration::from_secs(3);
 /// How often the box looks whether the device may still call.
 pub(crate) const RECHECK: Duration = Duration::from_secs(5);
 
@@ -151,10 +153,13 @@ async fn call(
     let mut last_word = Instant::now();
     let mut checked = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // Since when the voice goes on softly, because the person may be starting to talk.
+    let mut lowered: Option<Instant> = None;
 
     // Stop the voice: the device drops what it has, the rest of the answer is not spoken.
     macro_rules! cut {
         () => {{
+            lowered = None;
             generation += 1;
             voice.out = None;
             voice.saying = 0;
@@ -221,13 +226,20 @@ async fn call(
                     Some(Err(why)) => break Err(why),
                     Some(Ok(mistral::Heard::Start)) => {
                         last_word = Instant::now();
-                        // They go on, or talk over the voice.
+                        // They go on, or talk over the voice. A sound alone may be
+                        // a cough or the voice itself: the voice goes on, softly,
+                        // until there are words.
                         closing = None;
-                        if voice.saying > 0 || Instant::now() < playing {
-                            cut!();
+                        if lowered.is_none() && (voice.saying > 0 || Instant::now() < playing) {
+                            lowered = Some(Instant::now());
+                            tell(out, &CallHears::Lower { on: true }).await?;
                         }
                     }
                     Some(Ok(mistral::Heard::Words(words))) => {
+                        // Words over the voice: they have taken over.
+                        if words.contains(char::is_alphanumeric) && (voice.saying > 0 || Instant::now() < playing) {
+                            cut!();
+                        }
                         last_word = Instant::now();
                         turn.push_str(&words);
                         tell(out, &CallHears::Caption { who: "you".into(), text: turn.trim().to_string(), last: false }).await?;
@@ -247,6 +259,10 @@ async fn call(
                 closing = None;
                 let text = std::mem::take(&mut turn).trim().to_string();
                 if text.is_empty() {
+                    // It was no word: the voice is at its full loudness again.
+                    if lowered.take().is_some() {
+                        tell(out, &CallHears::Lower { on: false }).await?;
+                    }
                     continue;
                 }
                 tell(out, &CallHears::Caption { who: "you".into(), text: text.clone(), last: true }).await?;
@@ -326,6 +342,11 @@ async fn call(
                 // hears silence: that is how it knows a turn has ended.
                 if last_sound.elapsed() > Duration::from_millis(200) {
                     mistral::sound(&mut hears, &[0u8; CALL_RATE_IN as usize * 2 / 10]).await?;
+                }
+                // No word came of it, and no end either.
+                if lowered.is_some_and(|since| since.elapsed() > LOWERED) {
+                    lowered = None;
+                    tell(out, &CallHears::Lower { on: false }).await?;
                 }
                 if waiting == 0 && last_word.elapsed() > QUIET && Instant::now() > playing {
                     break Ok(());

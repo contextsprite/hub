@@ -42,6 +42,10 @@ const SETTLE: Duration = Duration::from_millis(350);
 const VOICED: u16 = 300;
 /// The voice counts as having stopped when it has been silent this long.
 const PAUSE: Duration = Duration::from_millis(700);
+/// For how long words of theirs over the voice only lower it, before it is stopped.
+const OVER: Duration = Duration::from_millis(500);
+/// How long after their last word the voice is at its full loudness again.
+const AGAIN: Duration = Duration::from_secs(1);
 
 const INSTRUCTIONS: &str = "You are the voice of Sprite, an assistant that lives on this person's own box at home. \
      You hear them and speak to them; the box does the work. \
@@ -260,8 +264,13 @@ pub(crate) async fn call(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
     let mut lead: Option<Vec<u8>> = None;
+    // Since when the voice goes on softly, because the person may be talking
+    // over it, and when the last word of theirs came since.
+    let mut lowered: Option<Instant> = None;
+    let mut word_at = Instant::now();
     macro_rules! cut {
         () => {{
+            lowered = None;
             generation += 1;
             speaking = false;
             lead = None;
@@ -321,9 +330,19 @@ pub(crate) async fn call(
                         last_word = Instant::now();
                         stopped = Some(Instant::now());
                         deaf = false;
-                        // They talk over the voice: what the device still has is dropped.
+                        // Words while the voice speaks: the last of what they said
+                        // before, written down late, or they talk over it. The voice
+                        // goes on softly, and is stopped when they keep talking.
                         if speaking && word {
-                            cut!();
+                            word_at = Instant::now();
+                            match lowered {
+                                None => {
+                                    lowered = Some(word_at);
+                                    tell(out, &CallHears::Lower { on: true }).await?;
+                                }
+                                Some(since) if since.elapsed() >= OVER => cut!(),
+                                Some(_) => {}
+                            }
                         }
                         says.clear();
                         add(&mut turn, event["delta"].as_str().unwrap_or(""));
@@ -437,6 +456,11 @@ pub(crate) async fn call(
                 // It wants sound all the time, silence too.
                 if !muted && last_sound.elapsed() > Duration::from_millis(200) {
                     send!(json!({ "type": "session.input_audio.append", "audio": B64.encode(up.push(&[0u8; CALL_RATE_IN as usize * 2 / 10])) }));
+                }
+                // They did not go on, or the voice is done: it is at its full loudness again.
+                if lowered.is_some() && (word_at.elapsed() > AGAIN || (speaking && voiced.elapsed() > PAUSE)) {
+                    lowered = None;
+                    tell(out, &CallHears::Lower { on: false }).await?;
                 }
                 if speaking && voiced.elapsed() > PAUSE {
                     speaking = false;
