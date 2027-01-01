@@ -334,6 +334,14 @@ async fn a_call_can_go_through_gpt_live() {
     assert_eq!(now, json!({ "provider": "mistral", "openai": false }));
     assert_eq!(phone.send("PUT", "/v1/voice", Some(json!({ "provider": "openai" }))).await.0, 400);
     assert_eq!(phone.send("PUT", "/v1/voice", Some(json!({ "provider": "whisper" }))).await.0, 400);
+    // A key OpenAI does not take is not kept.
+    let (status, why) = phone
+        .send("PUT", "/v1/voice", Some(json!({ "provider": "openai", "openai_key": "wrong" })))
+        .await;
+    assert_eq!(status, 400, "{why}");
+    assert!(why.to_string().contains("does not accept"), "{why}");
+    let (_, now) = phone.send("GET", "/v1/voice/info", None).await;
+    assert_eq!(now["openai"], false, "{now}");
     let (status, now) = phone
         .send("PUT", "/v1/voice", Some(json!({ "provider": "openai", "openai_key": "o-key" })))
         .await;

@@ -71,6 +71,23 @@ fn base() -> String {
         .replacen("http", "ws", 1)
 }
 
+/// Whether OpenAI takes this key, asked before the box keeps it.
+pub(crate) async fn accepts(http: &reqwest::Client, key: &str) -> Result<(), String> {
+    let at = std::env::var("SPRITE_OPENAI_URL").ok().filter(|u| !u.is_empty()).unwrap_or(API.into());
+    let answer = http
+        .get(format!("{at}/v1/models"))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| "OpenAI could not be reached to try the key. Try again in a moment.".to_string())?;
+    match answer.status().as_u16() {
+        200..=299 => Ok(()),
+        401 | 403 => Err("OpenAI does not accept that key.".into()),
+        other => Err(format!("OpenAI could not try the key just now (it answered {other}).")),
+    }
+}
+
 /// The microphone's sound at the rate GPT-Live speaks at: three samples for every two.
 #[derive(Default)]
 pub(crate) struct Up {

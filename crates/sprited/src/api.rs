@@ -1200,8 +1200,13 @@ async fn voice_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, header
     let device = authed(&hub, &method, &uri, &headers, &body)?;
     let store = store_for(&hub, &device)?;
     let set: VoiceSet = parse(&body)?;
+    // A key is kept only if OpenAI takes it; an empty one takes the key away.
     if let Some(key) = &set.openai_key {
-        store.set_meta(openai::KEY, key.trim())?;
+        let key = key.trim();
+        if !key.is_empty() {
+            openai::accepts(&hub.http, key).await.map_err(ApiErr::bad)?;
+        }
+        store.set_meta(openai::KEY, key)?;
     }
     let has = openai::key(&store).is_ok();
     match set.provider.as_deref() {

@@ -249,6 +249,15 @@ pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
             }),
         )
         .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer o-key") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                axum::Json(serde_json::json!({ "data": [] })).into_response()
+            }),
+        )
+        .route(
             "/v1/live/sessions",
             get(|State(asked): State<Asked>, headers: HeaderMap, upgrade: WebSocketUpgrade| async move {
                 if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer o-key") {
