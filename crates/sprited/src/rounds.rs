@@ -1167,7 +1167,8 @@ mod tests {
                     }
                     let last = body["messages"].as_array().and_then(|m| m.last().cloned()).unwrap_or_default();
                     let usage = json!({ "input_tokens": 10, "output_tokens": 5 });
-                    let next = if last["content"][0]["type"] == "tool_result" {
+                    // Naming a conversation comes when it comes: it takes none of what was laid out for a round.
+                    let next = if last["content"][0]["type"] == "tool_result" || names_a_conversation(&body) {
                         None
                     } else {
                         let mut script = script.lock().unwrap();
@@ -1561,6 +1562,15 @@ mod tests {
         assert!(crate::suggestions::is(&threads[0].card));
         assert_eq!(store.decisions(1).unwrap()[0].thread, threads[0].id);
         assert_eq!(store.notices(10).unwrap().len(), notices);
+        // The conversation is answered beside the test: wait for that answer,
+        // so it takes nothing of what is laid out for the rounds below.
+        for _ in 0..200 {
+            let said = store.chat(&threads[0].id, 0, 10).unwrap();
+            if said.len() > 2 && said.last().is_some_and(|m| m.from == "sprite" && m.state != "thinking") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         // No: put away, and the next round's prompt lists it as refused beside the accepted ones.
         crate::suggestions::answer(&hub, &person, &store, &id("Order the weekly shopping"), "no").unwrap();
