@@ -217,3 +217,66 @@ async fn a_person_talks_with_their_box_out_loud() {
     assert_eq!(chat.messages.iter().filter(|m| m.from == "you").count(), 3);
     sprite.stop();
 }
+
+/// A whole call against Mistral itself, for trying by hand: it costs a
+/// little and needs a key. `SPRITE_TEST_SPEECH` is a file of what the
+/// person says (16-bit mono at 16 kHz); what the voice answers is written
+/// to `SPRITE_TEST_OUT` (16-bit mono at 24 kHz).
+///
+/// MISTRAL_API_KEY=… SPRITE_TEST_SPEECH=said16.pcm SPRITE_TEST_OUT=answer.pcm \
+///   cargo test -p sprited --test all voice::a_real_call -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_real_call_with_mistral() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let key = std::env::var("MISTRAL_API_KEY").expect("MISTRAL_API_KEY");
+    let speech = std::fs::read(std::env::var("SPRITE_TEST_SPEECH").expect("SPRITE_TEST_SPEECH")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sprite = BoxProc::start(SPRITED, &dir.path().join("data")).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-5-flash" }))).await.0, 200);
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": key }))).await;
+    assert_eq!(status, 200, "{info}");
+
+    let began = std::time::Instant::now();
+    let mut on = call(&phone, sprite.addr, &phone.device_id).await.unwrap();
+    println!("{:>6} ms  the call is on", began.elapsed().as_millis());
+    // Said at the pace of speech, 20 ms at a time; then the device is quiet.
+    for frame in speech.chunks(640) {
+        on.send(Message::binary(frame.to_vec())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stopped = std::time::Instant::now();
+    println!("the person stopped talking; times below count from here");
+    let mut sound = Vec::new();
+    let mut first = None;
+    loop {
+        // The answer is over when nothing has come for a while after the voice began.
+        let wait = if first.is_some() { 6 } else { 60 };
+        let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(wait), on.next()).await else {
+            break;
+        };
+        let at = stopped.elapsed().as_millis();
+        match message {
+            Message::Text(text) => println!("{at:>6} ms  {text}"),
+            Message::Binary(frame) => {
+                if first.is_none() {
+                    first = Some(at);
+                    println!("{at:>6} ms  the first sound, {} bytes", frame.len() - 4);
+                }
+                sound.extend_from_slice(&frame[4..]);
+            }
+            _ => {}
+        }
+    }
+    println!("the voice: {:.1} s of sound, first after {:?} ms", sound.len() as f32 / 48_000.0, first);
+    if let Ok(out) = std::env::var("SPRITE_TEST_OUT") {
+        std::fs::write(out, &sound).unwrap();
+    }
+    let chat: Chat = phone.get("/v1/chat").await;
+    for message in &chat.messages {
+        println!("{}: {}", message.from, message.text);
+    }
+    assert!(first.is_some(), "the voice answered");
+    sprite.stop();
+}

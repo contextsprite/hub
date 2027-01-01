@@ -57,14 +57,19 @@ struct Voice {
 }
 
 impl Voice {
+    /// Have the voice ready. Gives the side to listen on when it had to be opened.
+    async fn open(&mut self) -> Result<Option<mistral::In>, String> {
+        if self.out.is_some() {
+            return Ok(None);
+        }
+        let (out, from) = mistral::speaker(&self.key, &self.name).await?;
+        self.out = Some(out);
+        Ok(Some(from))
+    }
+
     /// Say a phrase. Gives the side to listen on when it had to be opened.
     async fn say(&mut self, phrase: &str) -> Result<Option<mistral::In>, String> {
-        let mut opened = None;
-        if self.out.is_none() {
-            let (out, from) = mistral::speaker(&self.key, &self.name).await?;
-            self.out = Some(out);
-            opened = Some(from);
-        }
+        let opened = self.open().await?;
         mistral::say(self.out.as_mut().expect("just opened"), phrase).await?;
         self.saying += 1;
         Ok(opened)
@@ -223,7 +228,10 @@ async fn call(
                     }
                     Some(Ok(mistral::Heard::End)) => {
                         stopped = Some(Instant::now());
-                        closing = Some(tokio::time::Instant::now() + Duration::from_millis(mistral::DELAY_MS + 80));
+                        // The last words may still be on their way. When what came
+                        // ends like a sentence, they are all there: it is not waited for.
+                        let whole = turn.trim_end().ends_with(['.', '?', '!']);
+                        closing = Some(tokio::time::Instant::now() + Duration::from_millis(if whole { 0 } else { mistral::DELAY_MS + 80 }));
                     }
                     None => {}
                 }
@@ -240,6 +248,10 @@ async fn call(
                     Ok(_) => {
                         waiting += 1;
                         tell(out, &CallHears::State { state: CallState::Thinking, after_ms: None }).await?;
+                        // The voice is opened while the model thinks, not when it has something to say.
+                        if let Some(opened) = voice.open().await? {
+                            spoken = Some(opened);
+                        }
                     }
                     Err(why) => speak!(crate::chat::sentence(&why)),
                 }

@@ -27,19 +27,14 @@ pub type Ear = tokio::sync::mpsc::UnboundedSender<Spoken>;
 const MODEL: &str = "voice_model";
 
 /// The model that answers in a call: the one the person chose for it,
-/// else the quick one of the maker whose key the box has.
+/// else Mistral's quick one, whatever model they chat with. A call needs
+/// Mistral's key for the voice, so that one can always be asked.
 pub fn model(store: &Store) -> String {
     let chosen = store.meta(MODEL).ok().flatten().unwrap_or_default();
-    if crate::model::usable(store, &chosen) {
-        return chosen;
-    }
-    let usual = crate::model::name(store);
-    let quick = if usual.starts_with("mistral") {
-        "mistral-5-flash"
-    } else {
-        "claude-haiku-5-5"
-    };
-    if crate::model::usable(store, quick) { quick.to_string() } else { usual }
+    [chosen.as_str(), "mistral-5-flash"]
+        .into_iter()
+        .find(|m| crate::model::usable(store, m))
+        .map_or_else(|| crate::model::name(store), str::to_string)
 }
 
 /// What the model is told when its answer is spoken.

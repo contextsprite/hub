@@ -82,6 +82,8 @@ async fn speaks(mut socket: WebSocket) {
             "session.update" => {
                 assert!(first);
                 assert_eq!(event["session"]["response_format"], "pcm");
+                // The real one refuses a language: "language is not supported for this model."
+                assert!(event["session"].get("language").is_none());
             }
             "input_text.append" => text.push_str(event["text"].as_str().unwrap()),
             "input_text.flush" => {
@@ -89,6 +91,16 @@ async fn speaks(mut socket: WebSocket) {
                 if String::from_utf8_lossy(&sound).contains("story") {
                     sound.resize(24_000 * 2 * 2, b' ');
                 }
+                if sound.len() % 2 == 1 {
+                    sound.push(b' ');
+                }
+                // As Mistral sends it: each 16-bit sample as a 32-bit float.
+                let sound: Vec<u8> = sound
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|pair| (i16::from_le_bytes(*pair) as f32 / i16::MAX as f32).to_le_bytes())
+                    .collect();
                 let _ = socket
                     .send(Ws::text(json!({ "type": "speech.audio.delta", "audio_data": B64.encode(&sound) }).to_string()))
                     .await;

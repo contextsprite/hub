@@ -81,9 +81,10 @@ pub async fn listen(key: &str) -> Result<(Out, In), String> {
     open("/v1/audio/transcriptions/realtime", LISTENS, key, session).await
 }
 
-/// Start a voice that speaks what it is given, as plain samples.
+/// Start a voice that speaks what it is given, as plain samples. It takes
+/// no language: it speaks the language of the text.
 pub async fn speaker(key: &str, voice: &str) -> Result<(Out, In), String> {
-    let mut session = json!({ "language": "en", "streaming_mode": "responsive", "response_format": "pcm" });
+    let mut session = json!({ "streaming_mode": "responsive", "response_format": "pcm" });
     if !voice.is_empty() {
         session["voice"] = json!(voice);
     }
@@ -126,11 +127,24 @@ pub fn heard(message: &str) -> Option<Result<Heard, String>> {
     }
 }
 
+/// Mistral's plain samples are 32-bit floats, little-endian, mono at
+/// 24 kHz (found by trying, 2027-01-01). A call carries 16-bit ones.
+fn sixteen(floats: &[u8]) -> Vec<u8> {
+    floats
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|sample| ((f32::from_le_bytes(*sample).clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16).to_le_bytes())
+        .collect()
+}
+
 /// What a message from the speaking side means.
 pub fn voiced(message: &str) -> Option<Result<Voiced, String>> {
     let event: Value = serde_json::from_str(message).ok()?;
     match event["type"].as_str()? {
-        "speech.audio.delta" => Some(Ok(Voiced::Sound(B64.decode(event["audio_data"].as_str().unwrap_or("")).unwrap_or_default()))),
+        "speech.audio.delta" => Some(Ok(Voiced::Sound(sixteen(
+            &B64.decode(event["audio_data"].as_str().unwrap_or("")).unwrap_or_default(),
+        )))),
         "speech.audio.done" => Some(Ok(Voiced::Done)),
         "error" => Some(Err(failed(&event))),
         _ => None,
