@@ -2558,11 +2558,13 @@ impl Hub {
         let w = engine.def(&run.workflow_id, run.version).ok_or_else(|| anyhow!("its workflow is gone"))?;
         let mut data: Data = serde_json::from_str(&data).unwrap_or_default();
         engine.reply(&w, &mut run, &mut data, word.trim().to_lowercase().as_str(), picked)?;
-        engine.save(&run, &data)?;
+        // Looked up before the run is saved: once it has ended, what it
+        // asked is listed without its choices.
         let asked = store
             .notices_all(500)?
             .into_iter()
             .find(|(n, done)| !done && n.run == run.id && !n.choices.is_empty());
+        engine.save(&run, &data)?;
         if let Some((n, _)) = asked {
             let names: Vec<&str> = n.picks.iter().filter(|p| picked.contains(&p.id)).map(|p| p.name.as_str()).collect();
             let word = if names.is_empty() { word.trim().to_string() } else { names.join(", ") };

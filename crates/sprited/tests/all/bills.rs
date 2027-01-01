@@ -58,7 +58,9 @@ async fn model(asked: Asked, due: String) -> std::net::SocketAddr {
                         return Err(StatusCode::UNAUTHORIZED);
                     }
                     let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
-                    asked.lock().unwrap().push(body.clone());
+                    if !names_a_conversation(&body) {
+                        asked.lock().unwrap().push(body.clone());
+                    }
                     let answer = if prompt.contains("The Shop") {
                         json!({ "fits": false, "payee": null, "amount": null, "currency": null, "due": null, "reference": null, "link": null, "collected": null })
                     } else {

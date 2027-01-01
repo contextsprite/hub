@@ -471,3 +471,10 @@ pub fn text_of(result: &CallToolResult) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// Whether a model is asked to name a conversation. The box does that
+/// beside everything else after an answer, so a stand-in model leaves it
+/// out of what it was asked.
+pub fn names_a_conversation(body: &Value) -> bool {
+    body["output_config"]["format"]["schema"]["properties"]["title"].is_object()
+}

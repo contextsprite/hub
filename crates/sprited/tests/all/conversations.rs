@@ -19,6 +19,8 @@ struct Model {
     talks: Vec<Value>,
     /// What it was asked to make notes of.
     notes: Vec<Value>,
+    /// What it was asked to name.
+    names: Vec<Value>,
     /// It cannot make notes.
     no_notes: bool,
     /// It takes very long over them.
@@ -33,6 +35,16 @@ async fn model(shared: Shared) -> std::net::SocketAddr {
             "/v1/messages",
             post(|State(shared): State<Shared>, Json(body): Json<Value>| async move {
                 let says = |text: &str| json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] });
+                if body["output_config"]["format"].to_string().contains("\"title\"") {
+                    let mut now = shared.lock().unwrap();
+                    now.names.push(body.clone());
+                    let name = if now.names.len() == 1 {
+                        "\"Blue bicycle repair.\""
+                    } else {
+                        "Selling the blue bicycle"
+                    };
+                    return (StatusCode::OK, Json(says(&json!({ "title": name }).to_string())));
+                }
                 if body["output_config"]["format"].is_object() && shared.lock().unwrap().slow_notes {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
@@ -307,4 +319,72 @@ async fn reading_back_can_be_stopped() {
     assert_eq!(phone.post::<Value>(&stop, json!({})).await["stopped"], true);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(answered(&phone, &thread).await["text"], "Fine.");
+}
+
+/// What is asked by a workflow is in what was done too, also when the
+/// answer was the last thing the run waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_ends_a_workflow_is_in_what_was_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_sprite, phone, _) = a_box(dir.path()).await;
+    let _: Value = phone
+        .post(
+            "/v1/workflows",
+            json!({ "name": "Did it arrive?", "start": { "now": true }, "events": { "yes": { "reply": "yes" } }, "initial": "ASK", "states": {
+                "ASK": { "entry": [{ "tell": "Did it arrive?", "text": "Tell me.", "choices": ["yes"] }], "on": [{ "event": "yes", "target": "END" }], "stale": { "after": "2d", "target": "END" } },
+                "END": { "final": true } } }),
+        )
+        .await;
+    let mut id = String::new();
+    for _ in 0..100 {
+        let mind: Value = phone.get("/v1/mind").await;
+        let all = mind["things"].as_array().unwrap().iter().chain(mind["missing"].as_array().unwrap());
+        if let Some(t) = all.into_iter().find(|t| t["line"] == "Did it arrive?") {
+            id = t["id"].as_str().unwrap().into();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!id.is_empty(), "nothing was asked");
+    let _: Value = phone.post(&format!("/v1/mind/{id}"), json!({ "word": "yes" })).await;
+    let done: Vec<Value> = phone.get("/v1/done").await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(
+        (&done[0]["line"], &done[0]["word"], &done[0]["undo"]),
+        (&json!("Did it arrive?"), &json!("yes"), &json!(false))
+    );
+}
+
+/// A conversation has a short name of its own once it was answered, not
+/// the person's whole message, and is looked at once more when it went on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_gets_a_proper_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_sprite, phone, shared) = a_box(dir.path()).await;
+    let thread = opened(&phone).await;
+    let named = async |name: &str| {
+        for _ in 0..200 {
+            if listed(&phone).await[0]["title"] == name {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("not {name:?}: {:?}", listed(&phone).await);
+    };
+    say(
+        &phone,
+        &thread,
+        "Hello, so my bicycle, the blue one, needs a new chain, where could I have that done?",
+    )
+    .await;
+    named("Blue bicycle repair").await;
+    say(&phone, &thread, "Or I could sell it").await;
+    say(&phone, &thread, "Yes, let us sell it").await;
+    named("Selling the blue bicycle").await;
+    assert!(shared.lock().unwrap().names[1].to_string().contains("let us sell it"));
+    // Then it stays what it is called.
+    say(&phone, &thread, "What is it worth?").await;
+    say(&phone, &thread, "And with the pump?").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(shared.lock().unwrap().names.len(), 2);
 }

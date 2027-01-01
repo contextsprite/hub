@@ -29,7 +29,9 @@ async fn model(asked: Asked) -> std::net::SocketAddr {
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
                 let back = last["content"][0]["content"].as_str().unwrap_or("").to_string();
                 let helper = body["system"].as_str().unwrap_or("").starts_with("You drive a web browser");
@@ -257,7 +259,9 @@ async fn what_was_read_before_the_browser_stopped_is_not_lost() {
         .route(
             "/v1/messages",
             post(|State(asked): State<Asked>, Json(body): Json<Value>| async move {
-                asked.lock().unwrap().push(body.clone());
+                if !names_a_conversation(&body) {
+                    asked.lock().unwrap().push(body.clone());
+                }
                 let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
                 Json(if body["system"].as_str().unwrap_or("").starts_with("You drive a web browser") {
                     if last.contains("The browser is closed") {
