@@ -122,7 +122,7 @@ fn base() -> String {
 }
 
 /// Where Mistral's models are asked. Tests point it at a stand-in.
-fn mistral_base() -> String {
+pub(crate) fn mistral_base() -> String {
     std::env::var("SPRITE_MISTRAL_URL").ok().filter(|u| !u.is_empty()).unwrap_or(MISTRAL.into())
 }
 
@@ -141,12 +141,22 @@ fn key(store: &Store) -> Option<String> {
     store.meta(key_of(&name(store))).ok().flatten().filter(|k| !k.is_empty())
 }
 
+/// The key for one model's maker, if the box has it.
+pub(crate) fn key_for(store: &Store, model: &str) -> Option<String> {
+    store.meta(key_of(model)).ok().flatten().filter(|k| !k.is_empty())
+}
+
+/// Whether this is a model the box can ask now.
+pub(crate) fn usable(store: &Store, model: &str) -> bool {
+    MODELS.contains(&model) && key_for(store, model).is_some()
+}
+
 /// Whether this person's box has a key for the model it asks.
 pub fn has(store: &Store) -> bool {
     key(store).is_some()
 }
 
-fn name(store: &Store) -> String {
+pub(crate) fn name(store: &Store) -> String {
     let kept = store.meta(NAME).ok().flatten().unwrap_or_default();
     if MODELS.contains(&kept.as_str()) { kept } else { MODELS[0].to_string() }
 }
@@ -412,20 +422,22 @@ impl Hub {
     /// body is a Messages request without its model. Whoever calls keeps
     /// the log of what is sent; how the request went is kept here.
     pub async fn model_turn(&self, store: &Store, asked: &Asked<'_>, body: Value) -> std::result::Result<Value, String> {
-        self.model_turn_heard(store, asked, body, None).await
+        self.model_turn_heard(store, asked, body, None, None).await
     }
 
     /// The same turn, with its words handed to `heard` while the answer
     /// is still being written. What comes back is the whole answer.
+    /// `with` names another model than the usual one, when the box can ask it.
     pub async fn model_turn_heard(
         &self,
         store: &Store,
         asked: &Asked<'_>,
         mut body: Value,
         heard: Option<crate::heard::Heard<'_>>,
+        with: Option<&str>,
     ) -> std::result::Result<Value, String> {
-        let key = key(store).ok_or("this box has no model key")?;
-        let model = name(store);
+        let model = with.filter(|m| usable(store, m)).map_or_else(|| name(store), str::to_string);
+        let key = key_for(store, &model).ok_or("this box has no model key")?;
         body["model"] = json!(model);
         let began = Instant::now();
         let size = body.to_string().len();

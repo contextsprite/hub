@@ -8,8 +8,10 @@ pub mod backup;
 pub mod join;
 pub mod seal;
 pub mod update;
+pub mod voice;
 
 pub use join::*;
+pub use voice::*;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;

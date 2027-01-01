@@ -116,6 +116,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
         .route("/v1/chat/stop", post(chat_stop))
+        .route("/v1/voice", get(voice))
         .route(
             "/v1/files",
             // Room for the file as text, and for what was heard in a voice note.
@@ -1174,6 +1175,33 @@ async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let said: ChatSay = parse(&body)?;
     let messages = crate::chat::say(&hub, &device.person_id, &store, &said.thread, &said.text, &said.files).map_err(ApiErr::bad)?;
     Ok(Json(Chat { messages, model: true, seq: 0 }))
+}
+
+#[derive(serde::Deserialize)]
+struct VoiceQuery {
+    #[serde(default)]
+    thread: String,
+}
+
+/// A call in one conversation: the request is signed like any other, and
+/// what follows on the connection is described in `sprite_proto::voice`.
+async fn voice(
+    State(hub): State<Arc<Hub>>,
+    Query(q): Query<VoiceQuery>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> Result<axum::response::Response, ApiErr> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    if !store.thread_exists(&q.thread) {
+        return Err(ApiErr::bad("that conversation is gone"));
+    }
+    crate::voice::call::ready(&store).map_err(ApiErr::bad)?;
+    Ok(upgrade
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |socket| crate::voice::call::run(hub, device, store, q.thread, socket)))
 }
 
 /// The person hands their box a file, to say something with next. It is

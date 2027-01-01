@@ -105,7 +105,9 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             notes: recalled.notes,
             cut: recalled.cut,
             card: store.thread_card(&place.thread).unwrap_or_default(),
+            ear: hub.ear(&person_id, &place.thread),
         };
+        let ear = at.ear.clone();
         let recalled = recalled.messages;
         // The model is shown the latest few photos; the ones before are only named.
         let shown: std::collections::HashSet<String> = recalled
@@ -166,6 +168,13 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             _ = async { if !halted { stopped.await } } => None,
             answered = crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, &at, seen) => Some(answered),
         };
+        // A call is told how it ended; the words it has heard already.
+        if let Some(ear) = ear {
+            let _ = ear.send(match &answered {
+                Some(Err(why)) => crate::voice::Spoken::Failed(sentence(why)),
+                _ => crate::voice::Spoken::End,
+            });
+        }
         let kept = match answered {
             None => Ok(()),
             Some(Ok((text, steps))) => {
@@ -549,7 +558,7 @@ pub(crate) fn card_words(card: &sprite_proto::ChatCard) -> String {
 }
 
 /// A reason, as a sentence of its own.
-fn sentence(why: &str) -> String {
+pub(crate) fn sentence(why: &str) -> String {
     let mut chars = why.chars();
     let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
     let rest = chars.as_str();

@@ -1,0 +1,80 @@
+//! Talking with the box out loud. A call belongs to one conversation:
+//! what the person says in it is written down and asked as in chat, and
+//! the answer is spoken while it is being written. The conversation, the
+//! tools and what waits for a yes are the same as when they type.
+
+pub mod call;
+pub mod mistral;
+pub mod phrases;
+
+use crate::hub::Hub;
+use crate::store::Store;
+
+/// What a call is told of an answer in its conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Spoken {
+    /// More words of it, as the model writes them.
+    Words(String),
+    /// It is complete, or was stopped.
+    End,
+    /// It failed, and why, in words for the person.
+    Failed(String),
+}
+
+/// Where a call listens for the answers in its conversation.
+pub type Ear = tokio::sync::mpsc::UnboundedSender<Spoken>;
+
+const MODEL: &str = "voice_model";
+
+/// The model that answers in a call: the one the person chose for it,
+/// else the quick one of the maker whose key the box has.
+pub fn model(store: &Store) -> String {
+    let chosen = store.meta(MODEL).ok().flatten().unwrap_or_default();
+    if crate::model::usable(store, &chosen) {
+        return chosen;
+    }
+    let usual = crate::model::name(store);
+    let quick = if usual.starts_with("mistral") {
+        "mistral-5-flash"
+    } else {
+        "claude-haiku-5-5"
+    };
+    if crate::model::usable(store, quick) { quick.to_string() } else { usual }
+}
+
+/// What the model is told when its answer is spoken.
+pub const SPOKEN: &str = "\n\nThey are talking with you in a call: what they said reached you as words written down from their voice, \
+     and your answer is spoken aloud while you write it. So write for the ear. \
+     Short, plain sentences, the answer first, and as a rule no more than three; they can ask for more. \
+     No Markdown, no lists, no links, no emoji, nothing that only reads well on a screen. \
+     Say figures the way people say them: times as \"half past three\" or \"three thirty\", amounts rounded unless the exact figure matters, dates as \"Friday the third\". \
+     The line you write before using tools is spoken too: make it a natural thing to say while they wait, such as \"Let me look at Friday.\" \
+     When you show a card or a view, or something waits for their yes, say in one sentence what is on their screen now; do not read it out. \
+     When a name or a number may have been misheard, say it back and ask.";
+
+impl Hub {
+    /// A call starts listening to a conversation. One call at a time: a
+    /// new one takes the place of the one before.
+    pub fn ear_set(&self, person_id: &str, thread: &str, ear: Ear) {
+        self.ears.lock().unwrap().insert((person_id.to_string(), thread.to_string()), ear);
+    }
+
+    /// The call is over, unless another took its place meanwhile.
+    pub fn ear_clear(&self, person_id: &str, thread: &str, ear: &Ear) {
+        let mut ears = self.ears.lock().unwrap();
+        let at = (person_id.to_string(), thread.to_string());
+        if ears.get(&at).is_some_and(|e| e.same_channel(ear)) {
+            ears.remove(&at);
+        }
+    }
+
+    /// The call listening to this conversation, if one is.
+    pub(crate) fn ear(&self, person_id: &str, thread: &str) -> Option<Ear> {
+        let mut ears = self.ears.lock().unwrap();
+        let at = (person_id.to_string(), thread.to_string());
+        if ears.get(&at).is_some_and(|e| e.is_closed()) {
+            ears.remove(&at);
+        }
+        ears.get(&at).cloned()
+    }
+}

@@ -39,6 +39,7 @@ pub mod store;
 pub mod suggestions;
 pub mod update;
 pub mod views;
+pub mod voice;
 pub mod workflows;
 
 use std::net::{SocketAddr, TcpListener};
