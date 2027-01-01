@@ -259,10 +259,12 @@ pub(crate) async fn call(
     let mut checked = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
+    let mut lead: Option<Vec<u8>> = None;
     macro_rules! cut {
         () => {{
             generation += 1;
             speaking = false;
+            lead = None;
             says.clear();
             tell(out, &CallHears::Cut { generation }).await?;
             tell(
@@ -309,11 +311,18 @@ pub(crate) async fn call(
                 let event: Value = serde_json::from_str(&event).unwrap_or_default();
                 match event["type"].as_str().unwrap_or("") {
                     "session.input_transcript.delta" => {
+                        // What they said is written down a little after they said it, so
+                        // a mark alone can come when their words are taken and the voice
+                        // has begun: it is no word, and starts nothing.
+                        let word = event["delta"].as_str().is_some_and(|d| d.contains(char::is_alphanumeric));
+                        if !word && turn.trim().is_empty() {
+                            continue;
+                        }
                         last_word = Instant::now();
                         stopped = Some(Instant::now());
                         deaf = false;
                         // They talk over the voice: what the device still has is dropped.
-                        if speaking {
+                        if speaking && word {
                             cut!();
                         }
                         says.clear();
@@ -356,12 +365,20 @@ pub(crate) async fn call(
                                 speaking = true;
                                 let after_ms = stopped.take().map(|at| at.elapsed().as_millis() as u64);
                                 tell(out, &CallHears::State { state: CallState::Speaking, after_ms }).await?;
+                                // A voice starts softly: the piece before the first loud one is its start.
+                                if let Some(before) = lead.take() {
+                                    let mut frame = generation.to_le_bytes().to_vec();
+                                    frame.extend_from_slice(&before);
+                                    out.send(Message::binary(frame)).await.map_err(|_| "the device is gone".to_string())?;
+                                }
                             }
                             voiced = Instant::now();
                             last_word = voiced;
                         }
-                        // Silence is passed on only inside what is being said.
+                        // Silence is passed on only inside what is being said; outside it
+                        // the last piece is kept, in case the voice starts in it.
                         if !speaking {
+                            lead = Some(pcm);
                             continue;
                         }
                         let mut frame = generation.to_le_bytes().to_vec();

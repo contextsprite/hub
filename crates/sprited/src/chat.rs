@@ -169,6 +169,7 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
             answered = crate::mcp::chat(hub.clone(), &person_id, store.clone(), &said, &at, seen) => Some(answered),
         };
         // A call is told how it ended; the words it has heard already.
+        let spoken = ear.is_some();
         if let Some(ear) = ear {
             let _ = ear.send(match &answered {
                 Some(Err(why)) => crate::voice::Spoken::Failed(sentence(why)),
@@ -185,7 +186,7 @@ async fn answer(hub: Arc<Hub>, person_id: String, store: Arc<Store>, mut place: 
                     laid_out = written;
                 }
                 // An answer that took a while: they may have put the phone away.
-                if crate::now() >= began + SLOW_SECS {
+                if announced(crate::now().saturating_sub(began), spoken) {
                     announce(&hub, &person_id, &store, &place.thread, "Sprite answered", &text);
                 }
                 store.chat_answer(
@@ -450,6 +451,13 @@ fn plain_name(name: &str) -> String {
 /// An answer that took this long is announced on the person's phones.
 const SLOW_SECS: u64 = 20;
 
+/// Whether an answer is announced on the person's phones: one that took a
+/// while, since they may have put the phone away. Not one spoken in a call:
+/// they have just heard it.
+fn announced(took_secs: u64, spoken: bool) -> bool {
+    !spoken && took_secs >= SLOW_SECS
+}
+
 /// Announce something said in a conversation on the person's phones. The
 /// notice it rides on is done with from the start: the words live in the
 /// conversation, not on the dashboard.
@@ -650,6 +658,15 @@ pub(crate) fn sentence(why: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_answer_spoken_in_a_call_is_not_announced() {
+        // A slow answer is announced on the phones; a quick one is not.
+        assert!(super::announced(super::SLOW_SECS, false));
+        assert!(!super::announced(super::SLOW_SECS - 1, false));
+        // In a call they have just heard it, however long it took.
+        assert!(!super::announced(super::SLOW_SECS * 3, true));
+    }
+
     #[test]
     fn a_name_is_short_and_bare() {
         assert_eq!(super::plain_name(" \u{201c}Blue bicycle\n repair.\u{201d} "), "Blue bicycle repair");
