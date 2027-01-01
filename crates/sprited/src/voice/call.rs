@@ -21,18 +21,21 @@ use crate::hub::{Device, Hub};
 use crate::store::Store;
 
 /// The most of one frame of sound from a device: two seconds.
-const MOST_FRAME: usize = CALL_RATE_IN as usize * 2 * 2;
+pub(crate) const MOST_FRAME: usize = CALL_RATE_IN as usize * 2 * 2;
 /// A call in which nothing is said for this long is ended.
-const QUIET: Duration = Duration::from_secs(300);
+pub(crate) const QUIET: Duration = Duration::from_secs(300);
 /// How often the box looks whether the device may still call.
-const RECHECK: Duration = Duration::from_secs(5);
+pub(crate) const RECHECK: Duration = Duration::from_secs(5);
 
-type ToDevice = SplitSink<WebSocket, Message>;
+pub(crate) type ToDevice = SplitSink<WebSocket, Message>;
 
 /// Why a call cannot start now, if it cannot.
 pub fn ready(store: &Store) -> Result<(), String> {
     if !crate::model::has(store) {
         return Err("this box has no model key yet. Add one under Box, Model.".into());
+    }
+    if super::openai::chosen(store) {
+        return super::openai::key(store).map(|_| ());
     }
     key(store).map(|_| ())
 }
@@ -100,6 +103,9 @@ async fn call(
     from: &mut futures_util::stream::SplitStream<WebSocket>,
     answers: &mut tokio::sync::mpsc::UnboundedReceiver<Spoken>,
 ) -> Result<(), String> {
+    if super::openai::chosen(store) {
+        return super::openai::call(hub, device, store, thread, out, from, answers).await;
+    }
     let key = key(store)?;
     let (mut hears, mut heard) = mistral::listen(&key).await?;
     let mut voice = Voice {

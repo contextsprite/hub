@@ -116,7 +116,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/browser/steps/{id}/shot", get(browser_shot))
         .route("/v1/chat", get(chat).post(chat_say).delete(chat_clear))
         .route("/v1/chat/stop", post(chat_stop))
-        .route("/v1/voice", get(voice))
+        .route("/v1/voice", get(voice).put(voice_set))
+        .route("/v1/voice/info", get(voice_info))
         .route(
             "/v1/files",
             // Room for the file as text, and for what was heard in a voice note.
@@ -1175,6 +1176,45 @@ async fn chat_say(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers
     let said: ChatSay = parse(&body)?;
     let messages = crate::chat::say(&hub, &device.person_id, &store, &said.thread, &said.text, &said.files).map_err(ApiErr::bad)?;
     Ok(Json(Chat { messages, model: true, seq: 0 }))
+}
+
+fn voice_now(store: &Store) -> VoiceInfo {
+    use crate::voice::openai;
+    VoiceInfo {
+        provider: if openai::chosen(store) { "openai" } else { "mistral" }.into(),
+        openai: openai::key(store).is_ok(),
+    }
+}
+
+/// Which voice service this person's calls go through.
+async fn voice_info(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<VoiceInfo> {
+    let device = authed(&hub, &method, &uri, &headers, b"")?;
+    let store = store_for(&hub, &device)?;
+    Ok(Json(voice_now(&store)))
+}
+
+/// Choose the voice service, or give or take away the key for OpenAI's.
+/// The next call uses it; a call that is on goes on as it is.
+async fn voice_set(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Res<VoiceInfo> {
+    use crate::voice::openai;
+    let device = authed(&hub, &method, &uri, &headers, &body)?;
+    let store = store_for(&hub, &device)?;
+    let set: VoiceSet = parse(&body)?;
+    if let Some(key) = &set.openai_key {
+        store.set_meta(openai::KEY, key.trim())?;
+    }
+    let has = openai::key(&store).is_ok();
+    match set.provider.as_deref() {
+        Some("openai") if !has => return Err(ApiErr::bad("add an OpenAI key first")),
+        Some(provider @ ("openai" | "mistral")) => store.set_meta(openai::PROVIDER, provider)?,
+        Some(_) => return Err(ApiErr::bad("the voice is mistral or openai")),
+        None => {}
+    }
+    // Without its key, calls go back to Mistral's voice.
+    if !has && openai::chosen(&store) {
+        store.set_meta(openai::PROVIDER, "mistral")?;
+    }
+    Ok(Json(voice_now(&store)))
 }
 
 #[derive(serde::Deserialize)]

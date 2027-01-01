@@ -310,3 +310,102 @@ async fn a_real_call_with_mistral() {
     assert!(first.is_some(), "the voice answered");
     sprite.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_can_go_through_gpt_live() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let asked: Asked = Default::default();
+    let addr = voice_services(asked.clone()).await;
+    let at = format!("http://{addr}");
+    let env = [("SPRITE_MODEL_URL", at.clone()), ("SPRITE_MISTRAL_URL", at.clone()), ("SPRITE_OPENAI_URL", at)];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "model": "mistral-5-flash" }))).await.0, 200);
+    assert_eq!(phone.send("PUT", "/v1/model", Some(json!({ "key": "m-key" }))).await.0, 200);
+
+    // Mistral's voice until OpenAI's is chosen, and that needs its key.
+    let (_, now) = phone.send("GET", "/v1/voice/info", None).await;
+    assert_eq!(now, json!({ "provider": "mistral", "openai": false }));
+    assert_eq!(phone.send("PUT", "/v1/voice", Some(json!({ "provider": "openai" }))).await.0, 400);
+    assert_eq!(phone.send("PUT", "/v1/voice", Some(json!({ "provider": "whisper" }))).await.0, 400);
+    let (status, now) = phone
+        .send("PUT", "/v1/voice", Some(json!({ "provider": "openai", "openai_key": "o-key" })))
+        .await;
+    assert_eq!((status, now), (200, json!({ "provider": "openai", "openai": true })));
+
+    let mut on = call(&phone, sprite.addr, &phone.device_id).await.unwrap();
+    assert_eq!(
+        next(&mut on).await,
+        Got::Told(CallHears::Ready {
+            provider: "OpenAI".into(),
+            model: "gpt-live-1.2".into()
+        })
+    );
+
+    // Small talk it answers by itself, and none of it is kept.
+    on.send(Message::binary(sprite_testkit::voice::live_sound("Hello."))).await.unwrap();
+    let got = until(&mut on, |g| matches!(g, Got::Sound(..))).await;
+    assert_eq!(got.last(), Some(&Got::Sound(0, "Hello there.".into())));
+    let chat: Chat = phone.get("/v1/chat").await;
+    assert!(chat.messages.is_empty(), "{:?}", chat.messages);
+
+    // A request is handed to the box, whole, though half its words came
+    // after the handing over; it is asked in the conversation as if typed,
+    // and the answer is given back to be spoken.
+    on.send(Message::binary(sprite_testkit::voice::live_sound("Am I free on Saturday afternoon?")))
+        .await
+        .unwrap();
+    let got = until(&mut on, |g| matches!(g, Got::Sound(_, said) if said.contains("walk"))).await;
+    let answer = "Let me look at Saturday. Your afternoon is clear. How about a walk after lunch?";
+    assert_eq!(got.last(), Some(&Got::Sound(0, answer.into())));
+    let place = |says: CallHears| {
+        got.iter()
+            .position(|g| *g == Got::Told(says.clone()))
+            .unwrap_or_else(|| panic!("never told {says:?} in {got:?}"))
+    };
+    let heard = place(CallHears::Caption {
+        who: "you".into(),
+        text: "Am I free on Saturday afternoon?".into(),
+        last: true,
+    });
+    let thinking = place(CallHears::State {
+        state: CallState::Thinking,
+        after_ms: None,
+    });
+    assert!(heard < thinking);
+    let mut chat: Chat = phone.get("/v1/chat").await;
+    for _ in 0..100 {
+        if chat.messages.last().is_some_and(|m| m.state != "thinking") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        chat = phone.get("/v1/chat").await;
+    }
+    let texts: Vec<(&str, &str)> = chat.messages.iter().map(|m| (m.from.as_str(), m.text.as_str())).collect();
+    assert_eq!(
+        texts,
+        [
+            ("you", "Am I free on Saturday afternoon?"),
+            ("sprite", "Your afternoon is clear. **How about** a walk after lunch?")
+        ]
+    );
+    let sent: Vec<serde_json::Value> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "session.commentary.append")
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!((sent[0]["delegation_id"].as_str(), sent[0]["content"].as_str()), (Some("item_1"), Some(answer)));
+    // What went to OpenAI to be spoken is in the access log.
+    let log = phone.send("GET", "/v1/access_log", None).await.1.to_string();
+    assert!(log.contains("gpt-live-1.2") && log.contains("Your afternoon is clear."), "{log}");
+
+    // The microphone is switched off at OpenAI too. Hanging up ends it.
+    on.send(Message::text(json!({ "type": "mute", "on": true }).to_string())).await.unwrap();
+    on.send(Message::text(json!({ "type": "end" }).to_string())).await.unwrap();
+    until(&mut on, |g| *g == Got::Told(CallHears::Ended)).await;
+    assert!(asked.lock().unwrap().iter().any(|e| e["type"] == "session.input_audio.mute"));
+}

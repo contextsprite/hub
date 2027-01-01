@@ -56,3 +56,22 @@ pub enum CallState {
     Thinking,
     Speaking,
 }
+
+/// Which voice service a person's calls go through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInfo {
+    /// "mistral" or "openai".
+    pub provider: String,
+    /// Whether the box has a key for OpenAI's voice.
+    pub openai: bool,
+}
+
+/// A change to it; what is left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The key for OpenAI's voice; empty takes it away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_key: Option<String>,
+}
