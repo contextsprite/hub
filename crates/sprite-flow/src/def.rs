@@ -859,9 +859,10 @@ impl Workflow {
             out.push(format!("start every: {e}"));
         }
         if let Some(at) = &st.at
-            && chrono::DateTime::parse_from_rfc3339(at).is_err()
+            && (!at.contains(':') || crate::time::parse_moment(at, &chrono::DateTime::UNIX_EPOCH.fixed_offset()).is_none())
         {
-            out.push("start at: write the moment with its zone, such as 2027-01-05T09:00:00+01:00".into());
+            // Without a zone it is the person's own.
+            out.push("start at: write a day and a time, such as 2027-01-05T09:00:00 for the person's own time, or 2027-01-05T09:00:00+01:00".into());
         }
         if st.mode.as_deref().is_some_and(|m| m != "each" && m != "single") {
             out.push("start mode: each or single".into());
@@ -1250,6 +1251,25 @@ impl Workflow {
             if a.save.as_deref().is_some_and(|s| !word(s)) {
                 out.push(format!("{at}: save is the name the answer is kept under"));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_at {
+    use super::*;
+
+    #[test]
+    fn a_start_may_be_in_the_persons_own_time() {
+        let problems = |at: &str| {
+            let def = serde_json::json!({ "name": "Once", "start": { "at": at }, "initial": "DONE", "states": { "DONE": { "final": true } } });
+            serde_json::from_value::<Workflow>(def).unwrap().problems(&Anything)
+        };
+        for good in ["2027-01-05T09:00:00+01:00", "2027-01-05T09:00:00Z", "2027-01-05T09:00:00", "2027-01-05T09:00"] {
+            assert_eq!(problems(good), Vec::<String>::new(), "{good}");
+        }
+        for bad in ["2027-01-05", "09:00", "2027-01-05T09:00:00 local", "tomorrow"] {
+            assert!(problems(bad).iter().any(|p| p.starts_with("start at")), "{bad}");
         }
     }
 }

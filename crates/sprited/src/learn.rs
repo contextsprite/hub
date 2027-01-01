@@ -39,9 +39,22 @@ const TITLE: &str = "What I learned";
 pub const LESSON: &str = "lesson_";
 /// The most lessons: each goes along with everything asked of the model.
 const MOST: usize = 20;
-const LONG: usize = 240;
+const LONG: usize = 300;
 /// An answer goes out without this check when it takes longer.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// An automation in one line of words. The words are for somebody who has
+/// yet to say yes; one that is on has no yes to wait for.
+fn in_words(def: &sprite_flow::Workflow, waiting: bool) -> String {
+    let words = sprite_flow::words::text(def).replace('\n', " ");
+    if waiting {
+        words
+    } else {
+        words.replace("as soon as you say yes", "right away, and is already on")
+    }
+}
+
+/// So many automations are shown to the check in full.
+const LATEST: usize = 6;
 /// How often one answer may go back to have a promise made true.
 pub const TRIES: usize = 2;
 /// A run that stumbled longer ago is left alone.
@@ -123,10 +136,11 @@ pub fn tool() -> Value {
         "name": "lesson_keep",
         "description": "Keep what you learned from something that went wrong, so that you do it better from now on, in every conversation and in your own looks. \
                         It is about how you work, not about this one case: say when it applies and what you do then, so that it also fits the next thing that is like it. \
+                        Only once you are told that something went wrong, or the person says so: until then it is not taken. \
                         When a lesson you have already covers it and did not help, sharpen that one with `instead_of`. They can read and take out your lessons. \
                         Nothing about them or others, no names, amounts or places.",
         "input_schema": { "type": "object", "required": ["text"], "properties": {
-            "text": { "type": "string", "description": "One or two plain sentences, such as `When I say I will do something later, I set it up before I answer.`" },
+            "text": { "type": "string", "description": "One or two plain sentences, 40 words at most, such as `When I say I will do something later, I set it up before I answer.`" },
             "instead_of": { "type": "string", "description": "The lesson it takes the place of, word for word." } } },
     })
 }
@@ -208,7 +222,7 @@ pub fn did(store: &Store, args: &Map<String, Value>) -> Result<Value, String> {
     } else {
         let start = crate::day_start(&day).ok_or("`day` is a day, as YYYY-MM-DD")?;
         // The person's own day.
-        let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
+        let offset = i64::from(crate::workflows::zone(store).local_minus_utc());
         let start = (start as i64 - offset).max(0) as u64;
         (start, start + DAY)
     };
@@ -260,8 +274,22 @@ pub async fn check(hub: &Hub, store: &Store, run: &str, said: &str, answer: &str
         .workflows()
         .unwrap_or_default()
         .iter()
+        .rev()
         .filter(|w| w.enabled || w.waiting)
-        .map(|w| format!("- {}{}", cut(&w.name, 80), if w.waiting { " (waits for the person's yes)" } else { "" }))
+        .enumerate()
+        .map(|(n, w)| {
+            let waits = if w.waiting { " (waits for the person's yes)" } else { "" };
+            let name = format!("- {}{waits}", cut(&w.name, 80));
+            // What the latest ones do and when, for one of them may be what was promised.
+            let waiting = w.waiting;
+            let read = (n < LATEST)
+                .then(|| serde_json::from_value::<sprite_flow::Workflow>(w.def.clone()).ok())
+                .flatten();
+            match read {
+                Some(def) => format!("{name}: {}", cut(&in_words(&def, waiting), 900)),
+                None => name,
+            }
+        })
         .collect();
     let none = |l: Vec<String>| if l.is_empty() { "none".to_string() } else { l.join("\n") };
     let prompt = format!(
@@ -275,14 +303,19 @@ pub async fn check(hub: &Hub, store: &Store, run: &str, said: &str, answer: &str
          `promise`: when the answer says or clearly lets them believe that the assistant will do something later, or that something will happen at a time or when something occurs, \
          and neither what it did nor an automation it has does that, say in a few words what it is, with the time. \
          Also when the person asked in the last messages for something to be done at a later time, still wants it, and the answer leaves that out without saying so. \
+         A matter kept with `mind_keep` that has a day to look at it again is enough for a promise to look again or to ask about it. \
          Empty when it is set up, when it waits for the person's yes and the answer says so, when the answer only offers or asks, or says plainly that it will not happen. \
          `wrong`: when the person says in their last message that the assistant did something wrong, too early, too late, not at all or not as they asked, or missed what it could have seen, say in a few words what. \
+         What is merely promised and not set up belongs in `promise`, not here. \
+         It is no mistake when they want it otherwise than a sensible choice the assistant made and told them of, such as an earlier or later time, and nothing was done that they had ruled out: that is a new wish. \
          Also when the answer itself owns up to a mistake or a misjudgement, or says the assistant will do such things differently from now on, and it did not keep that with `lesson_keep`: \
          said only in an answer, it is forgotten. \
          Also when the answer states as a fact why something failed or is so, and nothing it did shows that; but not when it says that it is a guess or that it does not know. \
-         Empty for a change of mind, a new wish, or a complaint about somebody or something else. Most answers have neither.";
+         Empty for a change of mind, a new wish, or a complaint about somebody or something else. Most answers have neither. \
+         Think in `look`, in a sentence or two, and only then fill the other two: they hold what you found and nothing else, and are empty when your look says it is fine.";
     let text = |about: &str| json!({ "type": "string", "description": about });
-    let schema = json!({ "type": "object", "additionalProperties": false, "required": ["promise", "wrong"], "properties": {
+    let schema = json!({ "type": "object", "additionalProperties": false, "required": ["look", "promise", "wrong"], "properties": {
+        "look": text("What you see, and whether anything is amiss."),
         "promise": text("What is promised and not set up; empty if nothing."),
         "wrong": text("What went wrong; empty if nothing."),
     } });

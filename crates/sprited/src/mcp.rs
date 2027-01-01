@@ -253,7 +253,7 @@ fn tools() -> Vec<Tool> {
             "Write a workflow for the person, when they ask for something to happen by itself later (\"tell me when…\", \"whenever…\", \"remind me until…\", \"every Monday…\"). A plain one is on at once: one that only tells the person things, keeps notes or records and reads with tools, and would not start more than once a day. One that does things outside the box, has the model read things (`think`, or a start with `judge`), takes the place of a workflow that runs, or would start more often waits: the person reads it in words and as a diagram in the Sprite app and switches it on, or declines. The answer says which it is; tell the person. \
              A workflow is a statechart: {name, events, start, capture?, connections?, templates?, initial, states}. \
              `events` names the inputs: {item: kind, where?} for an item a source brings in (kind is an item type from `schema` that you may read; `where` is a condition on the item's fields: title, text and the fields `get` shows), {reply: word} for a one-word answer from the person such as done, or {time: condition} for the clock (fields now, weekday, time as HH:MM, hour, date, day, month, year; it happens when the condition becomes true). An item event with `ahead`: a length, such as {item: event, ahead: 3h}, happens that long before the item's own time (a calendar event's start) and not when the item is brought in, also for items already on the box; it can only start a run. \
-             `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a moment with its zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables; \
+             `start` is one of {on: [event names]}, {every: {freq: daily|weekly|monthly|yearly, at: HH:MM, weekday?, day?, month?, interval?}}, {at: a day and time, such as 2027-01-05T09:00:00, the person's own time unless it has a zone} or {now: true}; with `mode`: single, nothing starts it while a run is under way; `require` is a condition on the captured variables; \
              with `on`, `fresh` (such as 3d, at most 7d) lets an item dated that long ago still start it, where an hour is usual: only for a workflow that keeps what it reads and tells nothing, \
              `text_most` (200 to 20000) shows the model only that many characters of the starting item's text, for a workflow that needs no more than its beginning, \
              and `with: [connection names]` shows the model those items beside the one that starts the run, so a capture can `extract` which of them it is about, such as a kept record's `key`. \
@@ -1609,8 +1609,9 @@ pub type SuggestFn<'a> = &'a (dyn Fn(&str, &str, Option<&Value>) -> Result<Strin
 
 /// The person's local time now, written as if UTC, without the Z.
 fn local_now(store: &Store) -> String {
-    let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
-    iso((crate::now() as i64 + offset * 60).max(0) as u64).trim_end_matches('Z').to_string()
+    // The zone workflows go by, or what is set for a time happens at another one.
+    let offset = i64::from(crate::workflows::zone(store).local_minus_utc());
+    iso((crate::now() as i64 + offset).max(0) as u64).trim_end_matches('Z').to_string()
 }
 
 /// What the model says it is doing, from the words it wrote beside the
@@ -1844,7 +1845,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
         for tool in offered.iter_mut().filter(|t| t["name"] == "workflow_propose") {
             let fields = &mut tool["input_schema"]["properties"];
             fields["ordered"] = json!({ "type": "boolean", "description": "True when the person told you in this conversation to do just this, once, at a time or after something: \
-                it starts with `at` or `now`, has no `repeat` and no `poll`, and is on at once, without another yes. Never for what you thought of yourself or read somewhere. \
+                it starts with `at` when it is for a set time, or else with `now`, has no `repeat` and no `poll`, and is on at once, without another yes. Never for what you thought of yourself or read somewhere. \
                 Keep the answer of each tool it calls with `save`, and tell the person when `{name.error}` exists." });
             fields["why"] = json!({ "type": "string", "description": "When it replaces one you wrote: what was wrong with that one, in one plain sentence to the person. \
                 One of your own that you put right without having it do, read or start on anything more is changed at once." });
@@ -1860,8 +1861,11 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
     if talk.card && talk.writes {
         offered.push(crate::learn::did_tool());
     }
+    // Offered from the start: the list of tools has to stay the same while
+    // an answer is worked on, or the model's service refuses what it thought
+    // before. What it gives is taken only once something went wrong.
     let mut learns = talk.learns;
-    if learns {
+    if learns || talk.check.is_some() {
         offered.push(crate::learn::tool());
     }
     // How often the answer came back to be put right, and as it was then.
@@ -1902,6 +1906,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
             Ok(answer) => answer,
             // There was an answer already, which was to be made true.
             Err(why) => {
+                eprintln!("sprited: an answer could not be put right ({why})");
                 return match first {
                     Some((text, found)) if found.promise.is_empty() => Ok((text, steps)),
                     Some((text, _)) => Ok((
@@ -1958,10 +1963,7 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                                 },
                             );
                         }
-                        if !found.wrong.is_empty() && !learns {
-                            learns = true;
-                            offered.push(crate::learn::tool());
-                        }
+                        learns |= !found.wrong.is_empty();
                         messages.push(json!({ "role": "assistant", "content": blocks }));
                         messages.push(json!({ "role": "user", "content": crate::learn::back(&found, talk.heard.is_some()) }));
                         // Aloud, what was said stays said and the rest comes after it.
@@ -2041,6 +2043,8 @@ async fn talk(hub: Arc<Hub>, person_id: &str, store: Arc<Store>, talk: Talk<'_>)
                 crate::learn::did(&store, &args)
             } else if learns && name == "lesson_keep" {
                 crate::learn::lesson(&store, &args)
+            } else if talk.check.is_some() && name == "lesson_keep" {
+                Err("not taken yet. Finish your answer: it is looked at before it goes out, and if something went wrong it comes back to you, and then you keep the lesson".into())
             } else if talk.card && talk.writes && name == "workflow_back" {
                 hub.workflow_back(&store, &word("id"))
                     .map(|info| json!({ "id": info.id, "name": info.name, "note": "It is as it was before." }))

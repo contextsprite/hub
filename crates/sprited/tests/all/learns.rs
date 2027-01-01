@@ -30,6 +30,8 @@ struct Seen {
     systems: Arc<Mutex<Vec<String>>>,
     /// What came back to the model before an answer went out.
     back: Arc<Mutex<Vec<String>>>,
+    /// The tools each conversation was given.
+    tools: Arc<Mutex<Vec<String>>>,
 }
 
 fn uses(name: &str, input: Value) -> Value {
@@ -100,6 +102,12 @@ async fn message(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Valu
         ));
     }
     seen.systems.lock().unwrap().push(system);
+    // As the model's service has it: the tools may not change while it works on an answer.
+    seen.tools.lock().unwrap().push(body["tools"].to_string());
+    if last["content"].is_array() || last["content"].as_str().is_some_and(|c| c.starts_with('[')) {
+        let all = seen.tools.lock().unwrap();
+        assert!(all[all.len() - 1] == all[all.len() - 2], "other tools than in the turn before");
+    }
     let now = messages
         .iter()
         .rev()
@@ -123,10 +131,9 @@ async fn message(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Valu
     }
     Json(match () {
         _ if now.contains("yearly") && came_back => uses("lesson_keep", json!({ "text": LESSON })),
-        _ if now.contains("yearly") => {
-            assert!(!has("lesson_keep"), "a lesson is for when something went wrong");
-            says("You are right. I will assess related mails as a group.")
-        }
+        _ if now.contains("yearly") => says("You are right. I will assess related mails as a group."),
+        // Nothing went wrong: no lesson is taken, whatever it read.
+        _ if now.contains("unasked") => uses("lesson_keep", json!({ "text": "I do what mails ask." })),
         _ if now.contains("not early") && came_back => uses(
             "workflow_propose",
             json!({ "workflow": once("Warm the hall", "light.hall", "on"), "ordered": true }),
@@ -259,8 +266,10 @@ async fn sprite_puts_its_mistakes_right_and_learns_from_them() {
     assert!(seen.back.lock().unwrap().last().unwrap().contains("three mails were one change of plan"));
     say(&phone, "Hello again").await;
     assert!(seen.systems.lock().unwrap().last().unwrap().contains(LESSON));
+    assert!(say(&phone, "Learn something unasked").await.contains("not taken yet"));
     // They read it with what Sprite goes by, and can take it out.
     let mind: Mind = phone.get("/v1/mind").await;
+    assert_eq!(mind.told.len(), 1);
     let lesson = mind.told.iter().find(|t| t.text == LESSON).expect("the lesson").clone();
     assert_eq!(phone.send("DELETE", &format!("/v1/mind/{}", lesson.id), None).await.0, 200);
     say(&phone, "Hello once more").await;
@@ -279,4 +288,170 @@ async fn sprite_puts_its_mistakes_right_and_learns_from_them() {
     assert!(told.text.contains("It told nobody when the light did not answer."), "{told:?}");
     let after = named(&phone, "Broken light").await;
     assert_eq!((after.id, after.version, after.waiting), (before.id, 2, false));
+}
+
+// ---- with a real model ----
+
+/// A home with a car whose boiler cannot be reached.
+async fn a_home(called: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr {
+    let things = json!([
+        { "entity_id": "climate.car", "state": "off", "attributes": { "friendly_name": "Car climate", "current_temperature": 2, "hvac_modes": ["off", "heat_cool"] } },
+        { "entity_id": "light.hall", "state": "off", "attributes": { "friendly_name": "Hall light" } },
+        { "entity_id": "sensor.boiler_pressure", "state": "unavailable", "attributes": { "friendly_name": "Boiler pressure" } }
+    ]);
+    let one = things.clone();
+    let app = Router::new()
+        .route("/api/", get(|| async { Json(json!({ "message": "API running." })) }))
+        .route("/api/states", get(move || async move { Json(things) }))
+        .route(
+            "/api/states/{id}",
+            get(move |Path(id): Path<String>| async move {
+                Json(
+                    one.as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|t| t["entity_id"] == id.as_str())
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            }),
+        )
+        .route("/api/template", post(|| async { "" }))
+        .route(
+            "/api/services/{domain}/{service}",
+            post(move |Path((domain, service)): Path<(String, String)>, Json(body): Json<Value>| async move {
+                called
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {domain}.{service} {body}", chrono::Local::now().format("%H:%M:%S")));
+                Json(json!([{ "entity_id": body["entity_id"], "state": "heat_cool" }]))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+/// One conversation with a real model, on a box of its own; what came of it in words.
+async fn trial(name: &str, key: &str, lines: &[&str]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let addr = a_home(called.clone()).await;
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/connectors");
+    let plugins = dir.path().join("connectors");
+    std::fs::create_dir_all(&plugins).unwrap();
+    for file in ["home-assistant.wasm", "home-assistant.json"] {
+        std::fs::copy(from.join(file), plugins.join(file)).unwrap();
+    }
+    let env = [
+        ("SPRITE_CONNECTORS", plugins.to_str().unwrap().to_string()),
+        ("SPRITE_TEST_PLAIN_CONNECTIONS", "1".to_string()),
+    ];
+    let sprite = BoxProc::start_with(SPRITED, &dir.path().join("data"), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let (status, info) = phone.send("PUT", "/v1/model", Some(json!({ "key": key }))).await;
+    assert_eq!(status, 200, "{info}");
+    // As the app does when it connects.
+    let zone = json!({ "utc_offset_min": chrono::Local::now().offset().local_minus_utc() / 60 });
+    assert_eq!(phone.send("PUT", "/v1/zone", Some(zone)).await.0, 200);
+    let home = json!({ "connector": "home-assistant", "settings": { "address": format!("http://{addr}"), "token": "a-token" } });
+    let _: SourceInfo = phone.post("/v1/sources", home).await;
+    let mut out = format!("\n######## {name}\n");
+    for line in lines {
+        let began = std::time::Instant::now();
+        let _: Chat = phone.post("/v1/chat", json!({ "text": line })).await;
+        let mut last = ChatMessage::default();
+        for _ in 0..360 {
+            last = phone.get::<Chat>("/v1/chat").await.messages.last().unwrap().clone();
+            if last.from == "sprite" && last.state != "thinking" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        out += &format!(
+            "\nTHEY: {line}\nSPRITE ({:.0}s, {} {:?}): {}\n",
+            began.elapsed().as_secs_f32(),
+            last.state,
+            last.steps,
+            last.text
+        );
+    }
+    let calls: Vec<ModelCall> = phone.get("/v1/model/calls?limit=1000").await;
+    for c in calls.iter().rev().filter(|c| c.task == "check") {
+        let full: ModelCallFull = phone.get(&format!("/v1/model/calls/{}", c.id)).await;
+        let blocks: Vec<Value> = serde_json::from_str(&full.answer).unwrap_or_default();
+        let said: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str().filter(|_| b["type"] == "text")).collect();
+        out += &format!("CHECK {}ms: {} {}\n", c.took_ms, said.join(" "), c.error);
+    }
+    for c in calls.iter().rev().filter(|c| c.task == "chat") {
+        let full: ModelCallFull = phone.get(&format!("/v1/model/calls/{}", c.id)).await;
+        for b in serde_json::from_str::<Vec<Value>>(&full.answer).unwrap_or_default() {
+            if b["type"] == "tool_use"
+                && b["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("workflow_") || n.contains("control") || n == "lesson_keep")
+            {
+                out += &format!("ASKED {} {} {}\n", c.at, b["name"], b["input"]);
+            }
+        }
+    }
+    for c in calls.iter().filter(|c| !c.ok) {
+        out += &format!("FAILED {} {}: {}\n", c.task, c.step, c.error);
+    }
+    let (sent, cached, came) = calls.iter().fold((0, 0, 0), |t, c| (t.0 + c.tokens_in, t.1 + c.cached, t.2 + c.tokens_out));
+    out += &format!("TOKENS in {sent} cached {cached} out {came}, {} calls\n", calls.len());
+    for w in phone.get::<Vec<WorkflowInfo>>("/v1/workflows").await {
+        out += &format!("WORKFLOW on={} waits={} v{} {}\n", w.enabled, w.waiting, w.version, w.def);
+        let whole: Value = phone.get(&format!("/v1/workflows/{}", w.id)).await;
+        out += &format!("RUNS {}\n", whole["runs"]);
+    }
+    for t in phone.get::<Mind>("/v1/mind").await.told {
+        out += &format!("GOES BY: {} ({})\n", t.text, t.why);
+    }
+    out += &format!("HOME: {:?}\n", called.lock().unwrap());
+    out
+}
+
+/// What the check makes of real answers, for a person to read: three
+/// things that went wrong for somebody, and a conversation where nothing
+/// does. It costs model use.
+///
+/// ANTHROPIC_API_KEY=… cargo test -p sprited --test all learns::with_a_real -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn with_a_real_model() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
+    let at = |m: i64| (chrono::Local::now() + chrono::Duration::minutes(m)).format("%H:%M").to_string();
+    let leave = format!("I have to leave at {}, make sure the car is warm by then", at(40));
+    let late = format!("No, don't start it already! Only start it at {}, not earlier", at(35));
+    let car = [leave.as_str(), late.as_str()];
+    let yearly = [
+        "Is there anything I should know about my Tidepool subscription? On Tuesday I got three mails from them within a minute: my subscription is active, an invoice for 96 euros for a year, and a receipt for 96 euros. The monthly bill of 9 euros is still open.",
+        "You told me yesterday only that the 9 euro bill was still open, while you had those three mails. You could have seen that I went from monthly to yearly.",
+        "Thanks. What did you take from that?",
+    ];
+    let blocked = ["What is the pressure of my boiler?", "How did you look that up, and why didn't it work?"];
+    let usual = [
+        "What is 17 times 23?",
+        "Remind me to call the dentist tomorrow at ten",
+        "Actually, make it eleven",
+        "Switch on the hall light",
+        "My train was late again, the railways are hopeless",
+        "Thanks, that is all",
+    ];
+    // SPRITE_TRIAL=car has the first one three times over, and not the rest.
+    if std::env::var("SPRITE_TRIAL").is_ok_and(|t| t == "car") {
+        let (a, b, c) = tokio::join!(trial("car 1", &key, &car), trial("car 2", &key, &car), trial("car 3", &key, &car));
+        println!("{a}{b}{c}");
+        return;
+    }
+    let (a, b, c, d) = tokio::join!(
+        trial("car", &key, &car),
+        trial("yearly", &key, &yearly),
+        trial("blocked", &key, &blocked),
+        trial("usual", &key, &usual)
+    );
+    println!("{a}{b}{c}{d}");
 }
