@@ -91,6 +91,13 @@ pub fn todo(store: &Store) -> anyhow::Result<Vec<Todo>> {
                 title,
                 due_at: crate::mcp::moment_local(due, offset).unwrap_or(0),
                 every: fields["every"].as_str().unwrap_or("").into(),
+                // Only a web address is passed on: the apps open it when it is pressed.
+                link: fields["link"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("https://") || l.starts_with("http://"))
+                    .unwrap_or("")
+                    .into(),
             });
         }
     }

@@ -161,13 +161,26 @@ async fn reminders_and_chores_start_workflows() {
     agent
         .call(
             "save",
-            json!({ "type": "task", "title": "Post the letter", "fields": { "due_at": iso(now() + 3600) } }),
+            json!({ "type": "task", "title": "Post the letter", "fields": { "due_at": iso(now() + 3600), "link": "https://post.example/send" } }),
+        )
+        .await;
+    // A link that goes with one is passed on when it is a web address, and only then.
+    agent
+        .call(
+            "save",
+            json!({ "type": "reminder", "title": "Odd link", "fields": { "link": "javascript:alert(1)" } }),
         )
         .await;
     let open: Vec<Todo> = phone.get("/v1/todo").await;
     assert_eq!(
-        open.iter().map(|t| (t.kind.as_str(), t.title.as_str(), t.due_at > 0)).collect::<Vec<_>>(),
-        [("task", "Post the letter", true), ("task", "Buy stamps", false)]
+        open.iter()
+            .map(|t| (t.kind.as_str(), t.title.as_str(), t.due_at > 0, t.link.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("task", "Post the letter", true, "https://post.example/send"),
+            ("reminder", "Odd link", false, ""),
+            ("task", "Buy stamps", false, "")
+        ]
     );
     for task in &open {
         assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", task.id), Some(json!({}))).await.0, 200);

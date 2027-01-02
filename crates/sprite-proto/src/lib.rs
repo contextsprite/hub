@@ -1313,6 +1313,9 @@ pub struct Todo {
     /// How often it comes back, such as `7d`; empty: it does not.
     #[serde(default)]
     pub every: String,
+    /// A web address that goes with it, such as the page to pay on; empty: none.
+    #[serde(default)]
+    pub link: String,
 }
 
 /// A goal and how it stands in the running period.
