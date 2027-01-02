@@ -81,6 +81,27 @@ async fn until(call: &mut Call, last: impl Fn(&Got) -> bool) -> Vec<Got> {
     }
 }
 
+fn is_state(got: &Got, is: CallState) -> bool {
+    matches!(got, Got::Told(CallHears::State { state, .. }) if *state == is)
+}
+
+/// Asked something that takes a while, what is on Sprite's mind comes
+/// before the answer, as shapes, after the box said it is thinking.
+fn shapes_came_first(got: &[Got]) {
+    let likes: Vec<(usize, &CallShape)> = got
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| match g {
+            Got::Told(CallHears::Shape(shape)) => Some((i, shape)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(likes.iter().map(|(_, s)| s.like.as_str()).collect::<Vec<_>>(), ["a box", "a ball"], "{got:?}");
+    assert!(got.iter().position(|g| is_state(g, CallState::Thinking)).unwrap() < likes[0].0, "{got:?}");
+    assert!(likes[0].1.parts[0].fill && likes[0].1.affinity == 0.5, "{got:?}");
+    assert_eq!(likes[1].1.parts[0].about, Some([0.0, 1.0]));
+}
+
 /// Say something: the sound is its text, at an even number of bytes.
 async fn speak(call: &mut Call, text: &str) {
     let mut sound = text.as_bytes().to_vec();
@@ -193,6 +214,16 @@ async fn a_person_talks_with_their_box_out_loud() {
     assert_eq!(sent["model"], "mistral-5-flash");
     assert!(sent["messages"][0]["content"].as_str().unwrap().contains("talking with you in a call"));
 
+    // When the voice has played out, the box says it listens again.
+    until(&mut on, |g| is_state(g, CallState::Listening)).await;
+    speak(&mut on, "Take your time, is the shop open?").await;
+    let got = until(&mut on, |g| matches!(g, Got::Sound(..))).await;
+    shapes_came_first(&got);
+    // What was sent to have them drawn is in the access log.
+    let log = phone.send("GET", "/v1/access_log", None).await.1.to_string();
+    assert!(log.contains("\"shape\""), "{log}");
+    until(&mut on, |g| is_state(g, CallState::Listening)).await;
+
     // Talking over the voice cuts it off: what was still to play is dropped,
     // and what is spoken next belongs to a new generation.
     speak(&mut on, "Tell me a long story.").await;
@@ -252,7 +283,7 @@ async fn a_person_talks_with_their_box_out_loud() {
     let got = until(&mut on, |g| *g == Got::Told(CallHears::Ended)).await;
     assert!(!format!("{got:?}").contains("hear this"), "{got:?}");
     let chat: Chat = phone.get("/v1/chat").await;
-    assert_eq!(chat.messages.iter().filter(|m| m.from == "you").count(), 3);
+    assert_eq!(chat.messages.iter().filter(|m| m.from == "you").count(), 4);
     sprite.stop();
 }
 
@@ -440,6 +471,14 @@ async fn a_call_can_go_through_gpt_live() {
     // What went to OpenAI to be spoken is in the access log.
     let log = phone.send("GET", "/v1/access_log", None).await.1.to_string();
     assert!(log.contains("gpt-live-1.2") && log.contains("Your afternoon is clear."), "{log}");
+
+    until(&mut on, |g| is_state(g, CallState::Listening)).await;
+    on.send(Message::binary(sprite_testkit::voice::live_sound("Take your time, is the shop open?")))
+        .await
+        .unwrap();
+    let got = until(&mut on, |g| matches!(g, Got::Sound(..))).await;
+    shapes_came_first(&got);
+    until(&mut on, |g| is_state(g, CallState::Listening)).await;
 
     // A word of theirs while the voice speaks makes it softer, not silent: when
     // they say no more, it is at its full loudness again and nothing was dropped.

@@ -7,6 +7,7 @@ pub mod call;
 pub mod mistral;
 pub mod openai;
 pub mod phrases;
+pub mod shape;
 
 use crate::hub::Hub;
 use crate::store::Store;

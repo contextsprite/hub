@@ -36,7 +36,7 @@ const USED: &str = "model_tokens";
 /// went, so it can be seen which kinds of work need which model.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Asked<'a> {
-    /// `chat`, `ask`, `fill`, `round`, `browse` or `workflow:<id>`.
+    /// `chat`, `ask`, `fill`, `round`, `browse`, `shape` or `workflow:<id>`.
     pub task: &'a str,
     /// For a workflow, which kind of question: `start`, `judge` or `think`.
     pub step: &'a str,
@@ -266,6 +266,10 @@ pub fn to_mistral(body: &Value) -> Value {
         .map(|t| json!({ "type": "function", "function": { "name": t["name"], "description": t["description"], "parameters": t["input_schema"] } }))
         .collect();
     let mut out = json!({ "model": body["model"], "max_tokens": body["max_tokens"], "messages": messages });
+    // How long it thinks first, where that is asked for.
+    if let Some(effort) = body["reasoning_effort"].as_str() {
+        out["reasoning_effort"] = json!(effort);
+    }
     if !tools.is_empty() {
         out["tools"] = json!(tools);
         // "Use no tools now" is said the same way to both makers.
@@ -470,7 +474,11 @@ impl Hub {
             &result,
             None,
         );
-        let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
+        // A shape for the cloud is not worth telling the person about when it
+        // fails, nor does one that came say that the answers do.
+        if asked.task != "shape" {
+            let _ = store.set_meta(TROUBLE, result.as_ref().err().map_or("", String::as_str));
+        }
         if let Ok(answer) = &result {
             let took = answer["usage"]["input_tokens"].as_u64().unwrap_or(0) + answer["usage"]["output_tokens"].as_u64().unwrap_or(0);
             let _ = store.set_meta(USED, &(used(store) + took).to_string());

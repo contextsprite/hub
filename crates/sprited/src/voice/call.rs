@@ -16,6 +16,7 @@ use sprite_proto::{CALL_RATE_IN, CALL_RATE_OUT, CallHears, CallSays, CallState};
 use tokio_tungstenite::tungstenite::Message as Theirs;
 
 use super::phrases::Phrases;
+use super::shape::Shapes;
 use super::{Spoken, mistral};
 use crate::hub::{Device, Hub};
 use crate::store::Store;
@@ -26,6 +27,8 @@ pub(crate) const MOST_FRAME: usize = CALL_RATE_IN as usize * 2 * 2;
 pub(crate) const QUIET: Duration = Duration::from_secs(300);
 /// For how long the voice stays soft when a sound of theirs neither became words nor ended.
 const LOWERED: Duration = Duration::from_secs(3);
+/// How long after the voice has played out it counts as done.
+const DONE: Duration = Duration::from_millis(300);
 /// How often the box looks whether the device may still call.
 pub(crate) const RECHECK: Duration = Duration::from_secs(5);
 
@@ -148,6 +151,10 @@ async fn call(
     let mut generation = 0u32;
     // Until when the device is still playing what it was sent.
     let mut playing = Instant::now();
+    // Whether the device was last told that the voice speaks.
+    let mut speaking = false;
+    // What is on Sprite's mind while it works on the answer.
+    let mut shapes = Shapes::default();
     let mut heard_bytes = 0usize;
     let mut last_sound = Instant::now();
     let mut last_word = Instant::now();
@@ -167,6 +174,7 @@ async fn call(
             phrases = Phrases::default();
             skipping = waiting > 0;
             playing = Instant::now();
+            speaking = false;
             tell(out, &CallHears::Cut { generation }).await?;
             tell(
                 out,
@@ -269,6 +277,8 @@ async fn call(
                 match crate::chat::say(hub, &device.person_id, store, thread, &text, &[]) {
                     Ok(_) => {
                         waiting += 1;
+                        speaking = false;
+                        shapes.start(hub, store, &text);
                         tell(out, &CallHears::State { state: CallState::Thinking, after_ms: None }).await?;
                         // The voice is opened while the model thinks, not when it has something to say.
                         if let Some(opened) = voice.open().await? {
@@ -300,6 +310,9 @@ async fn call(
                     phrases = Phrases::default();
                     skipping = false;
                     waiting = waiting.saturating_sub(1);
+                    if waiting == 0 {
+                        shapes.stop();
+                    }
                     // What went to the voice service to be spoken is kept, word for word.
                     if !said.is_empty() {
                         let all = std::mem::take(&mut said).join(" ");
@@ -307,6 +320,7 @@ async fn call(
                     }
                 }
             },
+            shape = shapes.next() => tell(out, &CallHears::Shape(shape)).await?,
             sound = async { match spoken.as_mut() { Some(from) => from.next().await, None => std::future::pending().await } } => {
                 let Some(Ok(event)) = sound else {
                     // The voice broke off: the next phrase opens a new one.
@@ -324,7 +338,8 @@ async fn call(
                             continue;
                         }
                         let now = Instant::now();
-                        if now >= playing {
+                        if !speaking {
+                            speaking = true;
                             let after_ms = stopped.take().map(|at| at.elapsed().as_millis() as u64);
                             tell(out, &CallHears::State { state: CallState::Speaking, after_ms }).await?;
                         }
@@ -342,6 +357,13 @@ async fn call(
                 // hears silence: that is how it knows a turn has ended.
                 if last_sound.elapsed() > Duration::from_millis(200) {
                     mistral::sound(&mut hears, &[0u8; CALL_RATE_IN as usize * 2 / 10]).await?;
+                }
+                // The voice has said what there was so far: the box listens again, or is
+                // still at work, as after the line before it looks something up.
+                if speaking && voice.saying == 0 && playing.elapsed() > DONE {
+                    speaking = false;
+                    let state = if waiting > 0 { CallState::Thinking } else { CallState::Listening };
+                    tell(out, &CallHears::State { state, after_ms: None }).await?;
                 }
                 // No word came of it, and no end either.
                 if lowered.is_some_and(|since| since.elapsed() > LOWERED) {

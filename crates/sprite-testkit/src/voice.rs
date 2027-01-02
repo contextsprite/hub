@@ -222,7 +222,8 @@ async fn lives(mut socket: WebSocket, asked: Asked) {
 /// The model and the voice services at one address; the key is `m-key`.
 /// Asked about Saturday it looks something up first, asked for a story it
 /// tells one whose first phrase takes two seconds to play, and to
-/// anything else it says "Okay."
+/// anything else it says "Okay." Told to take its time it does, and has
+/// a shape on its mind meanwhile.
 pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
     let app = Router::new()
         .route("/v1/models/{id}", get(|| async { Json(json!({ "id": "a-model" })) }))
@@ -233,6 +234,22 @@ pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
                     let found = json!({ "promise": "", "wrong": "" }).to_string();
                     let message = json!({ "role": "assistant", "content": found });
                     return Json(json!({ "choices": [{ "index": 0, "finish_reason": "stop", "message": message }], "usage": {} })).into_response();
+                }
+                if body["response_format"]["json_schema"]["schema"]["properties"]["title"].is_object() {
+                    let message = json!({ "role": "assistant", "content": json!({ "title": "Saturday" }).to_string() });
+                    return Json(json!({ "choices": [{ "index": 0, "finish_reason": "stop", "message": message }], "usage": {} })).into_response();
+                }
+                if crate::draws_a_shape(&body) {
+                    // Only what it is given time for has a shape: first a box, then a ball.
+                    let about = body["messages"][1]["content"].as_str().unwrap_or("");
+                    let steps = if !about.contains("Take your time") || about.contains("a ball") {
+                        json!([])
+                    } else if about.contains("a box") {
+                        json!([{ "like": "a ball", "affinity": 1, "parts": [{ "path": [[0, 0]], "wide": 0.5, "sway": 0.5, "about": [0, 1] }] }])
+                    } else {
+                        json!([{ "like": "a box", "affinity": 0.5, "parts": [{ "path": [[-1, 0], [0, 0], [0, 1]], "wide": 0.25, "closed": true, "fill": true }] }])
+                    };
+                    return written(&json!({ "steps": steps }).to_string(), Value::Null).into_response();
                 }
                 asked.lock().unwrap().push(body.clone());
                 assert_eq!(body["stream"], true, "an answer in a call is asked for as it is written");
@@ -250,6 +267,9 @@ pub async fn voice_services(asked: Asked) -> std::net::SocketAddr {
                 if said.contains("Saturday") {
                     let calls = json!([{ "index": 0, "id": "D681PevKs", "function": { "name": "sources", "arguments": "{}" } }]);
                     return written("Let me look at Saturday.", calls).into_response();
+                }
+                if said.contains("Take your time") {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
                 if said.contains("story") {
                     return written("Here is a story for you. Once there was a box. It lived on a shelf.", Value::Null).into_response();
