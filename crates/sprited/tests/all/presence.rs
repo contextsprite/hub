@@ -295,3 +295,106 @@ async fn after_a_restart_the_box_goes_by_what_it_wrote_down() {
     tell(&a, "Where you are", json!({ "now": true })).await;
     assert_eq!(news(&pushes, from, 1).await, ["token-a"]);
 }
+
+type Held = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A desktop holds a connection to the box, to be told of notices on it.
+async fn hold(desk: &Phone, addr: std::net::SocketAddr) -> Result<Held, u16> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let info: Info = desk.http.get(format!("{}/v1/info", desk.base)).send().await.unwrap().json().await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(sprited::hub::pem_to_der(&info.cert_pem).unwrap().into()).unwrap();
+    let tls = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let path = "/v1/held";
+    let time = sprited::now();
+    let mut request = format!("wss://{TLS_NAME}:{}{path}", addr.port()).into_client_request().unwrap();
+    let headers = request.headers_mut();
+    headers.insert(H_DEVICE, desk.device_id.parse().unwrap());
+    headers.insert(H_TIME, time.to_string().parse().unwrap());
+    headers.insert(H_SIG, desk.key.sign("GET", path, time, b"").parse().unwrap());
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls));
+    match tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(connector)).await {
+        Ok((held, _)) => Ok(held),
+        Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => Err(answer.status().as_u16()),
+        Err(other) => panic!("no connection: {other}"),
+    }
+}
+
+/// The notices the box told of on a held connection within a few seconds, by their words.
+async fn told(held: &mut Held, desk: &Phone) -> Vec<String> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut out = Vec::new();
+    while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(3), held.next()).await {
+        if let Message::Text(text) = message {
+            let news: HeldNews = serde_json::from_str(&text).unwrap();
+            // Asking for its words is what a device does on its own.
+            let notice: Notice = desk.get(&format!("/v1/notices/{}", news.notice)).await;
+            out.push(notice.title);
+        }
+    }
+    out
+}
+
+/// A request a device makes on its own, with nobody at it.
+async fn on_its_own(desk: &Phone, path: &str) -> u16 {
+    let time = sprited::now();
+    let req = desk
+        .http
+        .get(format!("{}{path}", desk.base))
+        .header(H_DEVICE, &desk.device_id)
+        .header(H_TIME, time.to_string())
+        .header(H_SIG, desk.key.sign("GET", path, time, b""))
+        .header(H_OWN, "1");
+    req.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desktop_holding_a_connection_is_told_on_it() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, pushes) = push_relay().await;
+    let env = [("SPRITE_PUSH_URL", relay), ("SPRITE_TEST_IN_USE_SECS", "2".to_string())];
+    let sprite = BoxProc::start_with(SPRITED, dir.path(), &env).await;
+    let phone = Phone::claim(sprite.addr, &sprite.claim_link(), "Noor").await;
+    let desk = second_device(dir.path(), &phone);
+    give_token(&phone, "token-a").await;
+    // Only a paired device may hold one.
+    let stranger = Phone {
+        key: DeviceKey::generate(),
+        ..second_device(dir.path(), &phone)
+    };
+    assert_eq!(hold(&stranger, sprite.addr).await.err(), Some(401));
+
+    // ---- the desktop is in use but holds no connection: the phone is told, as before ----
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    tell(&desk, "Nowhere else to say it", json!({ "now": true })).await;
+    assert_eq!(news(&pushes, 0, 1).await, ["token-a"]);
+
+    // ---- it holds one and is in use: it is told there, and the phone stays quiet ----
+    let mut held = hold(&desk, sprite.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let from = pushes.lock().unwrap().len();
+    tell(&desk, "At the desk", json!({ "now": true })).await;
+    assert_eq!(told(&mut held, &desk).await, ["At the desk"]);
+    assert!(news(&pushes, from, 1).await.is_empty());
+
+    // ---- what the app asks on its own is not the person using it: with none in use, all are told ----
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(6)).to_rfc3339();
+    tell(&desk, "Everywhere", json!({ "at": later })).await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(on_its_own(&desk, "/v1/todo").await, 200);
+    }
+    assert_eq!(told(&mut held, &desk).await, ["Everywhere"]);
+    assert_eq!(news(&pushes, from, 1).await, ["token-a"]);
+
+    // ---- the connection is gone: the desktop is not told any more, in use or not ----
+    drop(held);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let from = pushes.lock().unwrap().len();
+    tell(&desk, "The app was closed", json!({ "now": true })).await;
+    assert_eq!(news(&pushes, from, 1).await, ["token-a"]);
+    sprite.stop();
+}

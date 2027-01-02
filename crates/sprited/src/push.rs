@@ -37,9 +37,15 @@ pub async fn wake(hub: &Hub, kind: &str) -> usize {
 
 /// Tell a person the box has a notice for them: on the device they are
 /// using, or on all their devices when they are using none. The push names
-/// the notice by number; the device asks the box for its words.
+/// the notice by number; the device asks the box for its words. A device
+/// that holds a connection is told on that, with no relay in between.
 pub async fn news(hub: &Hub, person_id: &str, notice: u64) -> usize {
-    send(hub, hub.news_targets_of(person_id), "news", Some(notice)).await
+    let (held, pushed): (Vec<_>, Vec<_>) = hub
+        .news_targets_of(person_id)
+        .into_iter()
+        .partition(|(_, target)| target.platform == crate::presence::HELD);
+    let told = held.iter().filter(|(device_id, _)| hub.tell_held(device_id, notice)).count();
+    told + send(hub, pushed, "news", Some(notice)).await
 }
 
 async fn send(hub: &Hub, targets: Vec<(String, sprite_proto::PushTarget)>, kind: &str, notice: Option<u64>) -> usize {

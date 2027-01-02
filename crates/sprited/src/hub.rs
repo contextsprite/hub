@@ -92,6 +92,8 @@ pub struct Hub {
     pub(crate) news: Mutex<Vec<(String, u64)>>,
     /// When each device was last used, as seen since this start.
     pub(crate) used: Mutex<HashMap<String, crate::presence::Used>>,
+    /// The devices that hold a connection to be told of notices on, by device id.
+    pub(crate) held: Mutex<HashMap<String, crate::presence::Held>>,
     /// How long after a request a device counts as in use.
     pub(crate) in_use_secs: u64,
     /// Join codes and devices waiting for their person's data to be open.
@@ -214,6 +216,7 @@ impl Hub {
             sources_kick: tokio::sync::Notify::new(),
             news: Mutex::new(Vec::new()),
             used: Mutex::new(used),
+            held: Mutex::new(HashMap::new()),
             in_use_secs: config.in_use_secs,
             joins: Mutex::new(Default::default()),
             box_db: Mutex::new(db),

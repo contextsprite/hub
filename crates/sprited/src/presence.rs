@@ -5,15 +5,83 @@
 //! keeping its lease. A notice is announced on the device in use only, so
 //! the others stay quiet while the person works on one; with none in use it
 //! is announced on all of them. What the box learns here stays on the box.
+//!
+//! A phone is told by a push. A device that gets none, such as a desktop,
+//! holds a connection to the box while its app runs and is told on that:
+//! it is one of the person's devices for a notice for as long as it holds
+//! one, and not after.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
 use rusqlite::params;
-use sprite_proto::{DeviceInfo, PushTarget};
+use sprite_proto::{DeviceInfo, HeldNews, PushTarget};
 
-use crate::hub::Hub;
+use crate::hub::{Device, Hub};
 use crate::now;
+
+/// The platform of a device that is told on a connection it holds.
+pub const HELD: &str = "held";
+
+/// How often a held connection is looked at: whether the other end is
+/// still there, and whether the device is still paired.
+const HELD_CHECK: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// A connection a device holds to be told of notices on.
+pub(crate) struct Held {
+    person_id: String,
+    /// Which connection this is: a device that connects again replaces the
+    /// one before, and the one before must not take the new one away as it ends.
+    connection: u64,
+    tell: tokio::sync::mpsc::UnboundedSender<u64>,
+}
+
+/// Keep a device's connection: tell it of each notice meant for it, until
+/// it hangs up, stops answering, or is no longer paired.
+pub async fn hold(hub: Arc<Hub>, device: Device, socket: WebSocket) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let connection = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    hub.held.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        device.device_id.clone(),
+        Held {
+            person_id: device.person_id.clone(),
+            connection,
+            tell,
+        },
+    );
+    let (mut out, mut from) = socket.split();
+    let mut check = tokio::time::interval(HELD_CHECK);
+    check.tick().await;
+    loop {
+        tokio::select! {
+            notice = told.recv() => {
+                // Another connection of this device took this one's place.
+                let Some(notice) = notice else { break };
+                let words = serde_json::to_string(&HeldNews { notice }).unwrap_or_default();
+                if out.send(Message::Text(words.into())).await.is_err() {
+                    break;
+                }
+            }
+            heard = from.next() => match heard {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            },
+            _ = check.tick() => {
+                let paired = matches!(hub.device(&device.device_id), Ok(Some(_)));
+                if !paired || out.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut held = hub.held.lock().unwrap_or_else(|e| e.into_inner());
+    if held.get(&device.device_id).is_some_and(|h| h.connection == connection) {
+        held.remove(&device.device_id);
+    }
+}
 
 /// A device that made a request within this long is in use.
 pub const IN_USE_SECS: u64 = 5 * 60;
@@ -108,16 +176,51 @@ impl Hub {
         last_used_ms > 0 && now_ms().saturating_sub(last_used_ms) < self.in_use_secs * 1000
     }
 
+    /// The person's devices that hold a connection now, each with the last
+    /// use written down for it.
+    fn holding(&self, person_id: &str) -> Vec<(String, u64)> {
+        let mut ids: Vec<String> = {
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.iter().filter(|(_, h)| h.person_id == person_id).map(|(id, _)| id.clone()).collect()
+        };
+        ids.sort();
+        let db = self.db();
+        ids.into_iter()
+            .filter_map(|id| {
+                db.query_row("SELECT last_used FROM devices WHERE id = ?1 AND revoked = 0", [&id], |r| r.get::<_, i64>(0))
+                    .ok()
+                    .map(|written| (id, written as u64))
+            })
+            .collect()
+    }
+
+    /// Tell a device of a notice on the connection it holds. False when it
+    /// holds none any more.
+    pub(crate) fn tell_held(&self, device_id: &str, notice: u64) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(device_id).is_some_and(|h| h.tell.send(notice).is_ok())
+    }
+
     /// Where to announce a notice for a person: the device in use, the most
     /// recently used if there are several; with none in use, every device
-    /// of theirs that gave a push token.
+    /// of theirs that gave a push token or holds a connection.
     ///
     /// After a restart the box has only the times it wrote down, which can
     /// be up to `WRITE_EVERY_SECS` old. If the most recent of those is that
     /// close to another device's, the box cannot tell which of the two was
     /// used last, and announces on all.
     pub(crate) fn news_targets_of(&self, person_id: &str) -> Vec<(String, PushTarget)> {
-        let all = self.push_targets_of(person_id);
+        let mut all = self.push_targets_of(person_id);
+        for (device_id, written) in self.holding(person_id) {
+            if !all.iter().any(|(id, ..)| *id == device_id) {
+                let target = PushTarget {
+                    platform: HELD.into(),
+                    token: String::new(),
+                    environment: String::new(),
+                };
+                all.push((device_id, target, written));
+            }
+        }
         let used: Vec<LastUsed> = all.iter().map(|(device_id, _, written)| self.last_used(device_id, *written)).collect();
         let newest = (0..used.len())
             .filter(|i| self.in_use(used[*i].ms))
