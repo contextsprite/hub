@@ -67,6 +67,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/lease", get(lease_state).post(lease_make).delete(lease_drop))
         .route("/v1/lease/answer", post(lease_answer))
         .route("/v1/push", put(push_target))
+        .route("/v1/held", get(held))
         .route("/v1/devices", get(devices))
         .route("/v1/devices/join", post(device_join))
         .route("/v1/devices/{id}", put(device_rename).delete(device_remove))
@@ -166,10 +167,12 @@ pub fn router(hub: Arc<Hub>) -> Router {
 }
 
 /// Check the device's signature over this exact request, and count it as
-/// the person using that device.
+/// the person using that device, unless the app says it asks on its own.
 fn authed(hub: &Arc<Hub>, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<Device, ApiErr> {
     let device = signed(hub, method, uri, headers, body)?;
-    hub.device_used(&device.device_id);
+    if !headers.contains_key(H_OWN) {
+        hub.device_used(&device.device_id);
+    }
     Ok(device)
 }
 
@@ -537,6 +540,21 @@ async fn push_target(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, head
     let target: PushTarget = parse(&body)?;
     hub.push_target_set(&device.device_id, &target)?;
     Ok(Json(serde_json::json!({ "saved": true })))
+}
+
+/// A device that gets no pushes, such as a desktop, holds a connection
+/// instead and is told of notices on it. Holding it is not use of the device.
+async fn held(
+    State(hub): State<Arc<Hub>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    upgrade: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    let device = signed(&hub, &method, &uri, &headers, b"")?;
+    Ok(upgrade
+        .max_message_size(1024)
+        .on_upgrade(move |socket| crate::presence::hold(hub, device, socket)))
 }
 
 async fn update_state(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<update::UpdateState> {

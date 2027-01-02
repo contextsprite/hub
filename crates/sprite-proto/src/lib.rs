@@ -28,6 +28,10 @@ pub const API_VERSION: u32 = 1;
 pub const H_DEVICE: &str = "x-sprite-device";
 pub const H_TIME: &str = "x-sprite-time";
 pub const H_SIG: &str = "x-sprite-sig";
+/// On a request an app makes on its own, with nobody at the device: such a
+/// request does not count as the person using it. It is not part of what
+/// is signed; leaving it out only makes the device look used.
+pub const H_OWN: &str = "x-sprite-own";
 /// How far a request's time may be from the box's clock, in seconds.
 pub const MAX_SKEW_SECS: u64 = 300;
 
@@ -2145,6 +2149,14 @@ pub struct WorkflowChange {
     /// that is on and says `on_demand`.
     #[serde(default)]
     pub run: Option<bool>,
+}
+
+/// What the box says on a connection a device holds (`GET /v1/held`, a
+/// web socket): there is a notice of this number. The device asks for its
+/// words, as after a push.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldNews {
+    pub notice: u64,
 }
 
 /// Something the box tells its person, such as a workflow's message.
