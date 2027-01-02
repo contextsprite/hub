@@ -250,6 +250,8 @@ pub(crate) async fn call(
     let mut asking: Option<tokio::time::Instant> = None;
     let mut asked: std::collections::VecDeque<String> = Default::default();
     let mut answer = String::new();
+    // What is on Sprite's mind while it works on the answer.
+    let mut shapes = super::shape::Shapes::default();
     let mut generation = 0u32;
     // After the device said stop: the voice is not passed on until the person speaks again.
     let mut deaf = false;
@@ -426,6 +428,7 @@ pub(crate) async fn call(
                 match crate::chat::say(hub, &device.person_id, store, thread, &text, &[]) {
                     Ok(_) => {
                         asked.push_back(id);
+                        shapes.start(hub, store, &text);
                         tell(out, &CallHears::State { state: CallState::Thinking, after_ms: None }).await?;
                     }
                     Err(why) => {
@@ -443,6 +446,9 @@ pub(crate) async fn call(
                         content = format!("{content} {why}").trim().to_string();
                     }
                     let Some(id) = asked.pop_front() else { continue };
+                    if asked.is_empty() {
+                        shapes.stop();
+                    }
                     if content.is_empty() {
                         content = "It is done; there is nothing to add.".into();
                     }
@@ -452,6 +458,7 @@ pub(crate) async fn call(
                     last_word = Instant::now();
                 }
             },
+            shape = shapes.next() => tell(out, &CallHears::Shape(shape)).await?,
             _ = tick.tick() => {
                 // It wants sound all the time, silence too.
                 if !muted && last_sound.elapsed() > Duration::from_millis(200) {

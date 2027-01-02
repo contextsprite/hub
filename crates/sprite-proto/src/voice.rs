@@ -25,7 +25,7 @@ pub enum CallSays {
 }
 
 /// What the box tells the device during a call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallHears {
     /// The call is on: who hears and speaks, and which model answers.
@@ -46,10 +46,52 @@ pub enum CallHears {
     /// The person may be starting to talk: the voice goes on more softly
     /// while `on`, and at its full loudness again when it is not.
     Lower { on: bool },
+    /// Something on Sprite's mind while it works on the answer, for the
+    /// cloud to lean toward. It belongs to what the person said last; more
+    /// than one may come, each shown in turn.
+    Shape(CallShape),
     /// The call cannot go on, and why, in words for the person.
     Failed { why: String },
     /// The call is over.
     Ended,
+}
+
+/// A rough shape, drawn by the model in a few brush strokes. Across goes
+/// from -1 (left) to 1 (right), up from -1 (bottom) to 1 (top); the device
+/// fits it to the room it has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallShape {
+    /// What it resembles, in a few words.
+    pub like: String,
+    /// How strongly Sprite is drawn to it, from 0 to 1: how near the cloud comes.
+    pub affinity: f32,
+    pub parts: Vec<CallStroke>,
+}
+
+/// One brush stroke: a smooth curve through its points, or a round lump at one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallStroke {
+    pub path: Vec<[f32; 2]>,
+    /// The radius of the brush.
+    pub wide: f32,
+    #[serde(default)]
+    pub closed: bool,
+    /// A closed one is filled in.
+    #[serde(default)]
+    pub fill: bool,
+    /// How it moves: grains stream along it (-1 to 1), it rocks (0 to 1),
+    /// swells and shrinks (0 to 1), goes round (-1 to 1).
+    #[serde(default)]
+    pub flow: f32,
+    #[serde(default)]
+    pub sway: f32,
+    #[serde(default)]
+    pub pulse: f32,
+    #[serde(default)]
+    pub turn: f32,
+    /// The point it rocks or goes round about; its own middle when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

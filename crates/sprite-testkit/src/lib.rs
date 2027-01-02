@@ -479,6 +479,11 @@ pub fn names_a_conversation(body: &Value) -> bool {
     body["output_config"]["format"]["schema"]["properties"]["title"].is_object() || checks_an_answer(body)
 }
 
+/// Whether a model is asked for a shape for the cloud in a call.
+pub fn draws_a_shape(body: &Value) -> bool {
+    body["messages"][0]["content"].as_str().is_some_and(|s| s.contains("On screen you are a cloud"))
+}
+
 /// Whether a model is asked to look at an answer before it goes out.
 pub fn checks_an_answer(body: &Value) -> bool {
     let mistral = &body["response_format"]["json_schema"]["schema"];
