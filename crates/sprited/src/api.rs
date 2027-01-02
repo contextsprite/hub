@@ -1526,7 +1526,7 @@ async fn goal_stop(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// The reminders and chores still to do: the dated ones soonest first,
+/// The reminders, chores and tasks still to do: the dated ones soonest first,
 /// then those for no day in particular.
 async fn todo(State(hub): State<Arc<Hub>>, method: Method, uri: Uri, headers: HeaderMap) -> Res<Vec<Todo>> {
     let device = authed(&hub, &method, &uri, &headers, b"")?;
@@ -1557,7 +1557,7 @@ async fn todo_done(State(hub): State<Arc<Hub>>, Path(id): Path<String>, method: 
     let store = store_for(&hub, &device)?;
     match store.own(&id)? {
         Some((kind, ..)) if crate::store::OWN_EVENTS.contains(&kind.as_str()) => {}
-        _ => return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such reminder or chore")),
+        _ => return Err(ApiErr::new(StatusCode::NOT_FOUND, "no such reminder, chore or task")),
     }
     store.own_set(&id, &[("status", "done".to_string())], &format!("device:{}", device.device_id))?;
     hub.bump();
