@@ -197,12 +197,20 @@ async fn a_person_talks_with_their_box_out_loud() {
     // and what is spoken next belongs to a new generation.
     speak(&mut on, "Tell me a long story.").await;
     until(&mut on, |g| matches!(g, Got::Sound(0, said) if said.contains("story"))).await;
+    // A sound of theirs that is no word only makes the voice softer for a moment:
+    // nothing of it is dropped.
+    speak(&mut on, "...").await;
+    let got = until(&mut on, |g| *g == Got::Told(CallHears::Lower { on: false })).await;
+    assert!(got.contains(&Got::Told(CallHears::Lower { on: true })), "{got:?}");
+    assert!(!got.iter().any(|g| matches!(g, Got::Told(CallHears::Cut { .. }))), "{got:?}");
+    // Words do stop it: softer first, at the sound of them.
     speak(&mut on, "Stop.").await;
     let got = until(&mut on, |g| matches!(g, Got::Sound(1, _))).await;
     let cut = got
         .iter()
         .position(|g| *g == Got::Told(CallHears::Cut { generation: 1 }))
         .expect("the voice is cut off");
+    assert!(got[..cut].contains(&Got::Told(CallHears::Lower { on: true })), "{got:?}");
     assert!(got[cut..].iter().all(|g| !matches!(g, Got::Sound(0, _))), "{got:?}");
     assert_eq!(got.last(), Some(&Got::Sound(1, "Okay.".into())));
 
@@ -432,6 +440,14 @@ async fn a_call_can_go_through_gpt_live() {
     // What went to OpenAI to be spoken is in the access log.
     let log = phone.send("GET", "/v1/access_log", None).await.1.to_string();
     assert!(log.contains("gpt-live-1.2") && log.contains("Your afternoon is clear."), "{log}");
+
+    // A word of theirs while the voice speaks makes it softer, not silent: when
+    // they say no more, it is at its full loudness again and nothing was dropped.
+    on.send(Message::binary(sprite_testkit::voice::live_sound("Count to three."))).await.unwrap();
+    let got = until(&mut on, |g| *g == Got::Told(CallHears::Lower { on: false })).await;
+    assert!(got.contains(&Got::Sound(0, "One, two, three.".into())), "{got:?}");
+    assert!(got.contains(&Got::Told(CallHears::Lower { on: true })), "{got:?}");
+    assert!(!got.iter().any(|g| matches!(g, Got::Told(CallHears::Cut { .. }))), "{got:?}");
 
     // The microphone is switched off at OpenAI too. Hanging up ends it.
     on.send(Message::text(json!({ "type": "mute", "on": true }).to_string())).await.unwrap();

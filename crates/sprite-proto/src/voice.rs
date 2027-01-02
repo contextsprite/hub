@@ -41,7 +41,11 @@ pub enum CallHears {
     /// what the person says comes whole each time, and `last` when it is complete.
     Caption { who: String, text: String, last: bool },
     /// Stop playing, and drop the audio of every generation before this one.
+    /// The voice is at its full loudness again after it.
     Cut { generation: u32 },
+    /// The person may be starting to talk: the voice goes on more softly
+    /// while `on`, and at its full loudness again when it is not.
+    Lower { on: bool },
     /// The call cannot go on, and why, in words for the person.
     Failed { why: String },
     /// The call is over.

@@ -58,10 +58,15 @@ async fn listens(mut socket: WebSocket) {
             }
         } else {
             let said = String::from_utf8(sound).unwrap();
-            let (now, rest) = said.trim_end().split_at(said.trim_end().len() / 2);
             send.push(json!({ "type": "turn.start", "time_s": 0.1 }));
-            send.push(json!({ "type": "transcription.text.delta", "text": format!(" {now}") }));
-            late = Some(rest.to_string());
+            // A sound that is no word, such as a cough, is written as dots: nothing is written down for it.
+            if said.trim() == "..." {
+                late = Some(String::new());
+            } else {
+                let (now, rest) = said.trim_end().split_at(said.trim_end().len() / 2);
+                send.push(json!({ "type": "transcription.text.delta", "text": format!(" {now}") }));
+                late = Some(rest.to_string());
+            }
         }
         for event in send {
             if socket.send(Ws::text(event.to_string())).await.is_err() {
@@ -158,6 +163,19 @@ async fn lives(mut socket: WebSocket, asked: Asked) {
                     continue;
                 }
                 let said = std::mem::take(&mut heard);
+                if said.contains("Count") {
+                    // It counts, and a word of theirs is written down while it does:
+                    // they said no more than that.
+                    let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": said }))).await;
+                    let _ = socket
+                        .send(say(json!({ "type": "session.output_transcript.delta", "delta": "One, two, three." })))
+                        .await;
+                    let _ = socket
+                        .send(say(json!({ "type": "session.output_audio.delta", "delta": sound("One, two, three.") })))
+                        .await;
+                    let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": " Right" }))).await;
+                    continue;
+                }
                 if said.contains("Hello") {
                     let _ = socket.send(say(json!({ "type": "session.input_transcript.delta", "delta": said }))).await;
                     let _ = socket
