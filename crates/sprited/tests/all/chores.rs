@@ -154,6 +154,26 @@ async fn reminders_and_chores_start_workflows() {
     // A goal shows on the phone as the box last counted it; before that, how it stands is not known.
     let grant = json!({ "grants": [{ "type": "goal", "access": "write" }, { "type": "reminder", "access": "write" }, { "type": "chore", "access": "write" }, { "type": "task", "access": "write" }] });
     assert_eq!(phone.send("PUT", &format!("/v1/agents/{}", created.agent_id), Some(grant)).await.0, 200);
+
+    // A task is something to do as well: it is in the list with the reminders and chores,
+    // the one for a day before the one for no day, and is ticked off the same way.
+    agent.call("save", json!({ "type": "task", "title": "Buy stamps" })).await;
+    agent
+        .call(
+            "save",
+            json!({ "type": "task", "title": "Post the letter", "fields": { "due_at": iso(now() + 3600) } }),
+        )
+        .await;
+    let open: Vec<Todo> = phone.get("/v1/todo").await;
+    assert_eq!(
+        open.iter().map(|t| (t.kind.as_str(), t.title.as_str(), t.due_at > 0)).collect::<Vec<_>>(),
+        [("task", "Post the letter", true), ("task", "Buy stamps", false)]
+    );
+    for task in &open {
+        assert_eq!(phone.send("POST", &format!("/v1/todo/{}/done", task.id), Some(json!({}))).await.0, 200);
+    }
+    assert!(phone.get::<Vec<Todo>>("/v1/todo").await.is_empty());
+
     agent
         .call(
             "save",

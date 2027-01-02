@@ -72,13 +72,13 @@ pub fn drop_saved(store: &Store) {
     let _ = store.set_meta(DONE, "1");
 }
 
-/// What is still to do: reminders and chores not done, the soonest first
-/// and those with no day last.
+/// What is still to do: reminders, chores and tasks not done, the soonest
+/// first and those with no day last.
 pub fn todo(store: &Store) -> anyhow::Result<Vec<Todo>> {
     // A due time is written as the person's clock shows it.
     let offset = store.meta("utc_offset_min").ok().flatten().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
     let mut out = Vec::new();
-    for kind in ["reminder", "chore"] {
+    for kind in ["reminder", "chore", "task"] {
         for (id, title, _, fields) in store.notes_of(kind)? {
             let fields: Value = serde_json::from_str(&fields).unwrap_or_default();
             if fields["status"] == "done" {

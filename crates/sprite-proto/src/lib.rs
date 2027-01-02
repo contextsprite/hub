@@ -1301,11 +1301,11 @@ pub struct CalendarAdded {
     pub event_id: String,
 }
 
-/// A reminder or chore that is still to do.
+/// A reminder, chore or task that is still to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Todo {
     pub id: String,
-    /// `reminder` or `chore`.
+    /// `reminder`, `chore` or `task`.
     pub kind: String,
     pub title: String,
     /// When it is due; 0: no day in particular.
